@@ -192,22 +192,26 @@ def render_hsp90():
 
 
 def render_dhfr():
-    """Fig 7b: DHFR — Reversible 30/30 toggle between MTX (1U72) and 180-deg flipped FOL (2W3M)."""
+    """Fig 7b: DHFR — Reversible 30/30 toggle between MTX (1U72) and 180-deg flipped FOL (2W3M),
+    showing unsteered ejected FOL (13.8 A away, slate sticks) vs steered FOL & MTX."""
     setup_scene()
+    base_cif = os.path.join(RUNS, "dhfr_1u72_2w3m_fol_mtx/arm0_unsteered/dhfr_1u72_2w3m_fol_mtx_seed50_sample0.cif")
     mtx_cif = os.path.join(RUNS, "dhfr_1u72_2w3m_fol_mtx/w3_MTX_wins_steerFOL_b80/dhfr_1u72_2w3m_fol_mtx_seed53_sample2.cif")
     fol_cif = os.path.join(RUNS, "dhfr_1u72_2w3m_fol_mtx/w3_FOL_wins_steerMTX_b80/dhfr_1u72_2w3m_fol_mtx_seed52_sample2.cif")
     cryst_mtx = os.path.join(GT, "1U72.cif")
     cryst_fol = os.path.join(GT, "2W3M.cif")
 
+    load_checked(base_cif, "base")
     load_checked(mtx_cif, "run_mtx")
     load_checked(fol_cif, "run_fol")
     load_checked(cryst_mtx, "c_mtx")
     load_checked(cryst_fol, "c_fol")
 
+    r_b = cmd.align("base and chain A and name CA", "run_mtx and chain A and name CA")
     r_f = cmd.align("run_fol and chain A and name CA", "run_mtx and chain A and name CA")
     r_cm = cmd.align("c_mtx and chain A and polymer and name CA", "run_mtx and chain A and name CA")
     r_cf = cmd.align("c_fol and chain A and polymer and name CA", "run_mtx and chain A and name CA")
-    print(f"[DHFR] align: run_fol={r_f[0]:.2f} A, 1U72={r_cm[0]:.2f} A, 2W3M={r_cf[0]:.2f} A", flush=True)
+    print(f"[DHFR] align: base={r_b[0]:.2f} A, run_fol={r_f[0]:.2f} A, 1U72={r_cm[0]:.2f} A, 2W3M={r_cf[0]:.2f} A", flush=True)
 
     cmd.hide("everything")
 
@@ -230,6 +234,12 @@ def render_dhfr():
     cmd.set("stick_radius", 0.16, "cof_ndp")
     cmd.set("stick_transparency", 0.25, "cof_ndp")
     color_sticks_cpk("cof_ndp", "cofactor_gray")
+
+    # Unsteered ejected FOL (13.8 A away, bold slate sticks!)
+    cmd.select("base_fol", "base and resn FOL")
+    cmd.show("sticks", "base_fol")
+    cmd.set("stick_radius", 0.24, "base_fol")
+    color_sticks_cpk("base_fol", "slate_closed")
 
     # Steered MTX (terracotta-orange)
     cmd.select("lig_mtx", "run_mtx and resn MTX")
@@ -254,112 +264,137 @@ def render_dhfr():
     cmd.set("stick_radius", 0.17, "cryst_fol")
     cmd.color("purple_cryst", "cryst_fol")
 
-    print(f"[DHFR] COM(mtx-c_mtx)={com_dist('lig_mtx','cryst_mtx'):.2f} A, COM(fol-c_fol)={com_dist('lig_fol','cryst_fol'):.2f} A", flush=True)
+    print(
+        f"[DHFR] COM(mtx-c_mtx)={com_dist('lig_mtx','cryst_mtx'):.2f} A, "
+        f"COM(fol-c_fol)={com_dist('lig_fol','cryst_fol'):.2f} A, "
+        f"COM(base_fol-c_fol)={com_dist('base_fol','cryst_fol'):.2f} A",
+        flush=True,
+    )
 
-    cmd.orient("lig_mtx or lig_fol or cof_ndp")
-    cmd.turn("y", -20)
-    cmd.turn("x", 18)
-    cmd.zoom("lig_mtx or lig_fol or cof_ndp", buffer=3.8)
-    cmd.clip("slab", 55)
+    cmd.orient("lig_mtx or lig_fol or base_fol or cof_ndp")
+    cmd.turn("y", -18)
+    cmd.turn("x", 15)
+    cmd.zoom("lig_mtx or lig_fol or base_fol or cof_ndp", buffer=4.0)
+    cmd.clip("slab", 65)
     save_panel("panel_s9_dhfr")
 
 
 def render_abl1():
-    """Fig 7c: ABL1 (5MO4) — Two drugs in two pockets ~28 A apart (Nilotinib ATP + Asciminib myristoyl)."""
+    """Fig 7c: ABL1 (7N9G, Post-OB0) — Dasatinib (ATP) + Imatinib (Myristoyl, 26.5 A apart).
+    Shows unsteered baseline where Imatinib (STI) fails to dock cleanly into the myristoyl pocket
+    vs steered STI relocating 26.5 A into the myristoyl pocket (COM 1.00 A, pLDDT 48.8 -> 74.2)."""
     setup_scene()
-    steer_cif = os.path.join(RUNS, "abl1_5mo4_nil_asc/arm1_true_steerAY7_b145/abl1_5mo4_nil_asc_seed52_sample1.cif")
-    cryst_cif = os.path.join(GT, "5MO4.cif")
+    base_cif = os.path.join(RUNS, "abl1_7n9g_das_ima/arm0_unsteered/abl1_7n9g_das_ima_seed50_sample0.cif")
+    steer_cif = os.path.join(RUNS, "abl1_7n9g_das_ima/w3_steerSTI_maskATP_ppT14_b80/abl1_7n9g_das_ima_seed54_sample4.cif")
+    cryst_cif = os.path.join(GT, "7N9G.cif")
 
+    load_checked(base_cif, "base")
     load_checked(steer_cif, "steer")
     load_checked(cryst_cif, "cryst")
 
+    r_b = cmd.align("base and chain A and name CA", "steer and chain A and name CA")
     r_c = cmd.align("cryst and chain A and polymer and name CA", "steer and chain A and name CA")
-    print(f"[ABL1 5MO4] align cryst={r_c[0]:.2f} A", flush=True)
+    print(f"[ABL1 7N9G] align base={r_b[0]:.2f} A, cryst={r_c[0]:.2f} A", flush=True)
 
     cmd.hide("everything")
 
-    # Full kinase scale: translucent ice-blue cartoon (hide disordered terminal tails if any)
-    cmd.show("cartoon", "steer and chain A and resi 44-492")
+    # Full kinase scale: translucent ice-blue cartoon
+    cmd.show("cartoon", "steer and chain A")
     cmd.color("ice_cartoon", "steer and chain A")
-    cmd.set("cartoon_transparency", 0.50, "steer and chain A")
+    cmd.set("cartoon_transparency", 0.52, "steer and chain A")
 
     # Subtle mint-teal pocket surfaces around BOTH pockets
-    cmd.create("pock_atp", "steer and chain A and (byres (steer and resn NIL around 4.5))")
+    cmd.create("pock_atp", "steer and chain A and (byres (steer and resn 1N1 around 4.5))")
     cmd.hide("everything", "pock_atp")
     cmd.show("surface", "pock_atp")
     cmd.color("mint_cav", "pock_atp")
     cmd.set("transparency", 0.68, "pock_atp")
 
-    cmd.create("pock_myr", "steer and chain A and (byres (steer and resn AY7 around 4.5))")
+    cmd.create("pock_myr", "steer and chain A and (byres (steer and resn STI around 4.5))")
     cmd.hide("everything", "pock_myr")
     cmd.show("surface", "pock_myr")
     cmd.color("mint_cav", "pock_myr")
     cmd.set("transparency", 0.68, "pock_myr")
 
-    # ATP-site Nilotinib (NIL): teal bold sticks + subtle spheres
-    cmd.select("steer_nil", "steer and resn NIL")
-    cmd.show("sticks", "steer_nil")
-    cmd.set("stick_radius", 0.34, "steer_nil")
-    cmd.show("spheres", "steer_nil")
-    cmd.set("sphere_scale", 0.26, "steer_nil")
-    color_sticks_cpk("steer_nil", "teal_open")
+    # Unsteered Imatinib (STI) jammed outside/off-pocket (bold slate sticks)
+    cmd.select("base_sti", "base and resn STI")
+    cmd.show("sticks", "base_sti")
+    cmd.set("stick_radius", 0.30, "base_sti")
+    color_sticks_cpk("base_sti", "slate_closed")
 
-    # Myristoyl-site Asciminib (AY7): terracotta bold sticks + subtle spheres
-    cmd.select("steer_ay7", "steer and resn AY7")
-    cmd.show("sticks", "steer_ay7")
-    cmd.set("stick_radius", 0.34, "steer_ay7")
-    cmd.show("spheres", "steer_ay7")
-    cmd.set("sphere_scale", 0.26, "steer_ay7")
-    color_sticks_cpk("steer_ay7", "terra_steer")
+    # ATP-site Dasatinib (1N1): teal bold sticks + subtle spheres
+    cmd.select("steer_1n1", "steer and resn 1N1")
+    cmd.show("sticks", "steer_1n1")
+    cmd.set("stick_radius", 0.32, "steer_1n1")
+    cmd.show("spheres", "steer_1n1")
+    cmd.set("sphere_scale", 0.24, "steer_1n1")
+    color_sticks_cpk("steer_1n1", "teal_open")
 
-    # Crystal NIL & AY7 (royal purple bold sticks)
-    cmd.select("cryst_nil", "cryst and resn NIL")
-    cmd.show("sticks", "cryst_nil")
-    cmd.set("stick_radius", 0.24, "cryst_nil")
-    cmd.color("purple_cryst", "cryst_nil")
+    # Myristoyl-site steered Imatinib (STI): terracotta bold sticks + subtle spheres
+    cmd.select("steer_sti", "steer and resn STI")
+    cmd.show("sticks", "steer_sti")
+    cmd.set("stick_radius", 0.34, "steer_sti")
+    cmd.show("spheres", "steer_sti")
+    cmd.set("sphere_scale", 0.26, "steer_sti")
+    color_sticks_cpk("steer_sti", "terra_steer")
 
-    cmd.select("cryst_ay7", "cryst and resn AY7")
-    cmd.show("sticks", "cryst_ay7")
-    cmd.set("stick_radius", 0.24, "cryst_ay7")
-    cmd.color("purple_cryst", "cryst_ay7")
+    # Crystal 7N9G 1N1 & STI (royal purple bold sticks)
+    cmd.select("cryst_1n1", "cryst and chain A and resn 1N1")
+    if cmd.count_atoms("cryst_1n1") == 0:
+        cmd.select("cryst_1n1", "cryst and resn 1N1")
+    cmd.show("sticks", "cryst_1n1")
+    cmd.set("stick_radius", 0.22, "cryst_1n1")
+    cmd.color("purple_cryst", "cryst_1n1")
 
-    # Dashed line connecting the two pockets (~28 A)
-    c1 = cmd.centerofmass("steer_nil")
-    c2 = cmd.centerofmass("steer_ay7")
-    cmd.pseudoatom("pa_nil", pos=c1)
-    cmd.pseudoatom("pa_ay7", pos=c2)
-    cmd.distance("d_pockets", "pa_nil", "pa_ay7")
+    cmd.select("cryst_sti", "cryst and chain A and resn STI")
+    if cmd.count_atoms("cryst_sti") == 0:
+        cmd.select("cryst_sti", "cryst and resn STI")
+    cmd.show("sticks", "cryst_sti")
+    cmd.set("stick_radius", 0.22, "cryst_sti")
+    cmd.color("purple_cryst", "cryst_sti")
+
+    # Dashed line connecting the two pockets (~26.5 A)
+    c1 = cmd.centerofmass("steer_1n1")
+    c2 = cmd.centerofmass("steer_sti")
+    cmd.pseudoatom("pa_1n1", pos=c1)
+    cmd.pseudoatom("pa_sti", pos=c2)
+    cmd.distance("d_pockets", "pa_1n1", "pa_sti")
     cmd.hide("labels", "d_pockets")
     cmd.color("slate_closed", "d_pockets")
     cmd.set("dash_radius", 0.14, "d_pockets")
     cmd.set("dash_gap", 0.45, "d_pockets")
 
     print(
-        f"[ABL1 5MO4] COM(NIL-cryst)={com_dist('steer_nil','cryst_nil'):.2f} A, "
-        f"COM(AY7-cryst)={com_dist('steer_ay7','cryst_ay7'):.2f} A, "
-        f"pocket_sep={com_dist('steer_nil','steer_ay7'):.2f} A",
+        f"[ABL1 7N9G] COM(1N1-cryst)={com_dist('steer_1n1','cryst_1n1'):.2f} A, "
+        f"COM(STI-cryst)={com_dist('steer_sti','cryst_sti'):.2f} A, "
+        f"COM(base_STI-cryst)={com_dist('base_sti','cryst_sti'):.2f} A, "
+        f"pocket_sep={com_dist('steer_1n1','steer_sti'):.2f} A",
         flush=True,
     )
 
-    cmd.orient("steer and chain A and resi 44-492")
+    cmd.orient("steer and chain A")
     cmd.turn("y", 20)
     cmd.turn("x", -10)
-    cmd.zoom("steer and chain A and resi 44-492", buffer=2.5)
+    cmd.zoom("(steer and chain A) or base_sti", buffer=2.5)
     save_panel("panel_s9_abl1")
 
 
 def render_pparg():
-    """Fig 7d: PPARg (3K8S) + 2x T2384 (Z27) — Cooperative dual-ligand stacking in ONE pocket."""
+    """Fig 7d: PPARg (3K8S) + 2x T2384 (Z27) — Stoichiometry lesson:
+    single-ligand unsteered (slate, Site A only, 0/30 siteB) vs 2:1 unsteered cooperative stack (6/30 dual clean)."""
     setup_scene()
-    steer_cif = os.path.join(RUNS, "pparg_3k8s_2x_t2384/w3_C_exclA_R8_b80/pparg_3k8s_2x_t2384_seed51_sample0.cif")
+    base1_cif = os.path.join(ROOT, "altpose_bench/ligand_steering/stage3_blind/pparg_t2384_3k8s/baseline/pparg_t2384_3k8s_seed50_sample0.cif")
+    dual_cif = os.path.join(RUNS, "pparg_3k8s_2x_t2384/arm0_unsteered/pparg_3k8s_2x_t2384_seed50_sample0.cif")
     cryst_cif = os.path.join(GT, "3K8S.cif")
 
-    load_checked(steer_cif, "steer")
+    load_checked(base1_cif, "base1")
+    load_checked(dual_cif, "steer")
     load_checked(cryst_cif, "cryst")
 
+    r_b = cmd.align("base1 and chain A and name CA", "steer and chain A and name CA")
     # Crystal 3K8S Chain B has both Z27 copies (resi 1 and 2)
     r_c = cmd.align("cryst and chain B and polymer and name CA", "steer and chain A and name CA")
-    print(f"[PPARg 3K8S] align cryst chain B={r_c[0]:.2f} A", flush=True)
+    print(f"[PPARg 3K8S] align base1={r_b[0]:.2f} A, cryst chain B={r_c[0]:.2f} A", flush=True)
 
     cmd.hide("everything")
 
@@ -376,8 +411,14 @@ def render_pparg():
     cmd.set("transparency", 0.74, "pock_cav")
     cmd.set("surface_quality", 1, "pock_cav")
 
-    # Copy 1 (chain B) in teal, Copy 2 (chain C) in terracotta
-    # Determine which chain is closer to crystal Z27 resi 1 (siteA) vs resi 2 (siteB_omega)
+    # Single-ligand 1:1 unsteered baseline Z27 (slate sticks — locked in Site A, siteB empty!)
+    cmd.select("lig_base1", "base1 and resn Z27")
+    cmd.show("sticks", "lig_base1")
+    cmd.set("stick_radius", 0.22, "lig_base1")
+    cmd.set("stick_transparency", 0.25, "lig_base1")
+    color_sticks_cpk("lig_base1", "slate_closed")
+
+    # Copy 1 (siteA) in teal, Copy 2 (siteB_omega) in terracotta
     d_b1 = com_dist("steer and chain B", "cryst and chain B and resn Z27 and resi 1")
     d_b2 = com_dist("steer and chain B", "cryst and chain B and resn Z27 and resi 2")
     if d_b1 < d_b2:
@@ -408,10 +449,10 @@ def render_pparg():
         flush=True,
     )
 
-    cmd.orient("lig_siteA or lig_siteB")
+    cmd.orient("lig_siteA or lig_siteB or lig_base1")
     cmd.turn("y", -25)
     cmd.turn("x", 15)
-    cmd.zoom("lig_siteA or lig_siteB", buffer=5.0)
+    cmd.zoom("lig_siteA or lig_siteB or lig_base1", buffer=5.0)
     cmd.clip("slab", 60)
     save_panel("panel_s9_pparg")
 
@@ -421,20 +462,21 @@ def render_pparg():
 # =============================================================================
 
 def render_egfr():
-    """Fig 8a: EGFR (36JV, Dec 2026) — aC-in (9PMZ) -> aC-out switch + A1DJT."""
+    """Fig 8a: EGFR (36JV, Dec 2026) — ACTUAL unsteered OpenBind-0 prediction (base_cif: already
+    partial aC-out, A1DJT mean 2.46 A) vs surgically sharpened aC-out + A1DJT (0.95 A)."""
     setup_scene()
+    base_cif = os.path.join(RUNS, "egfr_36jv_a1djt_acout/arm0_unsteered/egfr_36jv_a1djt_acout_seed50_sample0.cif")
     steer_cif = os.path.join(RUNS, "egfr_36jv_a1djt_acout/w4_surg_aC_ppT30_plNat_b50/egfr_36jv_a1djt_acout_seed51_sample3.cif")
     cryst_out = os.path.join(GT, "36JV.cif")
-    cryst_in = os.path.join(GT, "9PMZ.cif")
 
+    load_checked(base_cif, "base")
     load_checked(steer_cif, "steer")
     load_checked(cryst_out, "c_out")
-    load_checked(cryst_in, "c_in")
 
     # Align kinase core excluding aC-helix (753-768 in auth numbering -> 56-75 in 1-based pred)
+    r_b = cmd.align("base and chain A and not resi 56-75 and name CA", "steer and chain A and not resi 56-75 and name CA")
     r_co = cmd.align("c_out and chain A and polymer and not resi 753-768 and name CA", "steer and chain A and not resi 56-75 and name CA")
-    r_ci = cmd.align("c_in and chain A and polymer and not resi 753-768 and name CA", "steer and chain A and not resi 56-75 and name CA")
-    print(f"[EGFR 36JV] core align: 36JV={r_co[0]:.2f} A, 9PMZ={r_ci[0]:.2f} A", flush=True)
+    print(f"[EGFR 36JV] core align: base={r_b[0]:.2f} A, 36JV={r_co[0]:.2f} A", flush=True)
 
     cmd.hide("everything")
 
@@ -443,16 +485,16 @@ def render_egfr():
     cmd.color("ice_cartoon", "steer and chain A")
     cmd.set("cartoon_transparency", 0.62, "steer and chain A")
 
-    # Swung aC-out helix (steer resi 57-73) in rich opaque teal
+    # Steered sharpened aC-out helix (steer resi 57-73) in rich opaque teal
     cmd.select("ac_out", "steer and chain A and resi 57-73")
     cmd.color("teal_open", "ac_out")
     cmd.set("cartoon_transparency", 0.04, "ac_out")
 
-    # Closed aC-in helix (9PMZ chain A resi 753-769) in slate
-    cmd.select("ac_in", "c_in and chain A and resi 753-769")
-    cmd.show("cartoon", "ac_in")
-    cmd.color("slate_closed", "ac_in")
-    cmd.set("cartoon_transparency", 0.12, "ac_in")
+    # ACTUAL unsteered OpenBind-0 aC-helix (base resi 57-73) in slate
+    cmd.select("ac_base", "base and chain A and resi 57-73")
+    cmd.show("cartoon", "ac_base")
+    cmd.color("slate_closed", "ac_base")
+    cmd.set("cartoon_transparency", 0.12, "ac_base")
 
     # Mint-teal back-pocket cavity around A1DJT
     cmd.create("pock_cav", "steer and chain A and (byres (steer and resn A1DJT around 4.5))")
@@ -460,6 +502,12 @@ def render_egfr():
     cmd.show("surface", "pock_cav")
     cmd.color("mint_cav", "pock_cav")
     cmd.set("transparency", 0.72, "pock_cav")
+
+    # ACTUAL unsteered OpenBind-0 A1DJT (bold slate sticks)
+    cmd.select("lig_base", "base and resn A1DJT")
+    cmd.show("sticks", "lig_base")
+    cmd.set("stick_radius", 0.24, "lig_base")
+    color_sticks_cpk("lig_base", "slate_closed")
 
     # Steered A1DJT (terracotta bold sticks)
     cmd.select("lig_steer", "steer and resn A1DJT")
@@ -474,15 +522,16 @@ def render_egfr():
     cmd.color("purple_cryst", "lig_cryst")
 
     print(
-        f"[EGFR 36JV] COM(A1DJT-cryst)={com_dist('lig_steer','lig_cryst'):.2f} A, "
-        f"aC-helix COM shift={com_dist('ac_out','ac_in'):.2f} A",
+        f"[EGFR 36JV] COM(steer-cryst)={com_dist('lig_steer','lig_cryst'):.2f} A, "
+        f"COM(base-cryst)={com_dist('lig_base','lig_cryst'):.2f} A, "
+        f"aC-helix COM shift(base->steer)={com_dist('ac_out','ac_base'):.2f} A",
         flush=True,
     )
 
-    cmd.orient("ac_out or ac_in or lig_steer")
+    cmd.orient("ac_out or ac_base or lig_steer or lig_base")
     cmd.turn("y", -30)
     cmd.turn("x", 15)
-    cmd.zoom("ac_out or ac_in or lig_steer", buffer=5.5)
+    cmd.zoom("ac_out or ac_base or lig_steer or lig_base", buffer=5.5)
     cmd.clip("slab", 62)
     save_panel("panel_s9_egfr")
 
@@ -553,29 +602,33 @@ def render_kras_nb84():
 
 
 def render_kras_36jm():
-    """Fig 8c: KRAS Q61H + CypA + A1AOL (36JM, Nov 2026) — Neomorphic molecular glue (DockQ 0.815)."""
+    """Fig 8c: KRAS Q61H + CypA + A1AOL (36JM, Nov 2026) — Neomorphic molecular glue,
+    showing ACTUAL unsteered A1AOL (1.45 A, slate sticks) alongside steered (1.24 A) & crystal."""
     setup_scene()
+    base_cif = os.path.join(RUNS, "kras_cypa_36jm_a1aol/arm0_unsteered/kras_cypa_36jm_a1aol_seed51_sample4.cif")
     steer_cif = os.path.join(RUNS, "kras_cypa_36jm_a1aol/w3_gentle_ppT135_plT13_b80/kras_cypa_36jm_a1aol_seed51_sample4.cif")
     cryst_cif = os.path.join(GT, "36JM.cif")
 
+    load_checked(base_cif, "base")
     load_checked(steer_cif, "steer")
     load_checked(cryst_cif, "cryst")
 
-    # Align crystal KRAS (chain A) onto steer KRAS (chain A), then pick the matching crystal A1AOL copy
+    # Align unsteered and crystal KRAS (chain A) onto steer KRAS (chain A)
+    r_b = cmd.align("base and chain A and name CA", "steer and chain A and name CA")
     r_c = cmd.align("cryst and chain A and polymer and name CA", "steer and chain A and name CA")
-    print(f"[36JM] KRAS align={r_c[0]:.2f} A", flush=True)
+    print(f"[36JM] KRAS align: base={r_b[0]:.2f} A, cryst={r_c[0]:.2f} A", flush=True)
 
     cmd.hide("everything")
 
     # KRAS Q61H (ice-blue cartoon)
     cmd.show("cartoon", "steer and chain A")
     cmd.color("ice_cartoon", "steer and chain A")
-    cmd.set("cartoon_transparency", 0.45, "steer and chain A")
+    cmd.set("cartoon_transparency", 0.48, "steer and chain A")
 
     # CypA (soft teal cartoon)
     cmd.show("cartoon", "steer and chain B")
     cmd.color("soft_teal", "steer and chain B")
-    cmd.set("cartoon_transparency", 0.40, "steer and chain B")
+    cmd.set("cartoon_transparency", 0.44, "steer and chain B")
 
     # Native GNP cofactor in KRAS (muted blue-gray sticks)
     cmd.select("kras_gnp", "steer and resn GNP")
@@ -588,7 +641,13 @@ def render_kras_36jm():
     cmd.hide("everything", "pock_cav")
     cmd.show("surface", "pock_cav")
     cmd.color("mint_cav", "pock_cav")
-    cmd.set("transparency", 0.72, "pock_cav")
+    cmd.set("transparency", 0.74, "pock_cav")
+
+    # Unsteered baseline A1AOL (slate sticks — already near pocket at 1.45 A!)
+    cmd.select("lig_base", "base and resn A1AOL")
+    cmd.show("sticks", "lig_base")
+    cmd.set("stick_radius", 0.24, "lig_base")
+    color_sticks_cpk("lig_base", "slate_closed")
 
     # Steered molecular glue A1AOL (terracotta bold sticks)
     cmd.select("lig_steer", "steer and resn A1AOL")
@@ -606,7 +665,11 @@ def render_kras_36jm():
     cmd.set("stick_radius", 0.20, "lig_cryst")
     cmd.color("purple_cryst", "lig_cryst")
 
-    print(f"[36JM] COM(A1AOL-cryst)={com_dist('lig_steer','lig_cryst'):.2f} A", flush=True)
+    print(
+        f"[36JM] COM(steer-cryst)={com_dist('lig_steer','lig_cryst'):.2f} A, "
+        f"COM(base-cryst)={com_dist('lig_base','lig_cryst'):.2f} A",
+        flush=True,
+    )
 
     cmd.orient("steer and (chain A or chain B)")
     cmd.turn("y", -18)
@@ -616,29 +679,33 @@ def render_kras_36jm():
 
 
 def render_arf1_1s9d():
-    """Fig 8d: Arf1-Sec7-GDP + Brefeldin A (1S9D) — Interfacial uncompetitive wedge (0.78 A)."""
+    """Fig 8d: Arf1-Sec7-GDP + Brefeldin A (1S9D) — Interfacial wedge,
+    showing ACTUAL unsteered AFB (slate sticks, 1.74 A / best 1.18 A) alongside steered (0.78 A) & crystal."""
     setup_scene()
+    base_cif = os.path.join(RUNS, "arf1_sec7_1s9d_bfa/arm0_unsteered/arf1_sec7_1s9d_bfa_seed51_sample2.cif")
     steer_cif = os.path.join(RUNS, "arf1_sec7_1s9d_bfa/w3_gentle_ppT15_plT14_b80/arf1_sec7_1s9d_bfa_seed52_sample0.cif")
     cryst_cif = os.path.join(GT, "1S9D.cif")
 
+    load_checked(base_cif, "base")
     load_checked(steer_cif, "steer")
     load_checked(cryst_cif, "cryst")
 
-    # Align crystal Arf1 (chain A) + Sec7 (chain E) onto steer (A=Arf1, B=Sec7)
+    # Align unsteered and crystal Arf1 (chain A) + Sec7 (chain E) onto steer (A=Arf1, B=Sec7)
+    r_b = cmd.align("base and (chain A or chain B) and name CA", "steer and (chain A or chain B) and name CA")
     r_c = cmd.align("cryst and (chain A or chain E) and polymer and name CA", "steer and (chain A or chain B) and name CA")
-    print(f"[1S9D] complex align={r_c[0]:.2f} A", flush=True)
+    print(f"[1S9D] complex align: base={r_b[0]:.2f} A, cryst={r_c[0]:.2f} A", flush=True)
 
     cmd.hide("everything")
 
     # Arf1 (ice-blue cartoon)
     cmd.show("cartoon", "steer and chain A")
     cmd.color("ice_cartoon", "steer and chain A")
-    cmd.set("cartoon_transparency", 0.48, "steer and chain A")
+    cmd.set("cartoon_transparency", 0.50, "steer and chain A")
 
     # Sec7 (soft teal cartoon)
     cmd.show("cartoon", "steer and chain B")
     cmd.color("soft_teal", "steer and chain B")
-    cmd.set("cartoon_transparency", 0.42, "steer and chain B")
+    cmd.set("cartoon_transparency", 0.45, "steer and chain B")
 
     # Native GDP in Arf1 (muted blue-gray sticks)
     cmd.select("arf_gdp", "steer and resn GDP")
@@ -651,7 +718,13 @@ def render_arf1_1s9d():
     cmd.hide("everything", "pock_cav")
     cmd.show("surface", "pock_cav")
     cmd.color("mint_cav", "pock_cav")
-    cmd.set("transparency", 0.72, "pock_cav")
+    cmd.set("transparency", 0.74, "pock_cav")
+
+    # Unsteered baseline Brefeldin A (AFB, slate sticks)
+    cmd.select("lig_base", "base and resn AFB")
+    cmd.show("sticks", "lig_base")
+    cmd.set("stick_radius", 0.25, "lig_base")
+    color_sticks_cpk("lig_base", "slate_closed")
 
     # Steered Brefeldin A (AFB, terracotta bold sticks)
     cmd.select("lig_steer", "steer and resn AFB")
@@ -665,7 +738,11 @@ def render_arf1_1s9d():
     cmd.set("stick_radius", 0.21, "lig_cryst")
     cmd.color("purple_cryst", "lig_cryst")
 
-    print(f"[1S9D] COM(AFB-cryst)={com_dist('lig_steer','lig_cryst'):.2f} A", flush=True)
+    print(
+        f"[1S9D] COM(steer-cryst)={com_dist('lig_steer','lig_cryst'):.2f} A, "
+        f"COM(base-cryst)={com_dist('lig_base','lig_cryst'):.2f} A",
+        flush=True,
+    )
 
     cmd.orient("steer and (chain A or chain B)")
     cmd.turn("y", 18)

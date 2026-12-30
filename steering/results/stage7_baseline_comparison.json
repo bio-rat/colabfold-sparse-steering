@@ -1,6 +1,6 @@
 {
   "meta": {
-    "note": "INTERNAL-ONLY Exp B: Clean Baseline Comparison vs 'Just Sample More' (OpenBind-0, recycles=10, steps=200, approx=2)",
+    "note": "Baseline Comparison vs Brute-Force Sampling (N=100), MSA Subsampling & High Noise (OpenBind-0, recycles=10, steps=200, approx=2)",
     "baselines": {
       "unsteered_n100": "20 seeds (s100..s119) x 5 samples = 100 folds, full MSA, default step-scale=1.5, unsteered",
       "msa_shallow16_n30": "6 seeds (s50..s55) x 5 samples = 30 folds, shallow-16 subsampled MSA, unsteered",

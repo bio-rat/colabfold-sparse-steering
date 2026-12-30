@@ -155,19 +155,19 @@ def main():
         curved_arrow=((0.67, 0.37), (0.64, 0.27), -0.22, C_TEAL),
     )
 
-    # Panel b: 9MJU (Jan 2026, Human WRN helicase + A1BL1 — now with Unsteered A1BL1 in closed trap!)
+    # Panel b: 9MJU (Jan 2026, Human WRN helicase + A1BL1 — with Unsteered A1BL1 in closed trap)
     style_card(
         ax_b,
         os.path.join(RAW, "panel_9mju_2026.png"),
         letter="b",
         title="WRN helicase + A1BL1 (9MJU, Jan 2026 — 17.1 Å hinge)",
-        subtitle="Inter-lobe softening swings C-lobe ~12 Å with both lobes intact (0.97 Å, 0 clashes)",
+        subtitle="Inter-lobe softening swings C-lobe ~12 Å (2/30 <2 Å, 0.97 Å best; Top-1 6.34 Å, 0% clash)",
         callouts=[
             ((0.60, 0.72), (0.80, 0.88), "Anchored N-lobe\n(rigid, 1.0 Å)", C_ICE, "center"),
             ((0.26, 0.56), (0.18, 0.87), "Swung holo C-lobe\n(intact, 1.5 Å)", C_TEAL, "center"),
             ((0.66, 0.24), (0.81, 0.13), "Closed apo C-lobe\n(6YHR)", C_SLATE, "center"),
-            ((0.52, 0.44), (0.80, 0.48), "Unsteered A1BL1\n(closed trap, 5.27 Å)", C_SLATE, "center"),
-            ((0.44, 0.49), (0.20, 0.14), "Steered A1BL1\n(0.97 Å, 0 clashes)", C_TERRA, "center"),
+            ((0.52, 0.44), (0.80, 0.48), "Unsteered A1BL1\n(closed trap, 5.31 Å)", C_SLATE, "center"),
+            ((0.44, 0.49), (0.20, 0.14), "Steered A1BL1\n(0.97 Å, 2/30 <2 Å)", C_TERRA, "center"),
             ((0.45, 0.51), (0.50, 0.88), "Crystal pose (9MJU)", C_PURPLE, "center"),
         ],
         legend_items=[

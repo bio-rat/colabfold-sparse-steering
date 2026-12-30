@@ -27,7 +27,7 @@ When two ligands compete for the exact same pocket, unsteered co-folding can suf
 | | Steer `FOL` only (`LIG_ASYM=C`, b80) | **MTX 0.32 (0.50) Å** | **MTX 30/30** (30/30 clean) | FOL 16.49 Å | **0.0% / 0.0%** | **MTX 94.2** | 0.897 / 0.885 |
 | | Steer `MTX` only (`LIG_ASYM=D`, b80) | **FOL 0.23 (0.48) Å** | **FOL 30/30** (30/30 clean) | MTX 16.20 Å | **0.0% / 0.0%** | **FOL 94.9** | 0.920 / 0.913 |
 
-**Key takeaway**: On HSP90α, unsteered OpenBind-0 memorizes 20 µM endogenous ADP (20/30) and ejects the 10,000× tighter clinical drug Luminespib (0/30, 4.88 Å); steering ADP alone recovers 30/30 Luminespib at 0.43 Å (`pLDDT 71.1 → 94.0`). On DHFR, steering reversibly toggles the single active site 30/30 with 0% clash between MTX (0.32 Å) and 180°-flipped FOL (0.23 Å) while leaving native NADPH untouched. Notably, global `ConfidenceHead` ranking scores track geometric/prior fit (`FOL 0.920 > MTX 0.897`, `ADP 0.899 > 2GJ 0.874`) rather than true thermodynamic ΔG, whereas per-ligand pLDDT on HSP90 favors the tighter inhibitor (`2GJ 94.0 > ADP 91.3`).
+**Key takeaway & `ConfidenceHead` limitation**: On HSP90α, unsteered OpenBind-0 memorizes 20 µM endogenous ADP (`20/30`) and ejects 1.7 nM Luminespib (`0/30`, `4.88 Å`); steering ADP alone recovers `30/30` Luminespib at `0.43 Å` (`pLDDT 71.1 → 94.0`). On DHFR, steering reversibly toggles the single active site `30/30` with `0%` clash between MTX (`0.32 Å`) and 180°-flipped FOL (`0.23 Å`) while leaving native NADPH untouched. **Important limitation**: Unmodified global `ConfidenceHead` ranking scores track PDB/geometric prior fit rather than thermodynamic ΔG — ranking the *weaker* ligand higher on **both** systems (`ADP 0.899 > 2GJ 0.874` despite 10,000× weaker affinity; `FOL 0.920 > MTX 0.897` despite 5,000× weaker affinity, and even per-ligand pLDDT on DHFR favors `FOL 94.9 > MTX 94.2`). Thus steering reliably generates both competing bound states, but blind affinity ranking requires an external physics/free-energy oracle. *(Note: aggressive `b145` arms on HSP90/DHFR incur `50–100%` clashes; use `b80` for clean competition toggling.)*
 
 ---
 
@@ -42,7 +42,7 @@ When two ligands compete for the exact same pocket, unsteered co-folding can suf
 | | Steer `STI` + mask ATP + `PP_TEMP=1.4` (b80) | 1N1 0.60 (1.73) Å | **STI 2.33 (8.69) Å** (COM 1.00 Å) | 0/30 | 13.3% / 0.0% | 0.850 / 0.837 |
 | | Steer `STI` + mask ATP + `PP_TEMP=1.8` (b80) | 1N1 0.61 (1.72) Å | STI 2.86 Å (`pLDDT 48.8 → 74.2`) | 0/30 | 20.0% / 3.3% | **0.893 / 0.891** |
 
-On both dual-pocket ABL1 complexes, steering the allosteric ligand into the myristoyl pocket while keeping the ATP-site drug native cleanly outperforms the counterfactual pocket swap (`+0.146` ranking / `+0.172` ipTM on `5MO4`; `+0.030` ranking / `+0.040` ipTM on `7N9G`).
+**Honest dual-pocket takeaway**: **`7N9G` (`Dasatinib + Imatinib`) is the true dual-pocket steering win**, where unsteered Imatinib jams off-pocket (`11.25 Å` mean, `pLDDT 48.8`) and steering relocates it `26.5 Å` into the myristoyl pocket (`2.33 Å`, COM `1.00 Å`, `pLDDT 74.2`, `ipTM 0.778 → 0.891`). On **`5MO4`**, unsteered OpenBind-0 already achieves `8/30` dual clean (`NIL 0.64 Å`, `AY7 1.31 Å`); steering matches `8/30` (`0%` clash) while cleanly rejecting counterfactual swaps (`+0.146` ranking / `+0.172` ipTM on `5MO4`; `+0.030` / `+0.040` on `7N9G`).
 
 ---
 
@@ -60,7 +60,7 @@ On both dual-pocket ABL1 complexes, steering the allosteric ligand into the myri
 | | Steer Copy C (`exclAF2_R12_llT15_b100`) | 1.92 (6.86) Å | 3.03 (7.28) Å | 0/30 | 70.0% / **0.0%** | **0.840 / 0.827** |
 | **CYP3A4 + HEM + 2× KLN (`2V0M`)** *(Honest Boundary)* | Unsteered / Steered | 3.06 → 2.63 Å | 2.20 Å | 0/30 | 43.3% / 10.0% | 0.876 / 0.854 |
 
-Providing the true 2:1 stoichiometry on **PPARγ `3K8S`** immediately cracks Stage 8's 0/30 single-ligand negative, placing both copies cleanly inside the Y-shaped pocket (`0.67 Å` min on `siteB_omega`, 6/30 clean dual `<2 Å`, 0% LL clash). On 13-day-old **PPARγ `9ZL6`** (Dec 2026), asymmetric Copy-C steering cracks `site2 < 2 Å` (1.29 Å) and eliminates LL clashes (13.3% → 0%), though simultaneous dual `<2 Å` remains 0/30; **CYP3A4 `2V0M`** remains an honest hard boundary (0/30 dual `<2 Å`).
+**Stoichiometry lesson (NOT a steering win on `3K8S`)**: Providing true `2:1` stoichiometry on **PPARγ `3K8S`** immediately cracks Stage 8's `0/30` single-ligand negative — and **two-ligand UNSTEERED (`6/30` dual clean, `0.67 Å` min) beats steered (`5/30`, `0.71 Å`)**, proving that Stage 8's `0/30` failure was a stoichiometry miss rather than a steering limitation! On Dec 2026 **PPARγ `9ZL6`**, asymmetric Copy-C steering cracks `site2 < 2 Å` (`1.29 Å`, `1/30`) and eliminates LL clashes (`13.3% → 0%`), though simultaneous dual `<2 Å` remains `0/30`; **CYP3A4 `2V0M`** remains an honest hard boundary (`0/30`).
 
 ### 4b. Uncompetitive Substrate-Stacked Complexes (Honest Positive Baselines)
 
@@ -85,6 +85,11 @@ Unsteered OpenBind-0 already generalizes cleanly to both post-cutoff IMPDH subst
 | | | Gentle (`ppT135_plNat` / `ppT15_plT14`) | **`AFB 0.78–0.97 (3.37) Å`** · `DockQ 0.754` | **4/30** | **36.7%** | **0.831** |
 | **SMARCA2–VCB + PROTAC P1 (`9HYN`, 2025)** | Ternary PROTAC | Unsteered → Gentle | `DockQ max 0.660` · `A1IYO 0.91 Å` (steering weakens interface) | 6/30 → 3/30 | 0.0% | — |
 
+> **Honest Stage 9 caveats & Official `PoseBusters 0.7.1` audit**:
+> - **EGFR `36JV`**: Unsteered OpenBind-0 *already* switches `25/30` (`83%`) to αC-out (`sw_holo 2.56 Å`, `A1DJT 2.46 Å` mean); surgical steering sharpens αC (`2.56 → 1.34 Å`) and lifts clean `<2 Å` docking `1/30 → 14/30` (`0.95 Å`), at the cost of higher arm clashes (`10.0% → 53.3%`). Furthermore, `36JV` has `1,451` pre-2021 EGFR homologs and moderate ligand similarity (`max Tanimoto = 0.494` vs `TOV` in `6WA2`).
+> - **`36JM` & `1S9D` (marginal/exploratory)**: On `36JM`, steering unlocks a single `1/30` High-CAPRI sample (`0.815`) while reducing clean passers (`3/30 → 2/30`); on `1S9D`, clean gain (`3/30 → 4/30`) is within sampling noise with `36.7%` clashes remaining.
+> - **Official `PoseBusters 0.7.1` (`posebusters_official_audit.json`)**: Across Stage 9 showcases, steered structures pass `7/10` (`6LTI` `2GJ`, `1U72` `MTX`, `2W3M` `FOL`, `5MO4` `NIL` & `AY7`, `3K8S` `Z27B`, `36JM` `A1AOL`) vs `5/10` unsteered; `3K8S` `Z27C`, `36JV`, and `1S9D` fail strict `0.75× vdW` `minimum_distance_to_protein` (`36JV` & `1S9D` also fail unsteered).
+
 ---
 
 ## 6. Antibody–Antigen Steering & Honest Boundaries
@@ -98,7 +103,7 @@ Unsteered OpenBind-0 already generalizes cleanly to both post-cutoff IMPDH subst
 | **VHH–CTX `9S9E` Site 2** *(Honest Boundary)* | All 9 arms (1:1 & 2:1) | 0.025–0.044 (max 0.096) | 0 / 0 / 0 | 0.75 / 1.33 Å | `PP_RES_B` cleanly turns off Site 1 (`14/30 → 0/30`), but non-canonical HV4 exosite Site 2 has no accessible basin |
 | **Fab JAR4 + fHbp (`8UP2`)** *(Honest Boundary)* | All 7 arms | 0.007–0.009 (max 0.046) | 0 / 0 / 0 | 1.17–1.33 / 1.12–1.38 Å | True-epitope contact overlap rises `0.08 → 0.42`, but no convergent Fab docking basin exists |
 
-**Boundary takeaway**: Antibody–antigen steering cleanly unlocks **hidden but present** epitope basins blindly (`8BE3`, jumping from `0.009` decoy lock to Medium CAPRI `DockQ = 0.541` with both monomers `<1.0 Å`), while honestly revealing **genuinely absent** basins (`8UP2`, `9S9E` Site 2) where blocking the decoy still yields `0/30` docked passes.
+**Boundary & blind-ranking takeaway**: On `8BE3`, 100% blind cross-chain softening rescues a **`1/30`** Medium CAPRI pose (`DockQ = 0.541`, `fnat = 0.50`, `iRMS = 2.18 Å`, both monomers `<1.0 Å`), **but unmodified `ConfidenceHead` fails to rank it Top-1** (across all 14 arms / 420 folds, Top-1 remains Incorrect: `DockQ = 0.136` at `rk = 0.60` vs the `0.541` pose at `rk = 0.59`, and aggressive decoy-block arms suffer clash penalties `rk_mean = -6.08 / -2.72`). On genuinely absent basins (`8UP2`, `9S9E` Site 2), blocking the decoy still yields `0/30` docked passes.
 
 ---
 

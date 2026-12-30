@@ -1,0 +1,435 @@
+{
+  "meta": {
+    "cutoff_date": "2021-09-30",
+    "fp": "Morgan(r=2,2048b)"
+  },
+  "targets": [
+    {
+      "pdb_id": "8TK3",
+      "release_date": "2024-08-14",
+      "label": "Human VHR (DUSP3) phosphatase",
+      "ligand_ccd": "I2X",
+      "ligand_smiles": "c1c(ncnc1O)C(F)F",
+      "polymers": [
+        {
+          "entity_id": 1,
+          "desc": "Dual specificity protein phosphatase 3",
+          "len": 183,
+          "n_pre2021_homolog_entities": 45,
+          "max_pre2021_seq_id_pct": 100.0,
+          "top_pre2021_homolog": "1VHR",
+          "top5_homologs": [
+            {
+              "pdb_id": "1VHR",
+              "entity": "1VHR_1",
+              "seq_id_pct": 100.0
+            },
+            {
+              "pdb_id": "3F81",
+              "entity": "3F81_1",
+              "seq_id_pct": 100.0
+            },
+            {
+              "pdb_id": "1J4X",
+              "entity": "1J4X_1",
+              "seq_id_pct": 99.5
+            },
+            {
+              "pdb_id": "2PQ5",
+              "entity": "2PQ5_1",
+              "seq_id_pct": 42.1
+            },
+            {
+              "pdb_id": "2Y96",
+              "entity": "2Y96_1",
+              "seq_id_pct": 38.8
+            }
+          ]
+        }
+      ],
+      "n_homolog_pdbs_scanned_for_ligands": 45,
+      "n_unique_pre2021_ligands_compared": 4,
+      "max_morgan_tanimoto": 0.079,
+      "nearest_pre2021_ligand_ccd": "CJA",
+      "nearest_pre2021_ligand_pdb": "6MC1"
+    },
+    {
+      "pdb_id": "9HFH",
+      "release_date": "2025-11-26",
+      "label": "Human TRF1 TRFH domain",
+      "ligand_ccd": "A1ITZ",
+      "ligand_smiles": "c1ccnc(c1)c2nc(on2)C3CCC3",
+      "polymers": [
+        {
+          "entity_id": 1,
+          "desc": "Telomeric repeat-binding factor 1",
+          "len": 224,
+          "n_pre2021_homolog_entities": 5,
+          "max_pre2021_seq_id_pct": 100.0,
+          "top_pre2021_homolog": "3BQO",
+          "top5_homologs": [
+            {
+              "pdb_id": "3BQO",
+              "entity": "3BQO_1",
+              "seq_id_pct": 100.0
+            },
+            {
+              "pdb_id": "1H6O",
+              "entity": "1H6O_1",
+              "seq_id_pct": 100.0
+            },
+            {
+              "pdb_id": "5WIR",
+              "entity": "5WIR_2",
+              "seq_id_pct": 100.0
+            },
+            {
+              "pdb_id": "5XUP",
+              "entity": "5XUP_1",
+              "seq_id_pct": 100.0
+            },
+            {
+              "pdb_id": "3L82",
+              "entity": "3L82_1",
+              "seq_id_pct": 98.6
+            }
+          ]
+        }
+      ],
+      "n_homolog_pdbs_scanned_for_ligands": 5,
+      "n_unique_pre2021_ligands_compared": 0,
+      "max_morgan_tanimoto": 0.0,
+      "nearest_pre2021_ligand_ccd": null,
+      "nearest_pre2021_ligand_pdb": null
+    },
+    {
+      "pdb_id": "9RED",
+      "release_date": "2025-12-31",
+      "label": "Human PKA catalytic subunit",
+      "ligand_ccd": "A1JEV",
+      "ligand_smiles": "CNC(=O)[C@@H](c1ccc(cc1)Cl)N2CCC[C@H]2C(=O)O",
+      "polymers": [
+        {
+          "entity_id": 1,
+          "desc": "cAMP-dependent protein kinase catalytic subunit alpha",
+          "len": 353,
+          "n_pre2021_homolog_entities": 1222,
+          "max_pre2021_seq_id_pct": 100.0,
+          "top_pre2021_homolog": "4WIH",
+          "top5_homologs": [
+            {
+              "pdb_id": "4WIH",
+              "entity": "4WIH_1",
+              "seq_id_pct": 100.0
+            },
+            {
+              "pdb_id": "5LCP",
+              "entity": "5LCP_1",
+              "seq_id_pct": 100.0
+            },
+            {
+              "pdb_id": "5LCQ",
+              "entity": "5LCQ_1",
+              "seq_id_pct": 100.0
+            },
+            {
+              "pdb_id": "5LCR",
+              "entity": "5LCR_1",
+              "seq_id_pct": 100.0
+            },
+            {
+              "pdb_id": "5LCT",
+              "entity": "5LCT_1",
+              "seq_id_pct": 100.0
+            }
+          ]
+        }
+      ],
+      "n_homolog_pdbs_scanned_for_ligands": 100,
+      "n_unique_pre2021_ligands_compared": 70,
+      "max_morgan_tanimoto": 0.175,
+      "nearest_pre2021_ligand_ccd": "BJQ",
+      "nearest_pre2021_ligand_pdb": "5N3I"
+    },
+    {
+      "pdb_id": "9PRE",
+      "release_date": "2026-03-25",
+      "label": "E. coli DsbA oxidoreductase",
+      "ligand_ccd": "A1CJH",
+      "ligand_smiles": "Cc1cc(no1)C(=O)Nc2cccc(c2)C#CC(=O)O",
+      "polymers": [
+        {
+          "entity_id": 1,
+          "desc": "Thiol:disulfide interchange protein DsbA",
+          "len": 188,
+          "n_pre2021_homolog_entities": 222,
+          "max_pre2021_seq_id_pct": 100.0,
+          "top_pre2021_homolog": "1A23",
+          "top5_homologs": [
+            {
+              "pdb_id": "1A23",
+              "entity": "1A23_1",
+              "seq_id_pct": 100.0
+            },
+            {
+              "pdb_id": "1A24",
+              "entity": "1A24_1",
+              "seq_id_pct": 100.0
+            },
+            {
+              "pdb_id": "1A2J",
+              "entity": "1A2J_1",
+              "seq_id_pct": 100.0
+            },
+            {
+              "pdb_id": "1A2L",
+              "entity": "1A2L_1",
+              "seq_id_pct": 100.0
+            },
+            {
+              "pdb_id": "1A2M",
+              "entity": "1A2M_1",
+              "seq_id_pct": 100.0
+            }
+          ]
+        }
+      ],
+      "n_homolog_pdbs_scanned_for_ligands": 100,
+      "n_unique_pre2021_ligands_compared": 4,
+      "max_morgan_tanimoto": 0.16,
+      "nearest_pre2021_ligand_ccd": "EG6",
+      "nearest_pre2021_ligand_pdb": "4WEY"
+    },
+    {
+      "pdb_id": "9MJU",
+      "release_date": "2026-01-14",
+      "label": "Human WRN helicase",
+      "ligand_ccd": "A1BL1",
+      "ligand_smiles": "CC(=O)Nc1ccc(cc1)C(F)(F)F",
+      "polymers": [
+        {
+          "entity_id": 1,
+          "desc": "Bifunctional 3'-5' exonuclease/ATP-dependent helicase WRN",
+          "len": 443,
+          "n_pre2021_homolog_entities": 29,
+          "max_pre2021_seq_id_pct": 96.2,
+          "top_pre2021_homolog": "6YHR",
+          "top5_homologs": [
+            {
+              "pdb_id": "6YHR",
+              "entity": "6YHR_1",
+              "seq_id_pct": 96.2
+            },
+            {
+              "pdb_id": "4TMU",
+              "entity": "4TMU_1",
+              "seq_id_pct": 37.5
+            },
+            {
+              "pdb_id": "6CRM",
+              "entity": "6CRM_1",
+              "seq_id_pct": 37.5
+            },
+            {
+              "pdb_id": "1OYW",
+              "entity": "1OYW_1",
+              "seq_id_pct": 36.3
+            },
+            {
+              "pdb_id": "1OYY",
+              "entity": "1OYY_1",
+              "seq_id_pct": 36.3
+            }
+          ]
+        }
+      ],
+      "n_homolog_pdbs_scanned_for_ligands": 29,
+      "n_unique_pre2021_ligands_compared": 4,
+      "max_morgan_tanimoto": 0.161,
+      "nearest_pre2021_ligand_ccd": "RY8",
+      "nearest_pre2021_ligand_pdb": "7AUD"
+    },
+    {
+      "pdb_id": "36JV",
+      "release_date": "2026-12-02",
+      "label": "Human EGFR kinase (aC-out)",
+      "ligand_ccd": "A1DJT",
+      "ligand_smiles": "CCc1[nH]c(c(n1)c2cccc(c2)NC(=O)c3cccc4c3NC(=O)CCN4)c5ccnc(c5)NC(=O)C",
+      "polymers": [
+        {
+          "entity_id": 1,
+          "desc": "Epidermal growth factor receptor",
+          "len": 328,
+          "n_pre2021_homolog_entities": 1451,
+          "max_pre2021_seq_id_pct": 100.0,
+          "top_pre2021_homolog": "4ZSE",
+          "top5_homologs": [
+            {
+              "pdb_id": "4ZSE",
+              "entity": "4ZSE_1",
+              "seq_id_pct": 100.0
+            },
+            {
+              "pdb_id": "5D41",
+              "entity": "5D41_1",
+              "seq_id_pct": 100.0
+            },
+            {
+              "pdb_id": "5X2A",
+              "entity": "5X2A_1",
+              "seq_id_pct": 100.0
+            },
+            {
+              "pdb_id": "5X2C",
+              "entity": "5X2C_1",
+              "seq_id_pct": 100.0
+            },
+            {
+              "pdb_id": "5X2F",
+              "entity": "5X2F_1",
+              "seq_id_pct": 100.0
+            }
+          ]
+        }
+      ],
+      "n_homolog_pdbs_scanned_for_ligands": 100,
+      "n_unique_pre2021_ligands_compared": 65,
+      "max_morgan_tanimoto": 0.494,
+      "nearest_pre2021_ligand_ccd": "TOV",
+      "nearest_pre2021_ligand_pdb": "6WA2"
+    },
+    {
+      "pdb_id": "36JM",
+      "release_date": "2026-11-11",
+      "label": "Human KRAS Q61H + CypA molecular glue",
+      "ligand_ccd": "A1AOL",
+      "ligand_smiles": "CCC(=O)N1CC[C@@H](C1)C(=O)N(C)[C@@H](C(C)C)C(=O)N[C@H]2Cc3cc(cc(c3)O)-c4ccc5c(c4)c(c(n5CC)c6cccnc6[C@H](C)OC)CC(COC(=O)[C@@H]7CCCN(C2=O)N7)(C)C",
+      "polymers": [
+        {
+          "entity_id": 1,
+          "desc": "Isoform 2B of GTPase KRas",
+          "len": 170,
+          "n_pre2021_homolog_entities": 914,
+          "max_pre2021_seq_id_pct": 100.0,
+          "top_pre2021_homolog": "3GFT",
+          "top5_homologs": [
+            {
+              "pdb_id": "3GFT",
+              "entity": "3GFT_1",
+              "seq_id_pct": 100.0
+            },
+            {
+              "pdb_id": "5OCO",
+              "entity": "5OCO_1",
+              "seq_id_pct": 100.0
+            },
+            {
+              "pdb_id": "5OCT",
+              "entity": "5OCT_1",
+              "seq_id_pct": 100.0
+            },
+            {
+              "pdb_id": "6F76",
+              "entity": "6F76_1",
+              "seq_id_pct": 99.4
+            },
+            {
+              "pdb_id": "6FA1",
+              "entity": "6FA1_1",
+              "seq_id_pct": 99.4
+            }
+          ]
+        },
+        {
+          "entity_id": 2,
+          "desc": "Peptidyl-prolyl cis-trans isomerase A",
+          "len": 166,
+          "n_pre2021_homolog_entities": 356,
+          "max_pre2021_seq_id_pct": 99.4,
+          "top_pre2021_homolog": "1AK4",
+          "top5_homologs": [
+            {
+              "pdb_id": "1AK4",
+              "entity": "1AK4_1",
+              "seq_id_pct": 99.4
+            },
+            {
+              "pdb_id": "1BCK",
+              "entity": "1BCK_1",
+              "seq_id_pct": 99.4
+            },
+            {
+              "pdb_id": "1CWA",
+              "entity": "1CWA_1",
+              "seq_id_pct": 99.4
+            },
+            {
+              "pdb_id": "1CWB",
+              "entity": "1CWB_1",
+              "seq_id_pct": 99.4
+            },
+            {
+              "pdb_id": "1CWC",
+              "entity": "1CWC_1",
+              "seq_id_pct": 99.4
+            }
+          ]
+        }
+      ],
+      "n_homolog_pdbs_scanned_for_ligands": 150,
+      "n_unique_pre2021_ligands_compared": 45,
+      "max_morgan_tanimoto": 0.215,
+      "nearest_pre2021_ligand_ccd": "SFM",
+      "nearest_pre2021_ligand_pdb": "1NMK"
+    },
+    {
+      "pdb_id": "9ZL6",
+      "release_date": "2026-12-16",
+      "label": "Human PPARg LBD (2:1)",
+      "ligand_ccd": "A1L0U",
+      "ligand_smiles": "Cc1c(c(nc(n1)C)C(=O)NCC(=O)O)O",
+      "polymers": [
+        {
+          "entity_id": 1,
+          "desc": "Peroxisome proliferator-activated receptor gamma",
+          "len": 287,
+          "n_pre2021_homolog_entities": 726,
+          "max_pre2021_seq_id_pct": 99.3,
+          "top_pre2021_homolog": "2YFE",
+          "top5_homologs": [
+            {
+              "pdb_id": "2YFE",
+              "entity": "2YFE_1",
+              "seq_id_pct": 99.3
+            },
+            {
+              "pdb_id": "3ADS",
+              "entity": "3ADS_1",
+              "seq_id_pct": 99.3
+            },
+            {
+              "pdb_id": "3ADT",
+              "entity": "3ADT_1",
+              "seq_id_pct": 99.3
+            },
+            {
+              "pdb_id": "3ADU",
+              "entity": "3ADU_1",
+              "seq_id_pct": 99.3
+            },
+            {
+              "pdb_id": "3ADV",
+              "entity": "3ADV_1",
+              "seq_id_pct": 99.3
+            }
+          ]
+        }
+      ],
+      "n_homolog_pdbs_scanned_for_ligands": 100,
+      "n_unique_pre2021_ligands_compared": 77,
+      "max_morgan_tanimoto": 0.219,
+      "nearest_pre2021_ligand_ccd": "MLA",
+      "nearest_pre2021_ligand_pdb": "7CXL"
+    }
+  ]
+}

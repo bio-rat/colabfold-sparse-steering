@@ -336,10 +336,12 @@ def render_4w57():
     cmd.set("stick_radius", 0.18, "lig_cryst")
     cmd.color("purple_cryst", "lig_cryst")
 
-    # Unsteered baseline n-butylbenzene (slate sticks in closed F-helix state)
+    # Unsteered baseline n-butylbenzene (bold slate sticks + subtle spheres so it pops clearly vs steered alt A!)
     cmd.select("lig_base", "base and resn N4B")
     cmd.show("sticks", "lig_base")
-    cmd.set("stick_radius", 0.20, "lig_base")
+    cmd.set("stick_radius", 0.25, "lig_base")
+    cmd.show("spheres", "lig_base")
+    cmd.set("sphere_scale", 0.22, "lig_base")
     color_sticks_cpk("lig_base", "slate_closed")
 
     # Dashed shift indicator on Ala112 CA (2.55 A F-helix shift)
@@ -349,11 +351,11 @@ def render_4w57():
     cmd.set("dash_radius", 0.10, "fhelix_shift")
     cmd.set("dash_gap", 0.28, "fhelix_shift")
 
-    cmd.orient("fhelix_open or fhelix_closed or lig_steer")
-    cmd.turn("x", 15)
-    cmd.turn("y", -28)
-    cmd.zoom("fhelix_open or fhelix_closed or lig_steer", buffer=5.8)
-    cmd.clip("slab", 45)
+    cmd.orient("fhelix_open or fhelix_closed or lig_steer or lig_base")
+    cmd.turn("x", 22)
+    cmd.turn("y", -38)
+    cmd.zoom("fhelix_open or fhelix_closed or lig_steer or lig_base", buffer=5.2)
+    cmd.clip("slab", 48)
 
     cmd.png(os.path.join(OUT_RAW, "panel_4w57.png"), width=1400, height=1100, dpi=300, ray=1)
     cmd.save(os.path.join(OUT_PSE, "panel_4w57.pse"))

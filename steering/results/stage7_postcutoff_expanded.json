@@ -1,6 +1,6 @@
 {
   "meta": {
-    "note": "INTERNAL-ONLY Exp C: Coupled 9PRE Steering (C1) + Expanded Post-Cutoff 2024-2026 Panel (C2: 9RED, 9HFH, 9MJU)"
+    "note": "Coupled 9PRE Steering + Expanded Post-Cutoff 2024-2026 Panel (9RED, 9HFH, 9MJU)"
   },
   "targets": {
     "dsba_9pre_2026_coupled": {

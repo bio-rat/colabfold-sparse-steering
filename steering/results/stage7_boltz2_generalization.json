@@ -1,6 +1,6 @@
 {
   "meta": {
-    "note": "INTERNAL-ONLY Exp A: Cross-Model Generalization on Boltz-2 (af3am-boltz2, recycles=3, steps=200, s50..s55 = 30 samples/arm)",
+    "note": "Cross-Model Generalization on Boltz-2 (af3am-boltz2, recycles=3, steps=200, s50..s55 = 30 samples/arm)",
     "model": "boltz2",
     "auto_masks": {
       "tem1_cbt_1pzo": {

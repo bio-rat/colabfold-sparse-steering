@@ -75,12 +75,12 @@ def main():
     models_data = data["models"]
 
     model_specs = [
-        ("openbind0", "OpenBind-0", "trunk + diff"),
-        ("boltz2", "Boltz-2", "trunk + diff"),
-        ("rosettafold3", "RoseTTAFold3", "trunk + diff"),
-        ("chai1", "Chai-1", "diff only"),
-        ("protenix2", "Protenix-2", "diff + anneal"),
-        ("intellifold2", "IntelliFold-v2", "diff + anneal"),
+        ("openbind0", "OpenBind-0", "trunk+diff+anneal"),
+        ("boltz2", "Boltz-2", "trunk+diff+anneal"),
+        ("rosettafold3", "RoseTTAFold3", "trunk+diff+anneal"),
+        ("protenix2", "Protenix-2", "diff+anneal only"),
+        ("intellifold2", "IntelliFold-v2", "diff+anneal only"),
+        ("chai1", "Chai-1", "diff only, no anneal"),
     ]
     n_m = len(model_specs)
     y_pos = np.arange(n_m)[::-1]  # top to bottom
@@ -265,9 +265,9 @@ def main():
                columnspacing=1.0, handletextpad=0.4, fontsize=8.0)
 
     # =========================================================================
-    # PANEL D: Oct 2024 Rigid Specificity Control (9BT4, m2_temp250_b80)
+    # PANEL D: Oct 2024 Rigid Specificity Control (9BT4, m2_temp250_b80) — Honest Calibration Audit
     # =========================================================================
-    style_log_rmsd_axis(axD, xmin=0.28, xmax=160.0, ticks=(0.5, 1, 2, 5, 10, 40))
+    style_log_rmsd_axis(axD, xmin=0.28, xmax=260.0, ticks=(0.5, 1, 2, 5, 10, 40))
     axD.axvspan(0.28, 1.0, color=C_BLUE, alpha=0.06, zorder=0)
     axD.axvline(1.0, color=C_BLUE, ls="-.", lw=0.9, alpha=0.55, zorder=1)
 
@@ -278,52 +278,66 @@ def main():
         s = t["m2_temp250_b80"]
         u_top1 = u["top1_by_ranking_score"]["bisy_rmsd"] if "top1_by_ranking_score" in u else u["top1_rk_bisy"]
         s_top1 = s["top1_by_ranking_score"]["bisy_rmsd"] if "top1_by_ranking_score" in s else s["top1_rk_bisy"]
-        fp_beats = s["off_pocket_fp_beats_true_rk_n"]
+        in2 = s["in_pocket_2A_n"]
+        off5 = s["off_pocket_5A_n"]
+        fp_lig = s.get("off_pocket_fp_lig_iptm_ge_080_n", 0)
 
-        col_s = C_GREEN if s_top1 < 1.0 else C_ORANGE
+        if in2 == 30 and s_top1 < 1.0:
+            col_s = C_GREEN
+            lbl = f"{s_top1:.2f} Å  (30/30 <2 Å)"
+        elif mkey == "intellifold2":
+            col_s = C_ORANGE
+            lbl = f"{s_top1:.2f} Å  (27/30; 3 lig_ipTM≥0.8 FP)"
+        elif mkey == "boltz2":
+            col_s = C_ORANGE
+            lbl = f"{s_top1:.2f} Å  (11/30 <2 Å; 19/30 >5 Å)"
+        else:
+            col_s = C_VERM
+            lbl = f"{s_top1:.1f} Å Top-1 (0/30 <2 Å; RF3 drifts)"
+
         axD.plot([u_top1, s_top1], [y, y], "-", color="#9CA3AF", lw=1.4, zorder=2)
         axD.scatter(u_top1, y, facecolors="white", edgecolors=C_GRAY, marker="o", s=60, lw=1.4, zorder=4)
         axD.scatter(s_top1, y, color=col_s, marker="^", s=70, zorder=5, edgecolors="white", lw=0.7)
 
-        if s_top1 < 1.0:
-            lbl = f"{s_top1:.2f} Å  (0 FP)"
+        if s_top1 < 2.0:
             axD.text(max(u_top1, s_top1) * 1.18, y, lbl, va="center", ha="left",
-                     fontsize=8.2, fontweight="bold", color=C_GREEN, bbox=txt_bg, zorder=6)
+                     fontsize=7.6, fontweight="bold", color=col_s if col_s != C_ORANGE else "#B45309",
+                     bbox=txt_bg, zorder=6)
         else:
-            lbl = f"{s_top1:.1f} Å (lig_ipTM ↓, 0 FP)"
-            axD.text(s_top1 * 0.85, y + 0.24, lbl, va="bottom", ha="right",
-                     fontsize=7.8, fontweight="bold", color="#B45309", bbox=txt_bg, zorder=6)
+            axD.text(s_top1 * 0.85, y + 0.22, lbl, va="bottom", ha="right",
+                     fontsize=7.5, fontweight="bold", color=C_VERM, bbox=txt_bg, zorder=6)
 
     axD.text(0.95, n_m - 0.34, "1 Å", ha="right", va="top", fontsize=7.4, color=C_BLUE, fontweight="bold")
     axD.text(1.92, n_m - 0.34, "2 Å", ha="right", va="top", fontsize=7.4, color=C_GREEN, fontweight="bold")
 
-    # Summary specificity callout box in lower-right open space
+    # Honest specificity + 8TK3 note placed cleanly in open right-middle space (zero overlap with Chai-1!)
     axD.text(
-        0.97, 0.08,
-        "0 false-positive pockets\nbeating crystal across 6/6 models\n5/6 preserve <1.0 Å Top-1",
-        transform=axD.transAxes, ha="right", va="bottom", fontsize=8.1, fontweight="bold",
+        0.98, 0.04,
+        "b145: 4/6 break Top-1 or clash 30–83%\n8TK3: Chai-1 3.96 Å (10/30); 0/30 others",
+        transform=axD.transAxes, ha="right", va="bottom", fontsize=7.2, fontweight="semibold",
         color=C_DARK,
-        bbox=dict(boxstyle="round,pad=0.38", facecolor="#ECFDF5", edgecolor=C_GREEN, lw=1.0),
+        bbox=dict(boxstyle="round,pad=0.30", facecolor="#FFFBEB", edgecolor="#F59E0B", lw=0.95),
     )
 
-    axD.set_title("d   Rigid Control (9BT4, Oct 2024): 0 False Positives (6/6)", loc="left", pad=10)
+    axD.set_title("d   Rigid Control (9BT4, m2_temp250_b80): Calibration & Gating Audit", loc="left", pad=10)
     axD.set_xlabel("Unmodified ConfidenceHead Top-1 BiSyRMSD (Å, log scale)")
     legD = [
-        Line2D([0], [0], marker="o", color="w", markerfacecolor="white", markeredgecolor=C_GRAY, markeredgewidth=1.4, ms=7.0, label="Unsteered Top-1"),
-        Line2D([0], [0], marker="^", color="w", markerfacecolor=C_GREEN, ms=7.2, label="Blind steered Top-1 (<1.0 Å)"),
-        Line2D([0], [0], marker="^", color="w", markerfacecolor=C_ORANGE, ms=7.2, label="Excursion flagged by ipTM (0 FP)"),
+        Line2D([0], [0], marker="o", color="w", markerfacecolor="white", markeredgecolor=C_GRAY, markeredgewidth=1.4, ms=7.0, label="Unsteered Top-1 (30/30 <2 Å)"),
+        Line2D([0], [0], marker="^", color="w", markerfacecolor=C_GREEN, ms=7.2, label="30/30 <2 Å preserved"),
+        Line2D([0], [0], marker="^", color="w", markerfacecolor=C_ORANGE, ms=7.2, label="Partial drift / FP (needs calibration)"),
+        Line2D([0], [0], marker="^", color="w", markerfacecolor=C_VERM, ms=7.2, label="Off-pocket Top-1 (0/30 <2 Å)"),
     ]
     axD.legend(handles=legD, loc="upper center", bbox_to_anchor=(0.50, -0.20), ncol=2,
-               columnspacing=1.0, handletextpad=0.4, fontsize=8.0)
+               columnspacing=1.0, handletextpad=0.4, fontsize=7.8)
 
     fig.suptitle(
-        "Zero-Code-Change Steering Transfer Across 6 Independent Open-Source AF3-Class Co-Folding Models",
+        "Cross-Model Steering Transfer Across 6 Open-Source AF3-Class Co-Folding Models",
         fontsize=13.2, fontweight="bold", color=C_DARK, y=0.992,
     )
     fig.text(
         0.5, 0.960,
-        "Identical compiled attention-steering hooks (zero retraining, zero code edits) evaluated on 30 samples/arm across all 6 open-source architectures",
-        ha="center", va="top", fontsize=9.5, color="#4B5563",
+        "Same steering binary (30 samples/arm): trunk+annealed diff (OpenBind-0, Boltz-2, RF3) vs annealed diff-only (Protenix-2, IntelliFold-v2) vs diff-only (Chai-1)",
+        ha="center", va="top", fontsize=9.1, color="#4B5563",
     )
 
     plt.tight_layout(rect=[0.0, 0.04, 1.0, 0.942], h_pad=5.4, w_pad=2.2)

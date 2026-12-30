@@ -10,9 +10,9 @@ Dissecting the inference pipeline (`steering/patch/colabfold_cuda_steering.patch
    - In both the 48-block **Pairformer trunk** (`TriAttn` pair bias $B^{\text{trunk}}_{h,ij}$ across 11 recycles) and the 24-block **Diffusion Transformer** (`TCACHE.biasHalf` and quantized FP8 `TCACHE.bias8`), token pairs partition cleanly into intra-protein (`role 0/1 ↔ 0/1`), intra-ligand (`role 2 ↔ 2`), and **cross-entity `polymer ↔ ligand` (`role 0/1 ↔ 2`)**.
    - Modulating **strictly cross-entity `polymer ↔ ligand` biases** leaves **100% of `protein ↔ protein` folding weights and `ligand ↔ ligand` geometry untouched** — and keeping **`ConfidenceHead` 100% unhooked (`AF3_STEER_CLEAN_CONF=1`)** preserves `ipTM` and `ranking_score` as an honest zero-shot pose-quality oracle!
 2. **The Two-Stage Diffusion Noise-Schedule ($\sigma(t)$) Commitment Law**:
-   - Under the 200-step geometric noise schedule ($\sigma_1 = 160\text{ Å} \to \sigma_{160} = 0.084\text{ Å} \to \sigma_{200} = 0.002\text{ Å}$, decay $\approx 0.9384$/step):
-     - At **`step 80`**, $\sigma(80) \approx 13.7\text{ Å}$: large enough for **`22–28 Å` inter-domain pocket jumps** (`HSA` Sudlow II $\to$ Sudlow I), *but larger than `8–10 Å` kinase pocket barriers (`CDK2`) and `5 Å` enclosed-cavity dipole barriers (`T4L 2OTY`)* — causing trajectories to snap back into the dominant pose if steering turns off at `step 80`!
-     - At **`step 145–150`**, $\sigma(145) \approx 0.25\text{ Å}$ (`0.16 Å` at `step 150`): protein cavity walls and sidechain gates have solidified (eliminating snap-back even for a **`0.22 Å`-COM `Cl1/Cl2` rotational dipole flip** inside `T4L L99A`), while restoring **100% unmodified native `TCACHE` biases for the final 50–55 steps (`steps 146..200`)** gives the network ample low-noise refinement to relax H-bonds, torsions, and van der Waals contacts to `0.54–1.40 Å` crystallographic accuracy!
+   - Under the 200-step AF3 / OpenBind-0 EDM power-law noise schedule ($\rho = 7$, $s_{\max} = 160\text{ Å}$, $s_{\min} = 0.0004\text{ Å}$, $\hat{\sigma}(t) = 1.4\,\sigma(t)$, matching `scripts/make_figures.py`):
+     - At **`step 80`**, $\hat{\sigma}(80) \approx 12.7\text{ Å}$: large enough for **`22–28 Å` inter-domain pocket jumps** (`HSA` Sudlow II $\to$ Sudlow I), *but larger than `8–10 Å` kinase pocket barriers (`CDK2`) and `5 Å` enclosed-cavity dipole barriers (`T4L 2OTY`)* — causing trajectories to snap back into the dominant pose if steering turns off at `step 80`!
+     - At **`step 145–150`**, $\hat{\sigma}(145) \approx 0.31\text{ Å}$: protein cavity walls and sidechain gates have solidified (eliminating snap-back even for a **`0.22 Å`-COM `Cl1/Cl2` rotational dipole flip** inside `T4L L99A`), while restoring **100% unmodified native `TCACHE` biases for the final 50–55 steps (`steps 146..200`)** gives the network ample low-noise refinement to relax H-bonds, torsions, and van der Waals contacts to `0.54–1.40 Å` crystallographic accuracy!
 
 ---
 
@@ -59,33 +59,42 @@ All winning configurations were selected on **Discovery seeds `s50..s55` (`30` s
 
 ## 5. Quick Reproducible Recipes (After Applying `steering/patch/colabfold_cuda_steering.patch`)
 
+*(Full env-var reference and all 7 workflows including simultaneous backbone + ligand steering live in [`docs/HOW_TO_STEER.md`](HOW_TO_STEER.md).)*
+
 ```bash
 # 1. Blind Single-Run Cryptic Pocket & Multi-Pocket Discovery (Zero Labels, 1 Run — e.g. 1PZO, 2BXE, 1VRT)
 AF3_STEER_WHERE=3 AF3_STEER_PL_TEMP=2.5 AF3_STEER_DIFF_MAXSTEP=80 \
-  ./cf-af3-sp --json inputs/tem1_cbt_1pzo.json --out out_1pzo_blind --seeds 50..55
+  ./af3/build/af3 --model=openbind0 --bundle=$WEIGHTS --job=inputs/tem1_cbt_1pzo.json \
+  --out-dir=out_1pzo_blind --seeds=50,51,52,53,54,55 --num-samples=5 --approx=2
 
-# 2. Blind Single-Run Same-Cavity Rotational Dipole Flip (Annealed at step 145, σ ≈ 0.25 Å — e.g. 2OTY)
+# 2. Blind Single-Run Same-Cavity Rotational Dipole Flip (Annealed at step 145, σ̂ ≈ 0.31 Å — e.g. 2OTY)
 AF3_STEER_WHERE=3 AF3_STEER_PL_TEMP=4.0 AF3_STEER_DIFF_MAXSTEP=145 \
-  ./cf-af3-sp --json inputs/t4l_dcb_2oty.json --out out_2oty_blind145 --seeds 50..55
+  ./af3/build/af3 --model=openbind0 --bundle=$WEIGHTS --job=inputs/t4l_dcb_2oty.json \
+  --out-dir=out_2oty_blind145 --seeds=50,51,52,53,54,55 --num-samples=5 --approx=2
 
 # 3. Blind Single-Run Auto Top-15% Surface Cap (Samples All 3 Crystal Pockets of 2BXE at Lower Clash!)
 AF3_STEER_WHERE=2 AF3_STEER_PL_TOP_SUPPRESS=0.15 AF3_STEER_DIFF_MAXSTEP=80 \
-  ./cf-af3-sp --json inputs/hsa_dfl_2bxe.json --out out_2bxe_top15cap --seeds 50..55
+  ./af3/build/af3 --model=openbind0 --bundle=$WEIGHTS --job=inputs/hsa_dfl_2bxe.json \
+  --out-dir=out_2bxe_top15cap --seeds=50,51,52,53,54,55 --num-samples=5 --approx=2
 
 # 4. Zero-Prior Automated Sequential Pocket Discovery (R1 -> R2 -> R3 — walks all 3 pockets of 2BXE < 0.76 Å!)
 python3 steering/scripts/iterative_pocket_discover.py \
-  --binary ./cf-af3-sp --json inputs/hsa_dfl_2bxe.json --rounds 3 --where 3 --repel 20 --maxstep 145
+  --bin ./af3/build/af3 --weights $WEIGHTS --target hsa_dfl_2bxe \
+  --out-dir out_2bxe_m1auto --rounds 3 --where 3 --repel 20 --maxstep 145 --seeds 50,51,52,53,54,55
 ```
 
 ---
 
-## 6. Hardening Controls: PoseBusters Validity, Blind `ConfidenceHead` Ranking & Exact Statistics
+## 6. Hardening Controls: Official `PoseBusters` Audit, Blind `ConfidenceHead` Ranking & Exact Statistics
 
-### A. PoseBusters-Equivalent Chemical & Geometric Validity (`steering/results/posebusters_validity.json`)
-Auditing all `40` clean hits across bond lengths (`<= 0.25 Å`), bond angles (`<= 20°`), flat ring planarity (`<= 0.25 Å`), internal non-bonded clashes (`>= 1.80 Å`), automorphism-aware stereocenter sign preservation, and `< 2.0 Å` protein–ligand clashes yields **`31/40` (`77.5%`) strict PB-valid**:
-- **`100%` PB-valid**: `2BXE` (`6/6`), `2OTY` (`4/4`), `4W57` (`11/11`), `1VRT` (`1/1`) — all bond lengths `<= 0.16 Å`, angles `<= 9.2°`, ring planarity `<= 0.037 Å`.
-- **`1PZO` (`7/11` PB-valid)**: `11/11` planar rings (`<= 0.013 Å`) and `0` clashes; `4/11` show slightly stretched bond/angle (`max 0.259 Å / 26.8°`).
-- **`2BXG` (`2/7` strict chiral PB-valid; `7/7` bond/angle/ring/clash PB-valid)**: all `7/7` pass bond (`<= 0.118 Å`), angle (`<= 12.8°`), ring (`<= 0.022 Å`), and clash gates; `5/7` invert the `C2` stereocenter relative to `(S)`-ibuprofen.
+### A. Official `PoseBusters 0.7.1` (`config="dock"`) Audit Across Stages 2–10 ([`posebusters_official_audit.json`](../steering/results/posebusters_official_audit.json))
+
+In addition to our earlier custom Stage 2–4 screen (`posebusters_validity.json`, `31/40`), we ran the **official `posebusters 0.7.1` Python package** (all 18 Buttenschoen et al. 2024 checks with zero tolerance loosening: bond lengths, bond angles, internal steric clash, aromatic/double-bond flatness, MMFF94 internal energy, `0.75×` vdW protein–ligand distances, and volume overlap, assigning exact CCD bond orders from RCSB SMILES) across all **24 showcase steered vs. unsteered complexes spanning Stages 2–9** (`scripts/run_posebusters_audit.py`):
+
+- **Overall Official `PoseBusters` Pass Rate**: **Steered = `20/24` (`83.3%`) ALL-PASS** vs **Unsteered = `16/24` (`66.7%`) ALL-PASS**.
+- **Intramolecular Chemistry & Energy**: **`24/24` (`100%`)** of steered structures pass every intramolecular bond-length, bond-angle, ring-flatness, internal-clash, and MMFF94 internal-energy check.
+- **Honest Intermolecular Failures (`4/24` steered)**: The only 4 official PoseBusters failures are strict `0.75× vdW` `minimum_distance_to_protein` (and `volume_overlap_with_protein` on `3PXQ`) in tight pockets: **`3PXQ`** (unsteered also fails), **`3K8S` Copy C**, **`36JV`** (unsteered also fails), and **`1S9D`** (unsteered also fails both distance and volume overlap). Meanwhile, steering *fixes* unsteered `minimum_distance_to_protein` failures on `2BXE` R2/R3, `1VRT`, `6LTI`, and `5MO4` `NIL`.
+- **Stereochemistry Audit**: `1U72` (`MTX`), `2W3M` (`FOL`), and `1S9D` (`AFB`, 5 centers) match crystal chirality `100%`. Four chiral ligands (`2BXG` `IBP`, `9RED` `A1JEV`, `5MO4` `AY7`, `36JM` `A1AOL`) show chiral mismatches in **both steered and unsteered** predictions — confirming an inherent OpenBind-0/AF3 stereochemical limitation rather than a steering artifact.
 
 ### B. Blind `ConfidenceHead` Ranking (`Top-1 / Top-5` vs `Best-of-30`, `steering/results/blind_ranking_summary.json`)
 | Target & Locked Holdout Arm | `Top-1 (ranking_score)` | `Top-5 (ranking_score)` | `Top-1 (ipTM)` | `Top-5 (ipTM)` | `Best-of-30` |
@@ -129,7 +138,24 @@ Across three rigid single-pocket 2024 FoldBench complexes (`9bt4-assembly1` `TPP
 | `8rcw-assembly1` (`2024-04-10`) | `0.41 Å` | `0.44 Å` | `0.45 Å` | `90 / 90` (`100%`) | `0 / 90` |
 | `8u8k-assembly1` (`2024-03-27`) | `0.62 Å` | `0.79 Å` | `0.75 Å` | `90 / 90` (`100%`) | `0 / 90` |
 
-**Result**: `270 / 270` (`100.0%`) remained `< 2.0 Å` inside the true crystal pocket, `9 / 9` unmodified `ConfidenceHead` Top-1 picks selected the true binding site, and **`0 / 270`** hallucinated off-pocket decoys.
+**Result**: Under **Mode 2** on OpenBind-0, `270 / 270` (`100.0%`) remained `< 2.0 Å` inside the true crystal pocket, `9 / 9` unmodified `ConfidenceHead` Top-1 picks selected the true binding site, and **`0 / 270`** hallucinated off-pocket decoys (note: `9BT4` `clash_rate_2A_pct` rises `0% → 20.0%` at aggressive `m2_temp400_b145`; aggressive `Mode 1-Auto` stress-testing on rigid single-site controls is queued).
+
+### 7.3 Pre-Sept-2021 PDB Homolog & Morgan Tanimoto Ligand-Novelty Audit ([`postcutoff_homolog_tanimoto_audit.json`](../steering/results/postcutoff_homolog_tanimoto_audit.json))
+
+To distinguish genuinely novel post-cutoff ligands/pockets from pre-2021 PDB template homologs, we queried the RCSB Search API v2 strictly before `2021-09-30` (`scripts/run_homolog_tanimoto_audit.py`) and computed RDKit Morgan (`r=2, 2048b`) max Tanimoto similarity against all non-buffer/non-cofactor ligands bound in pre-2021 homologs:
+
+| Post-Cutoff Target | Release Date | Ligand CCD | Pre-2021 PDB Homologs (Max SeqID / Top PDB) | Pre-2021 Homolog Ligands Checked | Max Morgan Tanimoto (Nearest CCD / PDB) | Honest Novelty Assessment |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`8TK3`** (VHR) | `2024-08-14` | `I2X` | `45` (`100.0%`, `1VHR`) | `4` | **`0.079`** (`CJA`, `6MC1`) | Known protein fold; **novel ligand & allosteric site** |
+| **`9HFH`** (TRF1) | `2025-11-26` | `A1ITZ` | `5` (`100.0%`, `3BQO`) | `0` | **`0.000`** *(none)* | Known protein fold; **zero pre-2021 small-molecule ligands** |
+| **`9RED`** (PKA) | `2025-12-31` | `A1JEV` | `1,222` (`100.0%`, `4WIH`) | `70` | **`0.175`** (`BJQ`, `5N3I`) | Heavily templated kinase; **novel ligand chemotype** |
+| **`9PRE`** (DsbA) | `2026-03-25` | `A1CJH` | `222` (`100.0%`, `1A23`) | `4` | **`0.160`** (`EG6`, `4WEY`) | Known apo fold (`1FVK`/`1A23`); **novel ligand & cryptic flap** |
+| **`9MJU`** (WRN) | `2026-01-14` | `A1BL1` | `29` (`96.2%`, `6YHR`) | `4` | **`0.161`** (`RY8`, `7AUD`) | Known apo fold (`6YHR`); **novel ligand & 17 Å hinge** |
+| **`36JV`** (EGFR) | `2026-12-02` | `A1DJT` | `1,451` (`100.0%`, `4ZSE`) | `65` | `0.494` (`TOV`, `6WA2`) | Heavily templated αC-out kinase; **moderate ligand similarity** |
+| **`36JM`** (KRAS–CypA) | `2026-11-11` | `A1AOL` | `914` (`100.0%`, `3GFT`) | `45` | **`0.215`** (`SFM`, `1NMK`) | Known monomers; **novel neomorphic glue chemotype** |
+| **`9ZL6`** (PPARγ 2:1) | `2026-12-16` | `A1L0U` | `726` (`99.3%`, `2YFE`) | `77` | **`0.219`** (`MLA`, `7CXL`) | Heavily templated LBD; **novel ligand chemotype** |
+
+> **Honest takeaway**: None of the 8 post-cutoff targets are novel protein folds (`96–100%` pre-2021 sequence homologs exist for all 8), whereas **7/8 ligands are genuinely novel chemotypes (`max Tanimoto ≤ 0.22`)**; only `36JV` (`A1DJT`, `0.494`) shares moderate scaffold similarity with pre-2021 EGFR inhibitors.
 
 ### 7.2 Out-of-Distribution Post-Cutoff (`2024–2026`) Multi-Site and Cryptic Generalization (`450` Folds)
 
@@ -209,18 +235,18 @@ Running the exact same compiled attention-steering hooks (`steer_hooks.cu`, zero
 | **RoseTTAFold3** | `7.63 Å` / `1.45 Å` (`4/30` clean, `22/30 <5Å`) | Blind `m2`: `1.70 Å` (`3/30` clean, **`29/30 <5Å`**, `0%` clash) | `17.07 / 24.97 Å` → `12.44 / 8.71 Å` (`-16.3 Å` toward Allo2) |
 | **IntelliFold-v2** | `7.75 Å` / `15.43 Å` (`0/30 <5Å`) | `diff150`: `cbt1` `7.75 → 4.91 Å` (`2/30 <5Å`, trunk unhooked) | `15.66 / 21.03 Å` → **`5.62 / 6.74 Å`** (`>10 Å` toward both sites) |
 
-**D. `9bt4-assembly1` (`9BT4`, Oct 2024 Rigid Single-Site Specificity Control, Blind `m2_temp250_b80`)**
+**D. `9bt4-assembly1` (`9BT4`, Oct 2024 Rigid Single-Site Specificity & Calibration Audit)**
 
-| Model | Unsteered Top-1 (`rk`) | Blind `m2_temp250_b80` Top-1 (`rk`) | `<2 Å` Count | `FP` (beats true `rk`) | `FP` (`lig_ipTM ≥ 0.80`) | Clash % |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **OpenBind-0** | `0.60 Å` (`30/30`) | **`0.56 Å`** | `30/30` | **`0`** | **`0`** | `0.0%` |
-| **Protenix-2** | `0.44 Å` (`30/30`) | **`0.65 Å`** (`lig_ipTM=0.97`) | `30/30` | **`0`** | **`0`** | `0.0%` |
-| **Chai-1** | `0.44 Å` (`30/30`) | **`0.94 Å`** (`Top1 lig_ipTM=0.52 Å`) | `30/30` | **`0`** | **`0`** | `3.3%` |
-| **IntelliFold-v2** | `0.61 Å` (`30/30`) | **`0.60 Å`** (`lig_ipTM=0.91`) | `27/30` | **`0`** | `3` (all below true `rk`) | `0.0%` |
-| **Boltz-2** | `1.23 Å` (`30/30`) | **`0.91 Å`** (`Top1 lig_ipTM=0.79 Å`) | `11/30` | **`0`** | **`0`** | `0.0%` |
-| **RoseTTAFold3** | `0.47 Å` (`30/30`) | `36.29 Å` (`lig_ipTM 0.76 → 0.66`) | `0/30` | **`0`** | **`0`** | `13.3%` |
+| Model | Hook Path | Unsteered Top-1 (`<2 Å`) | `m2_temp250_b80` Top-1 (`<2 Å` / `>5 Å` / Clash) | `b80` `FP` (`lig_ipTM ≥ 0.80`) | `m2_temp400_b145` Top-1 (`<2 Å` / Clash) |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **OpenBind-0** | `trunk+diff+anneal` | `0.60 Å` (`30/30`) | **`0.56 Å`** (`30/30` / `0` / `0%`) | `0` | `1.38 Å` (`30/30` / `20.0%`) |
+| **Protenix-2** | `diff+anneal only` | `0.44 Å` (`30/30`) | **`0.65 Å`** (`30/30` / `0` / `0%`) | `0` | **`3.11 Å` broken** (`16/30` / `30.0%`) |
+| **Chai-1** | `diff only` | `0.44 Å` (`30/30`) | **`0.94 Å`** (`30/30` / `0` / `3.3%`) | `0` | `0.69 Å` (`26/30` / `13.3%`) |
+| **IntelliFold-v2** | `diff+anneal only` | `0.61 Å` (`30/30`) | `0.60 Å` (`27/30` / `3` / `0%`) | **`3` FPs** | **`2.95 Å` broken** (`6/30` / `40.0%`, `6` FPs) |
+| **Boltz-2** | `trunk+diff+anneal` | `1.23 Å` (`30/30`) | `0.91 Å` (**`11/30` / `19/30 >5 Å`** / `0%`) | `0` | `1.37 Å` (`9/30` / **`40.0%`**) |
+| **RoseTTAFold3** | `trunk+diff+anneal` | `0.47 Å` (`30/30`) | **`36.29 Å` off-pocket** (**`0/30 <2 Å`** / `13.3%`) | `0` (`lig_ipTM ↓`) | **`35.81 Å` off-pocket** (`0/30` / **`83.3%`**) |
 
-> **Specificity takeaway**: Across **6/6 models**, blind `m2_temp250_b80` produces **`0` false-positive pockets beating the true crystal pose**. On **5/6 models**, Top-1 remains `< 1.0 Å` (`0%` clash on 4/5); on **RoseTTAFold3**, `PL_TEMP=2.50` across all 4 chains of the 1017-token heterotetramer pushes TPP out of the cleft, and its unmodified ConfidenceHead cleanly flags the excursion by dropping ligand-protein `chain_pair_iptm` (`0.76 → 0.66`, `0` high-confidence FP).
+> **Honest specificity & calibration takeaway**: Blind softening is **NOT universally zero-false-positive across architectures without calibration**. While `OpenBind-0`, `Chai-1`, and `Protenix-2` preserve `30/30 <2 Å` at `b80`, `Boltz-2` throws `19/30 >5 Å` off-pocket, `IntelliFold-v2` produces `3/30` `lig_ipTM ≥ 0.80` false positives, and `RoseTTAFold3` drops to `0/30 <2 Å` (`36.3 Å` Top-1). At aggressive `m2_temp400_b145`, 4/6 models break Top-1 or clash `30–83%`. Users deploying steering on a new model must calibrate `PL_TEMP`/`DIFF_MAXSTEP` on rigid controls and gate outputs with `lig_ipTM` + clash checks.
 
 ### 9.2 Head-to-Head vs "Just Sample More", MSA Subsampling, and High Diffusion Noise (`stage7_baseline_comparison.json`)
 
@@ -233,7 +259,7 @@ Running the exact same compiled attention-steering hooks (`steer_hooks.cu`, zero
 ### 9.3 Expanded Post-Cutoff (`2024–2026`) Panel (`stage7_postcutoff_expanded.json`)
 
 - **`PDB 9HFH` (Human TRF1 TRFH + `A1ITZ`, released `2025-11-26`, 2 copies `16.65 Å` apart)**: Unsteered `29/30` Site A, `0/30` Site B (`17.23 Å`). Attention Softening (`m2_temp400_b145`) hits **`1.40 Å` clean** (`7/30 < 5 Å`); Iterative Blocking hits **`0.83 Å` clean (`4/30` clean, `13/30 = 43.3% < 5 Å`, `pLDDT 91.4`)**!
-- **`PDB 9RED` (PKA + `A1JEV`, released `2025-12-31`, 2 copies `29.82 Å` apart)**: Unsteered `22/30` Site B, `0/30` Site A (`12.41 Å`). All four steered arms discover Site A (`12.41 -> 3.59–3.72 Å`, `2–4/30 < 5 Å`, `3.3%` clash).
+- **`PDB 9RED` (PKA + `A1JEV`, released `2025-12-31`, 2 copies `29.82 Å` apart)**: Unsteered `22/30` Site B, `0/30` Site A (`12.41 Å`). All four steered arms reach `<5 Å` of Site A (`12.41 -> 3.59–3.72 Å`, `2/30` at `3.3%` clash on `m1auto_trunk_r20`; `4/30 = 13.3%` at **`43.3%` clash** on `m1auto_both145_r20`), with **`0/30 <2.0 Å` clean hits** and blind `Top-1 = 28.7–31.3 Å` across all arms.
 - **Large Flap / Hinge Boundaries (`9PRE` `2026-03-25` & `9MJU` `2026-01-14`)**: On `9PRE`, coupled `shallow-16 + sparse + attention softening` rescues canonical `siteB_groove` to **`1.54 Å` clean (`0.0%` clash)** vs `0/30` full-MSA unsteered, while `9PRE`'s `6.4 Å` cryptic flap and `9MJU`'s `17.1 Å` inter-lobe domain hinge stay in their apo backbone states across all ligand-only arms — cleanly demarcating the boundary addressed by Stage 8 targeted backbone steering below.
 
 ---

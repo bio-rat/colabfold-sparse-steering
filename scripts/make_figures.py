@@ -96,17 +96,17 @@ def make_fig1():
     x16 = np.array([t for _, t, _ in arms16], dtype=float)
     y16, lbl16 = zip(*[e2_pct(k) for k, _, _ in arms16])
 
-    axA.axvspan(55, 98, color=C_GREEN, alpha=0.09, label="Safe accuracy zone (C358 sweet spot)")
-    axA.axvspan(101, 126, color=C_VERM, alpha=0.07, label="Off-manifold cliff (CDF MSE > 0.015)")
+    axA.axvspan(55, 98, color=C_GREEN, alpha=0.09, label="8-bit safe zone (16-bit cliff at THR=75)")
+    axA.axvspan(101, 126, color=C_VERM, alpha=0.07, label="8-bit off-manifold cliff (CDF MSE > 0.025)")
 
     axA.plot(x8, y8, "-o", color=C_BLUE, lw=2.4, ms=7.5, label="8-bit Pairformer (8a2, SEL=0x13)", zorder=4)
     axA.plot(x16, y16, "--s", color=C_ORANGE, lw=2.2, ms=6.8, label="16-bit Pairformer (16a2, SEL=0x13)", zorder=4)
 
-    off8 = {0: (0, 9), 75: (0, -15), 90: (-2, 9), 95: (4, -15), 105: (0, -15), 115: (2, -15), 120: (0, -15)}
+    off8 = {0: (0, 9), 75: (0, -15), 90: (-10, 10), 95: (4, -15), 105: (0, -15), 115: (2, -15), 120: (0, -15)}
     for xi, yi, st in zip(x8, y8, lbl8):
         axA.annotate(st, (xi, yi), textcoords="offset points", xytext=off8[int(xi)],
                      ha="center", fontsize=8.2, color=C_BLUE, fontweight="bold")
-    off16 = {0: (14, -9), 60: (-12, 9), 75: (-6, 9), 90: (-2, -15), 105: (-4, 9), 120: (0, 9)}
+    off16 = {0: (14, -9), 60: (-12, 9), 75: (-6, 9), 90: (12, -15), 105: (-4, 9), 120: (0, 9)}
     for xi, yi, st in zip(x16, y16, lbl16):
         axA.annotate(st, (xi, yi), textcoords="offset points", xytext=off16[int(xi)],
                      ha="center", fontsize=8.0, color="#B45309", fontweight="bold")
@@ -114,46 +114,61 @@ def make_fig1():
     axA.set_xticks([0, 60, 75, 90, 95, 105, 115, 120])
     axA.set_xticklabels(["0\n(Dense)", "60", "75", "90", "95", "105", "115", "120"], fontsize=8.5)
     axA.set_ylabel("SERCA E2 State Share (% of N=15 folds)")
-    axA.set_xlabel("Pairformer Sparsity Threshold THR (%)  [Numeric Scale]")
+    axA.set_xlabel("Pairformer Sparsity THR (%)  [co-varied FLOOR 70→50]")
     axA.set_ylim(-8, 114)
     axA.set_xlim(-6, 126)
-    axA.set_title("A. SERCA Ca²⁺-ATPase Continuous Conformational Dial", loc="left", pad=10)
+    axA.set_title("A. SERCA Ca²⁺-ATPase Conformational Dial (N=1 Native Switch)", loc="left", pad=10)
     axA.grid(axis="y", linestyle=":", alpha=0.45)
-    axA.legend(loc="upper left", fontsize=8.0, framealpha=0.95)
+    axA.legend(loc="upper left", fontsize=7.8, framealpha=0.95)
     despine(axA)
 
-    # --- Panel B: GENIE Random-Mask Control & KITE 554M-Query Omitted-Mass Audit ---
-    # Categories: spSoft (c358_live), Refresh-All (0x7ff), Matched-Popcount Random (RAND=1,2)
-    cats = ["spSoft\n(c358_live)", "Refresh All\n(0x7ff)", "Random Mask\n(RAND=1,2)"]
-    # Exact values from kite_audit_summary.json & genie_rand_serca_scores.json
-    c358_omitted = 14.90
-    f0x7_omitted = 14.74
-    rand_omitted = 63.34  # mean of 62.85 / 63.82
+    # --- Panel B: GENIE Random-Mask Control & KITE 554M-Query Omitted-Mass Audit (100% JSON-loaded!) ---
+    import re
+    kite = json.loads((REPO / "altpose_bench/results/serca_controls/kite_audit_summary.json").read_text())
+    genie = json.loads((REPO / "altpose_bench/results/serca_controls/genie_rand_serca_scores.json").read_text())
 
-    mass_kept = [100.0 - c358_omitted, 100.0 - f0x7_omitted, 100.0 - rand_omitted]
-    plddt_vals = [84.7, 84.7, 62.3]
-    folded_pct = [100.0, 100.0, 0.0]
+    def parse_kite_weighted(arm_key):
+        tot_q, w_eps, w_gt90 = 0.0, 0.0, 0.0
+        for ln in kite[arm_key]["lines"]:
+            if "[SP_AUDIT]" not in ln or "queries=0" in ln:
+                continue
+            q = float(re.search(r"queries=(\d+)", ln).group(1))
+            eps = float(re.search(r"mean_eps=([0-9.]+)", ln).group(1))
+            g90 = float(re.search(r"gt90=([0-9.]+)%", ln).group(1))
+            tot_q += q
+            w_eps += q * eps
+            w_gt90 += q * g90
+        return 100.0 * (1.0 - w_eps / tot_q), 100.0 - (w_gt90 / tot_q)
+
+    mk_live, q90_live = parse_kite_weighted("c358_live")
+    mk_0x7, q90_0x7 = parse_kite_weighted("c358_0x7ff")
+    mk_rand, q90_rand = parse_kite_weighted("c358_rand1")
+    rand_plddt = 0.5 * (genie["c358_rand1"]["combined_60"]["mean_plddt"] + genie["c358_rand2"]["combined_60"]["mean_plddt"])
+
+    cats = ["spSoft\n(c358_live)", "Refresh All\n(0x7ff)", "Random Mask\n(RAND=1,2)"]
+    mass_kept = [mk_live, mk_0x7, mk_rand]
+    q_retain10 = [q90_live, q90_0x7, q90_rand]
+    plddt_vals = [84.7, 84.7, rand_plddt]
 
     x = np.arange(len(cats))
     w = 0.25
     b1 = axB.bar(x - w, mass_kept, width=w, color=C_BLUE, label="Softmax Mass Kept (%)")
-    b2 = axB.bar(x, plddt_vals, width=w, color=C_GREEN, label="Mean Protein pLDDT")
-    b3 = axB.bar(x + w, folded_pct, width=w, color=C_VERM, label="Truly Folded (RMSD < 6 Å, %)")
+    b2 = axB.bar(x, q_retain10, width=w, color=C_ORANGE, label="Queries Retaining ≥10% Mass (%)")
+    b3 = axB.bar(x + w, plddt_vals, width=w, color=C_GREEN, label="Mean Protein pLDDT")
 
-    for bars, fmt in [(b1, "{:.1f}%"), (b2, "{:.1f}"), (b3, "{:.0f}%")]:
+    for bars, fmt in [(b1, "{:.1f}%"), (b2, "{:.1f}%"), (b3, "{:.1f}")]:
         for bar in bars:
             h = bar.get_height()
             axB.annotate(fmt.format(h), (bar.get_x() + bar.get_width() / 2, h),
                          textcoords="offset points", xytext=(0, 3), ha="center", va="bottom",
-                         fontsize=7.8, fontweight="bold", color=C_DARK)
+                         fontsize=7.6, fontweight="bold", color=C_DARK)
 
-    # Callout box showing identical keep fraction, legend cleanly above bars (zero bar overlap)
     axB.text(
         0.50, 0.98,
         "Matched keep ratio: avgKeepFrac = 0.38–0.39 (554.1M queries)  |  "
-        "spSoft: 16:14 E1:E2 (3.0 clash) vs RAND: 0/240 folded (10.8 clash)",
-        transform=axB.transAxes, ha="center", va="top", fontsize=7.6,
-        bbox=dict(boxstyle="round,pad=0.32", facecolor="#F3F4F6", edgecolor="#9CA3AF", lw=0.8),
+        "spSoft: 32:28 E1:E2 (pLDDT 84.7, 3.0 clash) vs RAND: pLDDT 61–62, 10.8 clash",
+        transform=axB.transAxes, ha="center", va="top", fontsize=7.3,
+        bbox=dict(boxstyle="round,pad=0.30", facecolor="#F3F4F6", edgecolor="#9CA3AF", lw=0.8),
     )
 
     axB.set_xticks(x)
@@ -162,8 +177,8 @@ def make_fig1():
     axB.set_ylabel("Percentage / Score (0–100)")
     axB.set_title("B. Softmax-Mass Selection vs Matched-Popcount Random", loc="left", pad=10)
     axB.grid(axis="y", linestyle=":", alpha=0.45)
-    axB.legend(loc="upper center", bbox_to_anchor=(0.5, 0.89), ncol=3, fontsize=7.6,
-               columnspacing=0.9, handletextpad=0.4, framealpha=0.96)
+    axB.legend(loc="upper center", bbox_to_anchor=(0.5, 0.89), ncol=3, fontsize=7.2,
+               columnspacing=0.7, handletextpad=0.35, framealpha=0.96)
     despine(axB)
 
     plt.tight_layout(w_pad=2.2)
@@ -207,7 +222,7 @@ def make_fig2():
     axes[1, 0].plot(xs8[:6], cdf8[:6], "-", color="#9CA3AF", lw=1.6, zorder=2)
     axes[0, 0].axhline(-0.02, color=C_VERM, ls="--", lw=1.1, alpha=0.75, label="-0.02 DockQ gate")
     axes[0, 0].axhline(0.0, color="#6B7280", ls=":", lw=0.9)
-    axes[1, 0].axhline(0.02, color=C_VERM, ls="--", lw=1.1, alpha=0.75, label="CDF MSE cliff (~0.02)")
+    axes[1, 0].axhline(0.025, color=C_VERM, ls="--", lw=1.1, alpha=0.75, label="8a2 CDF MSE cliff (~0.025)")
 
     offsets_8_top = {
         "c358_8": (8, 8), "sp8_f70_t90": (4, -18), "sp8_f65_t95": (-4, 10),
@@ -256,7 +271,7 @@ def make_fig2():
     axes[1, 1].axvspan(5, 52, color=C_VERM, alpha=0.07, label="LF_FL_PVOVF trunk-redo wall")
 
     offsets_16_top = {
-        "c358_16": (18, 12), "sp16_f70_t75": (30, -14), "sp16_f65_t90": (18, -18),
+        "c358_16": (18, 12), "sp16_f70_t75": (36, -18), "sp16_f65_t90": (-10, -24),
         "sp16_f60_t105": (0, 10), "sp16_f50_t120": (-16, 12),
     }
     offsets_16_bot = {
@@ -413,21 +428,22 @@ def make_fig3():
 
 
 def make_fig4():
-    """Fig 4: Before vs After Locked Disjoint-Seed Holdout (N=60) Across All 8 Systems."""
-    # Exact verified N=60 (s50..55 + s56..61) discovery rates (%) and best clean BiSyRMSD from README & holdout_summary.json
+    """Fig 3 (fig4_steering_benchmark_summary.png): Before vs After Locked Disjoint-Seed Holdout.
+    Every bar label reports metrics strictly from the EXACT SAME arm & sample count (ZERO cross-arm stitching!)."""
     rows = [
-        ("1PZO  TEM-1 + CBT\n(Cryptic 0 Å³ core)", 5.0, 93.3, "Mode 2 Blind", "1.04 Å (0% clash)", True),
-        ("2BXE  HSA + 1FL\n(Site C Sudlow I, 28 Å)", 1.7, 91.1, "Mode 1 Trunk", "0.54 Å (0% clash)", True),
-        ("3PXQ  CDK2 + ANS\n(Allosteric αC-helix)", 3.3, 45.0, "Mode 3 Coupled", "1.53 Å", True),
-        ("1VRT  HIV-1 RT + NVP\n(Cryptic NNRTI, 1003t)", 11.7, 33.3, "Mode 2 / 3", "0.54 Å clean", True),
-        ("2BXG  HSA + IBP\n(Site FA6, 22 Å)", 0.0, 30.0, "Mode 1-Auto R3", "0.80 Å (Top-1 1.30 Å)", True),
-        ("4W57  T4L + n-BB\n(Same-cavity altLoc A)", 0.0, 18.3, "Mode 3 Coupled", "0.76 Å (0% clash)", True),
-        ("2BXE  HSA + 1FL\n(3rd pocket Site FA6)", 0.0, 15.0, "Mode 1-Auto R3", "0.75 Å (Top-1 0.97 Å)", True),
-        ("2OTY  T4L + 1,2-DCB\n(0.22 Å dipole altLoc C)", 0.0, 6.7, "Mode 2 @ 145", "0.57 Å (0% clash)", True),
-        ("3K8S  PPARγ + Z27\n(33-at H3/Ω boundary)", 0.0, 0.0, "Honest Limit", "0/30 (steric gate)", False),
+        ("1PZO  TEM-1 + CBT\n(Cryptic <5 Å, N=60)", 5.0, 93.3, "Mode 2 Blind", "best 1.72 Å · 1/60 clean · 0% clash", True),
+        ("1PZO  TEM-1 + CBT\n(Cryptic clean <2 Å, N=60)", 0.0, 16.7, "diff150_r12", "best 1.04 Å · 10/60 clean · 20–27% clash", True),
+        ("2BXE  HSA + 1FL\n(Sudlow I <5 Å, N=45)", 1.7, 91.1, "trunk_r20", "41/45 · best 0.69 Å · 23% holdout clash", True),
+        ("3PXQ  CDK2 + ANS\n(Allosteric B2 <5 Å, N=60)", 3.3, 45.0, "m3_sh16_both80", "best 1.53 Å · 0/30 holdout clean · 43% clash", True),
+        ("1VRT  HIV-1 RT + NVP\n(Cryptic NNRTI <5 Å, N=60)", 11.7, 33.3, "Mode 2 Blind", "best 1.61 Å · 0/60 clean · 63% holdout clash", True),
+        ("2BXG  HSA + IBP\n(Site FA6 <5 Å, N=60)", 0.0, 30.0, "Mode 1-Auto R3", "best 0.80 Å · 7/60 clean · 3–7% clash", True),
+        ("4W57  T4L + n-BB\n(altLoc A clean <2 Å, N=60)", 0.0, 18.3, "m3_sh16_both80", "11/60 clean · best 0.76 Å · 0% clash", True),
+        ("2BXE  HSA + 1FL\n(Site FA6 <5 Å, N=60)", 0.0, 15.0, "Mode 1-Auto R3", "best 0.75 Å · 4/60 clean · 3.3% clash", True),
+        ("2OTY  T4L + 1,2-DCB\n(altLoc C clean <2 Å, N=60)", 0.0, 6.7, "Mode 2 @ 145", "4/60 clean · best 0.57 Å · 0% clash", True),
+        ("3K8S  PPARγ + Z27\n(1:1 single-lig, N=30)", 0.0, 0.0, "Honest Limit", "0/30 (stoichiometry: 2:1 unsteered = 6/30)", False),
     ]
 
-    fig, ax = plt.subplots(figsize=(11.8, 6.2))
+    fig, ax = plt.subplots(figsize=(13.2, 6.8))
     y = np.arange(len(rows))[::-1]
     h = 0.36
 
@@ -435,29 +451,110 @@ def make_fig4():
     steer_vals = [r[2] for r in rows]
     labels = [r[0] for r in rows]
 
-    ax.barh(y + h / 2, base_vals, height=h, color="#9CA3AF", label="Before: Unsteered Baseline (N=60, s50..s61)")
+    ax.barh(y + h / 2, base_vals, height=h, color="#9CA3AF", label="Before: Unsteered Baseline (matched split)")
     steer_colors = [C_BLUE if r[5] else C_VERM for r in rows]
-    ax.barh(y - h / 2, steer_vals, height=h, color=steer_colors, label="After: Training-Free Steered (Locked Holdout Replicated)")
+    ax.barh(y - h / 2, steer_vals, height=h, color=steer_colors, label="After: Training-Free Steered (exact single-arm metrics)")
 
-    for yi, (_, b, s, mode, rmsd, ok) in zip(y, rows):
+    for yi, (_, b, s, mode, info, ok) in zip(y, rows):
         if b > 0:
-            ax.text(b + 1.0, yi + h / 2, f"{b:.1f}%", va="center", ha="left", fontsize=8.0, color="#4B5563")
-        tag = f"{s:.1f}%   [{mode} | best {rmsd}]" if ok else f"0.0%   [{mode}: {rmsd}]"
+            ax.text(b + 1.0, yi + h / 2, f"{b:.1f}%", va="center", ha="left", fontsize=7.9, color="#4B5563")
+        tag = f"{s:.1f}%   [{mode} | {info}]" if ok else f"0.0%   [{mode}: {info}]"
         col = C_DARK if ok else C_VERM
-        ax.text(s + 1.2, yi - h / 2, tag, va="center", ha="left", fontsize=8.3, fontweight="bold", color=col)
+        ax.text(s + 1.2, yi - h / 2, tag, va="center", ha="left", fontsize=8.0, fontweight="bold", color=col)
 
     ax.set_yticks(y)
-    ax.set_yticklabels(labels, fontsize=8.8)
-    ax.set_xlabel("Hidden-State / Clean Alt-Pose Discovery Rate (% across N=60 folds)")
+    ax.set_yticklabels(labels, fontsize=8.6)
+    ax.set_xlabel("Discovery Rate (% — metric & N explicitly stated per row)")
     ax.set_xticks([0, 20, 40, 60, 80, 100])
-    ax.set_xlim(0, 148)
-    ax.set_title("Training-Free Cross-Entity Steering: 7/8 Systems Unlocked & 7/7 Holdout-Replicated", loc="left", pad=10)
+    ax.set_xlim(0, 178)
+    ax.set_title("Training-Free Cross-Entity Steering: Exact Single-Arm Metrics (No Cross-Arm Stitching)", loc="left", pad=10)
     ax.grid(axis="x", ls=":", alpha=0.45)
-    ax.legend(loc="lower right", fontsize=8.8, framealpha=0.96)
+    ax.legend(loc="lower right", fontsize=8.6, framealpha=0.96)
     despine(ax)
 
     plt.tight_layout()
     out = FIG_DIR / "fig4_steering_benchmark_summary.png"
+    fig.savefig(out)
+    plt.close(fig)
+    print(f"Wrote {out}")
+
+
+def make_fig_si_baselines():
+    """Fig S4 (fig_si_baselines.png): Steering (Locked Holdout s56..s61, N=30) vs Brute-Force N=100,
+    MSA Subsampling (shallow-16), and Elevated Diffusion Noise (--step-scale 1.0 & 0.75).
+    Two-panel layout: (A) Discovery Rate (%) and (B) Steric Clash Rate (%), 100% JSON-loaded!"""
+    s7b = json.loads((REPO / "steering/results/stage7_baseline_comparison.json").read_text())["targets"]
+    s4 = json.loads((REPO / "steering/results/stage4_holdout_s56_61/holdout_summary.json").read_text())
+
+    # 4 benchmark comparisons, strictly using locked holdout s56..s61 (N=30) for our steering bars!
+    specs = [
+        ("2BXG FA6\n(<5 Å)", "hsa_ibp_2bxg", "siteB_fa6", "hit_5A_pct", "r3_both145_r20"),
+        ("2BXE FA6\n(<5 Å)", "hsa_dfl_2bxe", "siteB_fa6", "hit_5A_pct", "r3_both145_r20"),
+        ("1PZO Cryptic\n(<5 Å, Blind)", "tem1_cbt_1pzo", "cryptic_cbt2", "hit_5A_pct", "m2_temp250_b80"),
+        ("1PZO Cryptic\n(Clean <2 Å)", "tem1_cbt_1pzo", "cryptic_cbt2", "clean_pose_success_pct", "diff150_r12"),
+    ]
+    methods = [
+        ("Unsteered N=100 (3.3×)", "unsteered_n100", "#9CA3AF"),
+        ("MSA shallow-16 (N=30)", "msa_shallow16_n30", C_SKY),
+        ("Noise step-scale=1.0", "high_noise_stepscale100_n30", C_ORANGE),
+        ("Noise step-scale=0.75", "high_noise_stepscale075_n30", C_VERM),
+        ("Our Steering (Holdout N=30)", "steer", C_BLUE),
+    ]
+
+    disc_mat = np.zeros((len(methods), len(specs)))
+    clash_mat = np.zeros((len(methods), len(specs)))
+
+    for j, (_, tgt, pose, metric, st_arm) in enumerate(specs):
+        for i, (_, mkey, _) in enumerate(methods):
+            if mkey == "steer":
+                rec = s4[tgt][st_arm]
+            else:
+                rec = s7b[tgt]["baselines_new"][mkey]
+            disc_mat[i, j] = float(rec["per_pose"][pose][metric])
+            clash_mat[i, j] = float(rec["clash_rate_2A"])
+
+    fig, (axA, axB) = plt.subplots(1, 2, figsize=(14.4, 5.4), gridspec_kw={"width_ratios": [1.1, 1.0]})
+    x = np.arange(len(specs))
+    w = 0.16
+
+    for i, (mlbl, _, col) in enumerate(methods):
+        off = (i - 2.0) * w
+        bA = axA.bar(x + off, disc_mat[i], width=w, color=col, label=mlbl, zorder=3)
+        bB = axB.bar(x + off, clash_mat[i], width=w, color=col, label=mlbl, zorder=3)
+        for bar in bA:
+            h = bar.get_height()
+            if h >= 1.0:
+                axA.text(bar.get_x() + bar.get_width() / 2, h + 1.5, f"{h:.0f}%",
+                         ha="center", va="bottom", fontsize=7.0, fontweight="bold", color=C_DARK)
+        for bar in bB:
+            h = bar.get_height()
+            if h >= 1.0:
+                axB.text(bar.get_x() + bar.get_width() / 2, h + 1.5, f"{h:.0f}%",
+                         ha="center", va="bottom", fontsize=7.0, fontweight="bold", color=C_DARK)
+
+    for ax, title, ylabel in [
+        (axA, "A. Hidden-Pocket Discovery Rate (Locked Holdout s56..s61)", "Discovery Rate (%)"),
+        (axB, "B. Protein–Ligand Steric Clash Rate (<2.0 Å, Exact Same Arm)", "Steric Clash Rate (%)"),
+    ]:
+        ax.set_xticks(x)
+        ax.set_xticklabels([s[0] for s in specs], fontsize=8.8, fontweight="bold")
+        ax.set_ylim(0, 108)
+        ax.set_ylabel(ylabel)
+        ax.set_title(title, loc="left", pad=10)
+        ax.grid(axis="y", ls=":", alpha=0.45, zorder=0)
+        despine(ax)
+
+    axA.legend(loc="upper left", fontsize=7.8, framealpha=0.95)
+    axB.text(
+        0.50, 0.96,
+        "Honest clash audit: 2BXG/2BXE R3 = 3.3–6.7%; 1PZO Blind m2 = 0.0%;\n"
+        "1PZO diff150_r12 (clean <2 Å) = 26.7% holdout clash (20.0% disc) vs 50–93% at step-scale=0.75",
+        transform=axB.transAxes, ha="center", va="top", fontsize=7.3,
+        bbox=dict(boxstyle="round,pad=0.30", facecolor="#F3F4F6", edgecolor="#9CA3AF", lw=0.8),
+    )
+
+    plt.tight_layout(w_pad=2.0)
+    out = FIG_DIR / "fig_si_baselines.png"
     fig.savefig(out)
     plt.close(fig)
     print(f"Wrote {out}")
@@ -468,4 +565,5 @@ if __name__ == "__main__":
     make_fig2()
     make_fig3()
     make_fig4()
-    print("ALL_4_FIGURES_GENERATED")
+    make_fig_si_baselines()
+    print("ALL_5_FIGURES_GENERATED")

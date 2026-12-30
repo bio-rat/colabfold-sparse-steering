@@ -139,19 +139,19 @@ def make_pockets_3x2():
         os.path.join(RAW, "panel_1pzo.png"),
         letter="a",
         title="TEM-1 + CBT (cryptic pocket opening)",
-        subtitle="Attention softening (single run, no masks) · H11 pries open ~8 Å from closed core",
+        subtitle="Attention softening (single run) · Pro194 shifts 8.3 Å (H11–H12 +3.06 Å)",
         callouts=[
             ((0.52, 0.45), (0.80, 0.87), "Closed apo H11\n(blocks pocket)", C_CHAR, "center"),
-            ((0.56, 0.35), (0.80, 0.14), "Opened H11\n(~8.3 Å outward)", C_TEAL, "center"),
+            ((0.56, 0.35), (0.80, 0.14), "Opened H11\n(Pro194 8.3 Å; +3.1 Å)", C_TEAL, "center"),
             ((0.49, 0.55), (0.20, 0.87), "Steered CBT", C_TERRA, "center"),
             ((0.43, 0.55), (0.19, 0.65), "Crystal 1PZO", C_PURPLE, "center"),
-            ((0.23, 0.40), (0.22, 0.14), "Unsteered (outside)", C_SLATE, "center"),
+            ((0.26, 0.43), (0.22, 0.14), "Unsteered CBT\n(outside core)", C_SLATE, "center"),
         ],
         legend_items=[
             (C_TERRA, "Steered CBT"),
             (C_PURPLE, "Crystal 1PZO"),
             (C_TEAL, "Opened H11"),
-            (C_CHAR, "Closed H11"),
+            (C_SLATE, "Unsteered / closed"),
         ],
         curved_arrow=((0.45, 0.47), (0.49, 0.31), 0.18, C_TEAL),
     )
@@ -244,21 +244,21 @@ def make_pockets_3x2():
         os.path.join(RAW, "panel_4w57.png"),
         letter="f",
         title="T4 Lysozyme L99A + n-butylbenzene (4W57)",
-        subtitle="Coupled protein + ligand steering · opens F-helix & Val111 cavity (2.6 Å shift)",
+        subtitle="Coupled protein + ligand steering · opens F-helix & flips altB → altA (0% clash)",
         callouts=[
-            ((0.48, 0.68), (0.78, 0.87), "Steered n-butylbenzene\n(opened alt A)", C_TERRA, "center"),
-            ((0.46, 0.72), (0.22, 0.87), "Crystal 4W57 (alt A)", C_PURPLE, "center"),
-            ((0.41, 0.65), (0.20, 0.52), "Unsteered (closed)", C_SLATE, "center"),
-            ((0.54, 0.55), (0.82, 0.52), "Val111 shift", C_TEAL, "center"),
-            ((0.59, 0.40), (0.78, 0.14), "Opened F-helix\n(2.6 Å shift)", C_TEAL, "center"),
+            ((0.51, 0.35), (0.22, 0.16), "Steered n-butylbenzene\n(opened alt A, 0.76 Å)", C_TERRA, "center"),
+            ((0.54, 0.37), (0.80, 0.52), "Crystal 4W57 (alt A)", C_PURPLE, "center"),
+            ((0.55, 0.31), (0.79, 0.16), "Unsteered N4B\n(closed alt B)", C_SLATE, "center"),
+            ((0.48, 0.45), (0.21, 0.52), "Val111 gate shift", C_TEAL, "center"),
+            ((0.40, 0.57), (0.77, 0.85), "Opened F-helix\n(2.6 Å shift)", C_TEAL, "center"),
         ],
         legend_items=[
-            (C_TERRA, "Steered ligand"),
+            (C_TERRA, "Steered alt A"),
             (C_PURPLE, "Crystal 4W57"),
             (C_TEAL, "Opened F-helix"),
-            (C_SLATE, "Unsteered"),
+            (C_SLATE, "Unsteered alt B"),
         ],
-        curved_arrow=((0.53, 0.52), (0.54, 0.42), 0.15, C_TEAL),
+        curved_arrow=((0.49, 0.56), (0.42, 0.60), 0.18, C_TEAL),
     )
 
     out_path = os.path.join(OUT, "fig_pymol_pockets.png")
@@ -301,24 +301,25 @@ def make_serca_panel():
     thr16 = [0, 60, 75, 90, 105, 120]
     e2_16 = [0.0, 33.3, 66.7, 66.7, 93.3, 100.0]
 
-    ax_r.axvspan(55, 97, color="#E8F5F3", alpha=0.8, zorder=0, label="Safe accuracy zone")
+    ax_r.axvspan(55, 97, color="#E8F5F3", alpha=0.8, zorder=0, label="8-bit safe zone (≤95)")
+    ax_r.axvline(60, color=C_TERRA, ls=":", lw=1.4, alpha=0.85, label="16-bit Pareto limit (60)")
     ax_r.plot(thr8, e2_8, "-o", color=C_STEEL, lw=2.4, ms=7.5, mfc=C_STEEL, mec="white", mew=1.2, label="8-bit Pairformer")
     ax_r.plot(thr16, e2_16, "--s", color=C_TERRA, lw=2.4, ms=7.0, mfc=C_TERRA, mec="white", mew=1.2, label="16-bit Pairformer")
     ax_r.set_xlim(-6, 128)
     ax_r.set_ylim(-5, 108)
-    ax_r.set_xticks([0, 60, 75, 90, 105, 120])
-    ax_r.set_xticklabels(["Dense", "60", "75", "90", "105", "120"])
-    ax_r.set_xlabel("Sparsity threshold (THR %)", fontsize=10, fontweight="semibold", color="#1F2937")
+    ax_r.set_xticks([0, 60, 75, 90, 95, 105, 120])
+    ax_r.set_xticklabels(["Dense", "60", "75", "90", "95", "105", "120"])
+    ax_r.set_xlabel("Sparsity threshold THR (%) [co-varied FLOOR 70→50]", fontsize=9.6, fontweight="semibold", color="#1F2937")
     ax_r.set_ylabel("SERCA E2 conformation share (%)", fontsize=10, fontweight="semibold", color="#1F2937")
     ax_r.spines["top"].set_visible(False)
     ax_r.spines["right"].set_visible(False)
     ax_r.spines["left"].set_color("#94A3B8")
     ax_r.spines["bottom"].set_color("#94A3B8")
     ax_r.grid(axis="y", ls=":", color="#CBD5E1", alpha=0.8)
-    ax_r.legend(frameon=False, loc="upper left", fontsize=9.2)
+    ax_r.legend(frameon=False, loc="upper left", fontsize=8.6)
     ax_r.text(-0.12, 1.075, "b", transform=ax_r.transAxes, fontsize=13.5, fontweight="bold", color="#111827")
     ax_r.text(-0.04, 1.075, "Sparsity acts as a continuous dial", transform=ax_r.transAxes, fontsize=11.5, fontweight="bold", color="#111827")
-    ax_r.text(-0.04, 1.022, "Monotonic E1 → E2 shift across both 8-bit and 16-bit", transform=ax_r.transAxes, fontsize=9.2, color=C_SUB)
+    ax_r.text(-0.04, 1.022, "Smooth E1 → E2 shift (8-bit dips at 95; 16-bit cliff past 60)", transform=ax_r.transAxes, fontsize=8.8, color=C_SUB)
 
     out_path = os.path.join(OUT, "fig_pymol_serca.png")
     fig.savefig(out_path, dpi=300, facecolor="white")

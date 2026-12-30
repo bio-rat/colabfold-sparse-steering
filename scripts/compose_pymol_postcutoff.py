@@ -119,12 +119,12 @@ def style_card(ax, img_path, letter, title, subtitle, callouts, legend_items):
 def draw_panel_d(ax):
     """Panel d: 2024-2025 post-cutoff bar chart (3 wins vs 3 rigid controls)."""
     labels = [
-        "8TK3 (Aug 2024)\nVHR · 2nd pocket",
-        "9HFH (Nov 2025)\nTRF1 · 2nd pocket",
-        "9RED (Dec 2025)\nPKA · 2nd pocket",
-        "9BT4 (Oct 2024)\nRigid single-site",
-        "8RCW (Apr 2024)\nRigid single-site",
-        "8U8K (Mar 2024)\nRigid single-site",
+        "8TK3 (Aug 2024)\nVHR · Mode 1-Auto <5 Å",
+        "9HFH (Nov 2025)\nTRF1 · Mode 1-Auto <5 Å",
+        "9RED (Dec 2025)\nPKA · Mode 1-Auto <5 Å",
+        "9BT4 (Oct 2024)\nRigid · Mode 2 <2 Å",
+        "8RCW (Apr 2024)\nRigid · Mode 2 <2 Å",
+        "8U8K (Mar 2024)\nRigid · Mode 2 <2 Å",
     ]
     base_vals = [0, 0, 0, 100, 100, 100]
     steer_vals = [73.3, 43.3, 13.3, 100, 100, 100]
@@ -132,10 +132,10 @@ def draw_panel_d(ax):
     notes = [
         ("73% (<5 Å) · 1.06 Å clean", C_TERRA),
         ("43% (<5 Å) · 0.83 Å clean", C_TERRA),
-        ("13% (<5 Å) · 3.70 Å clean", C_TERRA),
-        ("100% true · 0% false pos.", C_TEAL),
-        ("100% true · 0% false pos.", C_TEAL),
-        ("100% true · 0% false pos.", C_TEAL),
+        ("13% (<5 Å) · 3.70 Å (0/30 <2 Å; 43% cl.)", C_TERRA),
+        ("100% true · 0% FP (b145: 20% cl.)", C_TEAL),
+        ("100% true · 0% FP", C_TEAL),
+        ("100% true · 0% FP", C_TEAL),
     ]
 
     y = np.arange(len(labels))[::-1]
@@ -160,7 +160,7 @@ def draw_panel_d(ax):
 
     ax.set_yticks(y)
     ax.set_yticklabels(labels, fontsize=9.0, color="#1F2937")
-    ax.set_xlim(0, 162)
+    ax.set_xlim(0, 188)
     ax.set_ylim(-0.65, 5.65)
     ax.set_xticks([0, 25, 50, 75, 100])
     ax.set_xticklabels(["0", "25", "50", "75", "100"], fontsize=9.0, color="#334155")
@@ -176,13 +176,13 @@ def draw_panel_d(ax):
         color="#111827", ha="left", va="bottom",
     )
     ax.text(
-        -0.265, 1.135, "Three 2024–2025 wins & zero false positives",
-        transform=ax.transAxes, fontsize=11.5, fontweight="bold",
+        -0.265, 1.135, "Post-cutoff 2nd-pocket wins & Mode 2 rigid controls",
+        transform=ax.transAxes, fontsize=11.0, fontweight="bold",
         color="#111827", ha="left", va="bottom",
     )
     ax.text(
-        -0.265, 1.080, "Post-cutoff crystals unseen during training (30 folds per arm)",
-        transform=ax.transAxes, fontsize=9.1,
+        -0.265, 1.080, "Top 3: Mode 1-Auto (<5 Å) · Bottom 3: Mode 2 (<2 Å; M1-Auto stress-test queued)",
+        transform=ax.transAxes, fontsize=8.4,
         color=C_SUB, ha="left", va="bottom",
     )
 
@@ -263,11 +263,11 @@ def main():
         os.path.join(RAW, "panel_9red.png"),
         letter="c",
         title="PKA + A1JEV (9RED, Dec 2025)",
-        subtitle="Iterative pocket blocking unlocks Site A ~29 Å away (0 clashes)",
+        subtitle="Mode 1-Auto reaches Site A ~29 Å away (3.70 Å best; 0/30 <2 Å; 43% arm clash)",
         callouts=[
             ((0.36, 0.54), (0.24, 0.84), "Unsteered baseline\n(~29 Å away, Site B)", C_SLATE, "center"),
             ((0.63, 0.46), (0.80, 0.82), "Site A pocket wall", C_TEAL, "center"),
-            ((0.61, 0.39), (0.37, 0.14), "Steered Site A (0 clash)", C_TERRA, "center"),
+            ((0.61, 0.39), (0.37, 0.14), "Steered Site A (3.70 Å;\n0/30 <2 Å)", C_TERRA, "center"),
             ((0.66, 0.37), (0.81, 0.17), "Crystal Site A (9RED)", C_PURPLE, "center"),
         ],
         legend_items=common_legend,

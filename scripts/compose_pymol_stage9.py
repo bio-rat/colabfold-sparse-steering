@@ -182,65 +182,66 @@ def compose_fig7():
         ],
     )
 
-    # Panel b: DHFR (1U72 / 2W3M)
+    # Panel b: DHFR (1U72 / 2W3M) — with unsteered ejected FOL shown!
     style_card(
         ax_b,
         os.path.join(RAW, "panel_s9_dhfr.png"),
         letter="b",
-        title="DHFR: Reversible MTX (5 pM) vs FOL (40 nM) Toggle (1U72 / 2W3M)",
-        subtitle="Single cleft toggled 30/30 (0% clash) between MTX (0.32 Å) and 180°-flipped FOL (0.23 Å)",
+        title="DHFR: Reversible MTX vs FOL Toggle (1U72 / 2W3M)",
+        subtitle="30/30 toggle (0% clash); note ConfidenceHead ranks weaker FOL > MTX (0.920 vs 0.897)",
         callouts=[
-            ((0.24, 0.49), (0.21, 0.86), "Native NADPH\n(untouched cofactor)", C_SLATE, "center"),
-            ((0.58, 0.62), (0.79, 0.87), "180° pteridine ring flip\n(MTX vs FOL)", C_TEAL, "center"),
-            ((0.62, 0.45), (0.81, 0.44), "Steered MTX (0.32 Å)\n& FOL (0.23 Å)", C_TERRA, "center"),
-            ((0.72, 0.36), (0.77, 0.14), "Crystals 1U72 / 2W3M", C_PURPLE, "center"),
+            ((0.34, 0.59), (0.20, 0.87), "Native NADPH\n(untouched cofactor)", C_ICE, "center"),
+            ((0.64, 0.72), (0.81, 0.87), "Unsteered FOL\n(ejected, 13.8 Å)", C_SLATE, "center"),
+            ((0.52, 0.44), (0.21, 0.14), "Steered MTX (0.32 Å)\n& 180° FOL (0.23 Å)", C_TERRA, "center"),
+            ((0.62, 0.35), (0.80, 0.14), "Crystals 1U72 / 2W3M", C_PURPLE, "center"),
         ],
         legend_items=[
             (C_TERRA, "Steered MTX"),
             (C_TEAL, "Steered FOL"),
+            (C_SLATE, "Unsteered FOL"),
             (C_PURPLE, "Crystal poses"),
-            (C_SLATE, "Native NADPH"),
         ],
     )
 
-    # Panel c: ABL1 (5MO4)
+    # Panel c: ABL1 (7N9G — true dual-pocket steering win!)
     style_card(
         ax_c,
         os.path.join(RAW, "panel_s9_abl1.png"),
         letter="c",
-        title="ABL1: Two Drugs in Two Pockets (5MO4, Nilotinib + Asciminib)",
-        subtitle="Simultaneous ATP + myristoyl docking 28 Å apart (0% clash, ipTM 0.96, beats swap +0.17)",
+        title="ABL1: Dasatinib + Imatinib (7N9G, True Dual-Pocket Win)",
+        subtitle="Steered Imatinib relocates ~26.5 Å into myristoyl site (COM 1.00 Å, pLDDT 48.8 → 74.2)",
         callouts=[
-            ((0.37, 0.61), (0.19, 0.87), "ATP pocket: Nilotinib\n(1.23 Å, native)", C_TEAL, "center"),
-            ((0.38, 0.65), (0.78, 0.87), "Crystal 5MO4\n(both pockets)", C_PURPLE, "center"),
-            ((0.41, 0.43), (0.78, 0.50), "~28 Å pocket\nseparation", C_SLATE, "center"),
-            ((0.44, 0.24), (0.22, 0.14), "Myristoyl pocket:\nAsciminib (1.37 Å)", C_TERRA, "center"),
+            ((0.40, 0.57), (0.20, 0.86), "ATP pocket: Dasatinib\n(1N1, native 0.60 Å)", C_TEAL, "center"),
+            ((0.65, 0.69), (0.81, 0.86), "Steered Imatinib (STI)\n+ Crystal 7N9G (2.33 Å)", C_TERRA, "center"),
+            ((0.52, 0.63), (0.81, 0.47), "~26.5 Å pocket\nseparation", C_SLATE, "center"),
+            ((0.45, 0.28), (0.21, 0.15), "Unsteered Imatinib\n(jammed off-pocket)", C_SLATE, "center"),
         ],
         legend_items=[
-            (C_TEAL, "Nilotinib (ATP)"),
-            (C_TERRA, "Asciminib (Myr)"),
-            (C_PURPLE, "Crystal 5MO4"),
-            (C_ICE, "ABL1 kinase"),
+            (C_TEAL, "Dasatinib (ATP)"),
+            (C_TERRA, "Steered STI (Myr)"),
+            (C_SLATE, "Unsteered STI"),
+            (C_PURPLE, "Crystal 7N9G"),
         ],
     )
 
-    # Panel d: PPARg (3K8S)
+    # Panel d: PPARg (3K8S) — honest stoichiometry lesson!
     style_card(
         ax_d,
         os.path.join(RAW, "panel_s9_pparg.png"),
         letter="d",
-        title="PPARγ + 2× T2384 (3K8S) — Cooperative Dual-Ligand Stacking",
-        subtitle="2:1 stoichiometry cracks Stage 8's 0/30 negative (siteB 0.67 Å min, 0% LL clash)",
+        title="PPARγ + 2× T2384 (3K8S) — Stoichiometry Lesson (Not Steering)",
+        subtitle="2:1 stoichiometry (unsteered 6/30, 0.67 Å) unlocks siteB — beats steered (5/30) & 1:1 (0/30)",
         callouts=[
-            ((0.39, 0.56), (0.21, 0.87), "Copy 2: siteB omega\n(1.10 Å, 0% LL clash)", C_TERRA, "center"),
-            ((0.63, 0.55), (0.80, 0.87), "Copy 1: siteA arm\n(1.26 Å, stacked)", C_TEAL, "center"),
-            ((0.55, 0.34), (0.24, 0.14), "Crystal 3K8S Chain B\n(both Z27 copies)", C_PURPLE, "center"),
+            ((0.39, 0.50), (0.21, 0.87), "2:1 Copy 2: siteB omega\n(unsteered 6/30, 0.67 Å)", C_TERRA, "center"),
+            ((0.57, 0.57), (0.80, 0.87), "2:1 Copy 1: siteA arm\n(cooperative stack)", C_TEAL, "center"),
+            ((0.58, 0.45), (0.80, 0.14), "1:1 Unsteered baseline\n(Site A only; 0/30 siteB)", C_SLATE, "center"),
+            ((0.26, 0.53), (0.22, 0.14), "Crystal 3K8S Chain B\n(both Z27 copies)", C_PURPLE, "center"),
         ],
         legend_items=[
-            (C_TERRA, "Copy 2 (siteB)"),
-            (C_TEAL, "Copy 1 (siteA)"),
+            (C_TERRA, "2:1 Copy 2 (siteB)"),
+            (C_TEAL, "2:1 Copy 1 (siteA)"),
+            (C_SLATE, "1:1 Unsteered"),
             (C_PURPLE, "Crystal 3K8S"),
-            (C_ICE, "PPARγ LBD"),
         ],
     )
 
@@ -255,27 +256,25 @@ def compose_fig8():
     fig.patch.set_facecolor("white")
     ax_a, ax_b, ax_c, ax_d = make_grid_axes(fig)
 
-    # Panel a: EGFR 36JV (Dec 2026)
+    # Panel a: EGFR 36JV (Dec 2026) — ACTUAL unsteered OpenBind-0 baseline!
     style_card(
         ax_a,
         os.path.join(RAW, "panel_s9_egfr.png"),
         letter="a",
-        title="EGFR + A1DJT (36JV, Dec 2026 — αC-in → αC-out State Switch)",
-        subtitle="Surgical αC-helix softening swings helix 4.9 Å (0.88 Å, 30/30 switched) · 14× clean boost",
+        title="EGFR + A1DJT (36JV, Dec 2026 — αC-Helix Sharpening)",
+        subtitle="Unsteered already 25/30 αC-out (2.56 Å); steering sharpens to 1.34 Å & 14/30 <2 Å (53% arm clash)",
         callouts=[
-            ((0.54, 0.56), (0.79, 0.87), "Swung αC-out helix\n(0.88 Å, 30/30 switched)", C_TEAL, "center"),
-            ((0.55, 0.40), (0.81, 0.16), "Closed αC-in helix\n(9PMZ baseline)", C_SLATE, "center"),
-            ((0.40, 0.44), (0.21, 0.87), "Steered A1DJT\n(0.98 Å, 0 clashes)", C_TERRA, "center"),
-            ((0.30, 0.25), (0.21, 0.14), "Crystal pose (36JV)", C_PURPLE, "center"),
+            ((0.54, 0.58), (0.80, 0.87), "Steered αC-out helix\n(1.34 Å mean, 30/30)", C_TEAL, "center"),
+            ((0.57, 0.39), (0.80, 0.14), "Unsteered OpenBind-0 αC\n(already 25/30 αC-out)", C_SLATE, "center"),
+            ((0.40, 0.57), (0.21, 0.87), "Steered A1DJT (0.95 Å;\n53% arm clash)", C_TERRA, "center"),
+            ((0.43, 0.45), (0.21, 0.14), "Unsteered A1DJT (2.46 Å\nmean) & Crystal 36JV", C_SLATE, "center"),
         ],
         legend_items=[
             (C_TERRA, "Steered A1DJT"),
+            (C_SLATE, "Unsteered OB0"),
+            (C_TEAL, "Steered αC-out"),
             (C_PURPLE, "Crystal 36JV"),
-            (C_TEAL, "Swung αC-out"),
-            (C_SLATE, "Closed αC-in"),
         ],
-        curved_arrow=((0.61, 0.38), (0.65, 0.54), 0.28, C_TEAL),
-        arrow_label=(0.76, 0.46, "4.9 Å\nswing"),
     )
 
     # Panel b: KRas G12V + Nanobody 84 (8BE3)
@@ -283,12 +282,12 @@ def compose_fig8():
         ax_b,
         os.path.join(RAW, "panel_s9_8be3.png"),
         letter="b",
-        title="KRas G12V + Nanobody 84 (8BE3) — 100% Blind Ab–Ag Rescue",
-        subtitle="Zero epitope labels · jumps ~59 Å from decoy lock (DockQ 0.009) to Medium CAPRI (0.541)",
+        title="KRas G12V + Nanobody 84 (8BE3) — Blind Rescue (1/30 Pose)",
+        subtitle="1/30 blind Medium CAPRI (DockQ 0.541); blind Top-1 stays Incorrect (0.136)",
         callouts=[
             ((0.33, 0.50), (0.18, 0.86), "Unsteered Nb84\n(decoy, DockQ 0.009)", C_SLATE, "center"),
             ((0.50, 0.57), (0.50, 0.87), "KRas G12V + GDP\n(intact, 1.0 Å)", C_ICE, "center"),
-            ((0.64, 0.57), (0.82, 0.86), "Blind steered Nb84\n(Medium DockQ 0.541)", C_TEAL, "center"),
+            ((0.64, 0.57), (0.81, 0.86), "Blind steered Nb84\n(1/30 Med DockQ 0.541)", C_TEAL, "center"),
             ((0.64, 0.44), (0.78, 0.14), "Crystal 8BE3 Nb84\n(Switch-I epitope)", C_PURPLE, "center"),
         ],
         legend_items=[
@@ -298,48 +297,48 @@ def compose_fig8():
             (C_ICE, "KRas G12V + GDP"),
         ],
         curved_arrow=((0.34, 0.36), (0.62, 0.36), 0.26, C_TEAL),
-        arrow_label=(0.48, 0.24, "~59 Å blind rescue"),
+        arrow_label=(0.48, 0.24, "~59 Å (1/30)"),
     )
 
-    # Panel c: KRAS Q61H + CypA + A1AOL (36JM, Nov 2026)
+    # Panel c: KRAS Q61H + CypA + A1AOL (36JM, Nov 2026 — Marginal/Exploratory)
     style_card(
         ax_c,
         os.path.join(RAW, "panel_s9_36jm.png"),
         letter="c",
-        title="KRAS Q61H + CypA + A1AOL (36JM, Nov 2026 — Molecular Glue)",
-        subtitle="Gentle interface steering unlocks High CAPRI ternary complex (DockQ 0.815, 1.24 Å, 0% clash)",
+        title="KRAS Q61H + CypA + A1AOL (36JM — Exploratory)",
+        subtitle="Unsteered already 0.682 / 1.45 Å (3/30 clean); steered 1/30 High (0.815), 2/30 clean",
         callouts=[
             ((0.30, 0.56), (0.20, 0.87), "Cyclophilin A (CypA)", C_TEAL, "center"),
             ((0.72, 0.54), (0.80, 0.87), "KRAS Q61H + GNP", C_ICE, "center"),
-            ((0.46, 0.50), (0.23, 0.14), "Steered glue A1AOL\n(1.24 Å, DockQ 0.815)", C_TERRA, "center"),
-            ((0.48, 0.48), (0.79, 0.14), "Crystal pose (36JM)", C_PURPLE, "center"),
+            ((0.46, 0.52), (0.21, 0.14), "Steered A1AOL (1.24 Å)\n& Crystal 36JM", C_TERRA, "center"),
+            ((0.48, 0.46), (0.79, 0.14), "Unsteered A1AOL\n(already 1.45 Å, 3/30)", C_SLATE, "center"),
         ],
         legend_items=[
             (C_TERRA, "Steered A1AOL"),
+            (C_SLATE, "Unsteered A1AOL"),
             (C_PURPLE, "Crystal 36JM"),
-            (C_ICE, "KRAS Q61H"),
-            (C_TEAL, "CypA partner"),
+            (C_TEAL, "CypA / KRAS"),
         ],
     )
 
-    # Panel d: Arf1-Sec7-GDP + Brefeldin A (1S9D)
+    # Panel d: Arf1-Sec7-GDP + Brefeldin A (1S9D — Marginal/Exploratory)
     style_card(
         ax_d,
         os.path.join(RAW, "panel_s9_1s9d.png"),
         letter="d",
-        title="Arf1–Sec7–GDP + Brefeldin A (1S9D) — Interfacial Wedge",
-        subtitle="Cuts interfacial clashes 63% → 37% and sharpens Brefeldin A wedge (0.78 Å, DockQ 0.754)",
+        title="Arf1–Sec7–GDP + Brefeldin A (1S9D — Exploratory)",
+        subtitle="Unsteered already 1.18 Å (3/30, 63% clash) vs steered 0.78 Å (4/30, 37% clash)",
         callouts=[
             ((0.31, 0.56), (0.20, 0.87), "Sec7 domain", C_TEAL, "center"),
             ((0.67, 0.58), (0.81, 0.87), "Arf1 + native GDP", C_ICE, "center"),
-            ((0.54, 0.44), (0.23, 0.14), "Steered Brefeldin A\n(0.78 Å, 0 clashes)", C_TERRA, "center"),
-            ((0.54, 0.42), (0.79, 0.14), "Crystal pose (1S9D)", C_PURPLE, "center"),
+            ((0.54, 0.45), (0.21, 0.14), "Steered AFB (0.78 Å)\n& Crystal 1S9D", C_TERRA, "center"),
+            ((0.54, 0.42), (0.79, 0.14), "Unsteered AFB\n(already 1.18 Å, 3/30)", C_SLATE, "center"),
         ],
         legend_items=[
             (C_TERRA, "Steered AFB"),
+            (C_SLATE, "Unsteered AFB"),
             (C_PURPLE, "Crystal 1S9D"),
-            (C_ICE, "Arf1 + GDP"),
-            (C_TEAL, "Sec7 domain"),
+            (C_TEAL, "Sec7 / Arf1"),
         ],
     )
 
