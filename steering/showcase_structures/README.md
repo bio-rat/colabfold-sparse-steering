@@ -29,3 +29,4 @@ Representative top-accuracy `.cif` structures from our sparse-attention conforma
 | `8be3_kras_nb84_blind_dq054.cif` | **KRas G12V + Nanobody 84 (`8BE3`)** 100% blind Ab–Ag rescue (Medium CAPRI, `iRMS 2.18 A`) | `DockQ 0.541` | — | `0` | `Ag 1.0 A` |
 | `36jm_2026_kras_cypa_glue_dq082.cif` | **KRAS Q61H + CypA + A1AOL (`36JM`, Nov 2026)** neomorphic molecular glue (High CAPRI) | `DockQ 0.815` / `1.24 A` | — | `0` | `ipTM 0.91` |
 | `1s9d_arf1_sec7_bfa_078A.cif` | **Arf1–Sec7–GDP + Brefeldin A (`1S9D`)** interfacial uncompetitive wedge (`DockQ 0.754`) | `0.78 A` (`AFB`) | — | `0` | `ipTM 0.75` |
+| `7pb2_pmhc_g12d_steered.cif` | **HLA-A*11:01 + KRAS G12D pMHC (`7PB2`)** anchor-locked `C:4-8` bulge switch (`3.13 A` `Asp6–Arg114` SB, no TCR) | `0.67 A` pep BB (`7PB2`) | — | `0` | `95.3` (`pep 85.6`) |

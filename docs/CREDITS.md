@@ -101,3 +101,5 @@ We gratefully acknowledge the structural biologists whose high-resolution X-ray 
   - **T4 Lysozyme L99A + *n*-Butylbenzene (`4W57` F-helix-gated `altLoc A/B`)**: Merski, M., Fischer, M., Balius, T. E., Eidam, O., & Shoichet, B. K., *PNAS* 112, 5039–5044 (2015).
   - **TEM-1 β-Lactamase Closed Apo (`1JWP`) vs Open Core Cryptic Allosteric (`1PZO`, `CBT`)**: Wang, X., Minasov, G., & Shoichet, B. K., *J. Mol. Biol.* 320, 85–95 (2002); Horn, J. R. & Shoichet, B. K., *J. Mol. Biol.* 336, 1283–1291 (2004).
   - **HIV-1 Reverse Transcriptase Closed Apo (`1DLO`) vs Open NNRTI Nevirapine (`1VRT`)**: Hsiou, Y. et al., *Structure* 4, 853–860 (1996); Ren, J. et al., *Nat. Struct. Biol.* 2, 293–302 (1995).
+- **Peptide–MHC & Selective TCR Complexes (`stage10_pmhc` Panel)**:
+  - **HLA-A\*11:01 + KRAS G12D / WT pMHC & Selective / Affinity-Matured TCRs (`7OW3`, `7OW4`, `7OW5`, `7OW6`, `7PB2`)**: Poole, A. et al., *Therapeutic high affinity T cell receptor targeting a KRASG12D cancer neoantigen*, *Nature Communications* (2022).

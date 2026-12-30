@@ -20,7 +20,7 @@ from pathlib import Path
 from rdkit import Chem, DataStructs
 from rdkit.Chem import AllChem
 
-REPO = Path("/workspace/colabfold-sparse-steering")
+REPO = Path(__file__).resolve().parent.parent
 OUT = REPO / "steering/results/postcutoff_homolog_tanimoto_audit.json"
 
 CUTOFF = "2021-09-30T00:00:00Z"

@@ -22,8 +22,8 @@ from posebusters import PoseBusters
 from rdkit import Chem
 from rdkit.Chem import AllChem
 
-ROOT = Path("/workspace")
-REPO = ROOT / "colabfold-sparse-steering"
+REPO = Path(__file__).resolve().parent.parent
+ROOT = REPO.parent
 SHOW = REPO / "steering/showcase_structures"
 LS = ROOT / "altpose_bench/ligand_steering"
 OUT = REPO / "steering/results/posebusters_official_audit.json"

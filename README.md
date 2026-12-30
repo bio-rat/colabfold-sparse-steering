@@ -103,6 +103,20 @@ Three lightweight, opt-in extensions to the same compiled hooks — per-ligand t
 
 ---
 
+## 6. Anchor-Locked Peptide Steering Uncovers a Single-Mutation pMHC Switch
+
+A short peptide sitting inside an MHC groove is pinned down at both ends — its anchor positions 1–3 and 9–10 lock into deep pockets — while its flexible middle bulge (positions 4–8) arches up to meet a T-cell receptor. Softening the entire peptide loosens those end anchors and kicks the peptide out of the groove, whereas **anchor-locked steering** softens only the middle bulge (positions 4–8) while keeping both ends firmly pinned.
+
+On the post-cutoff cancer neoantigen HLA-A*11:01 presenting mutant KRAS G12D versus wild-type KRAS (Poole et al., 2022; PDB 7OW3–7PB2), anchor-locked middle-bulge steering recovers the exact T-cell-receptor-bound G12D shape (0.67 Å peptide backbone, including the buried 3.13 Å Asp6–Arg114 salt bridge inside the groove) with no receptor present. Under the exact same steering, wild-type KRAS never enters that bound state (0% below 1.0 Å) and instead tightens onto its unbound crystal shape — preserving true single-mutation selectivity.
+
+Testing two crystal T-cell receptors on the same system highlights two practical lessons: on a high-affinity receptor (7OW6/7OW5), standard global complex confidence (ipTM) is inverted for mutation selectivity (AUROC 0.25), whereas local uncertainty right at the mutated position 6 cleanly separates G12D from wild type (AUROC 0.83). On the weaker wild-type selective receptor (7PB2), anchor-locked bulge steering selectively lifts G12D docking while global receptor softening detaches the receptor completely — underscoring why targeted sub-region steering is essential for peptide–MHC complexes.
+
+![Figure 9: Anchor-locked peptide steering on HLA-A*11:01 KRAS G12D vs WT pMHC and local vs global TCR scoring](figures/fig_pmhc_g12d_switch.png)
+
+*Figure 9. Anchor-locked peptide steering on HLA-A*11:01 + KRAS G12D vs. wild-type KRAS: (**a**) softening only the middle bulge (positions 4–8) while leaving end anchors pinned recovers the receptor-bound 7PB2 crystal shape (0.67 Å) and buried 3.13 Å Asp6–Arg114 salt bridge without any receptor present; (**b**) wild-type KRAS stays locked in its unbound state (top), while on the 7OW6/7OW5 receptor complex local position-6 uncertainty (AUROC 0.83) fixes inverted global complex confidence (AUROC 0.25, bottom).*
+
+---
+
 ## Dive Deeper
 
 All full benchmark tables, replication guides, official PoseBusters & homolog audits, blind ranking analyses, speed-vs-accuracy limit maps, CUDA patches, and showcase structures live in separate documents:
@@ -114,5 +128,6 @@ All full benchmark tables, replication guides, official PoseBusters & homolog au
 - **Small-molecule steering methods, holdout tables, official PoseBusters, homolog/Tanimoto, specificity & 6-model transfer**: [`docs/04_SMALL_MOLECULE_STEERING.md`](docs/04_SMALL_MOLECULE_STEERING.md) · [`Figure S3`](figures/fig3_before_after_pocket_discovery.png) · [`steering/results/`](steering/results/)
 - **SI — Steering vs. brute-force sampling (N=100), MSA subsampling & high diffusion noise**: [`docs/05_BASELINES_SI.md`](docs/05_BASELINES_SI.md) · [`Figure S4`](figures/fig_si_baselines.png)
 - **Multi-ligand competition, state switches, glues, wedges & antibody–antigen steering (23 targets, 107 arms)**: [`docs/06_STAGE9_DRUG_MECHANISMS_AND_ANTIBODIES.md`](docs/06_STAGE9_DRUG_MECHANISMS_AND_ANTIBODIES.md) · [`stage9_drugmech_summary.json`](steering/results/stage9_drugmech_summary.json)
+- **Anchor-locked `pMHC` peptide steering & KRAS G12D vs. WT TCR discrimination (`7OW3`–`7PB2`, 38 arms / 1,080 samples)**: [`docs/07_PMHC_KRAS_G12D_SWITCH.md`](docs/07_PMHC_KRAS_G12D_SWITCH.md) · [`stage10_pmhc_summary.json`](steering/results/stage10_pmhc_summary.json)
 - **CUDA patch, PyMOL & plotting scripts, and showcase `.cif` structures**: [`steering/patch/`](steering/patch/) · [`steering/scripts/`](steering/scripts/) · [`scripts/`](scripts/) · [`steering/showcase_structures/`](steering/showcase_structures/)
 - **Full credits, challenge contributors, team & PDB citations**: [`docs/CREDITS.md`](docs/CREDITS.md)
