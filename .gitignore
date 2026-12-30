@@ -8,8 +8,6 @@ __pycache__/
 .pytest_cache/
 *.tmp
 *.bak
-figures/pymol_raw/
-__pycache__/
-*.pyc
-figures/pymol_raw/
-figures/pymol_sessions/
+figures/pymol_raw*/
+figures/pymol_sessions*/
+figures/logs/

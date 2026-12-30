@@ -1,189 +1,119 @@
-# How to Steer: Complete Replication & Architecture Guide
+# How to Steer: Plug-and-Play CLI, Architecture & Extension Guide
 
-This guide documents **how training-free attention steering works** in `colabfold-sparse-steering` — including how to steer **protein conformation independently**, **small-molecule pockets independently**, or **protein conformation and ligands simultaneously** — with every environment variable verified line-by-line against [`steering/patch/colabfold_cuda_steering.patch`](../steering/patch/colabfold_cuda_steering.patch) and copy-pasteable CLI recipes using the real `colabfold-cuda` flags.
+This guide documents **how training-free attention steering works** in `colabfold-sparse-steering` — both through the **plug-and-play CLI wrapper [`code/steer_af3.py`](../code/steer_af3.py)** (`--steer=<mode> --dial=<0..1>`) and via the **portable PyTorch reference module [`code/pytorch_steer.py`](../code/pytorch_steer.py)** and **CUDA add-on [`code/colabfold_cuda_addon/`](../code/colabfold_cuda_addon/)**.
 
 ---
 
-## 1. The $N \times N$ Pair-Bias Matrix Decomposition
+## 1. Quickstart: Plug-and-Play CLI (`code/steer_af3.py`)
 
-In AlphaFold 3-class co-folding models (OpenBind-0, Boltz-2, RoseTTAFold3, Protenix-2, Chai-1, IntelliFold-v2), every token pair $(i, j)$ in the 48-block Pairformer trunk (`TriAttn`) and the 24-block Diffusion Transformer (`TCACHE`) falls into one of four functional blocks of the $N \times N$ attention pair-bias matrix $B_{h,ij}$:
+Install the CUDA add-on ([`code/colabfold_cuda_addon/INSTALL_CUDA.md`](../code/colabfold_cuda_addon/INSTALL_CUDA.md)) or wire [`code/pytorch_steer.py`](../code/pytorch_steer.py) into any AF3-class PyTorch repo ([`code/AGENT_INSTALL.md`](../code/AGENT_INSTALL.md)), then run:
+
+```bash
+# Default zero-prior auto mode (adaptive 3-dial ensemble + clash-aware 3.0 A medoid clusterer -> M1 + B5 + clusters.json)
+python3 code/steer_af3.py \
+  --job inputs/complex.json \
+  --out out_auto \
+  --steer=auto --dial=0.5 --rounds=auto
+
+# Inspect exact environment variables & commands without running a GPU fold
+python3 code/steer_af3.py \
+  --job inputs/complex.json \
+  --out out_auto \
+  --steer=auto --dial=0.5 --dry-run
+```
+
+Binary & weight lookup is 100% portable: `--binary` (or `$CF_AF3_BIN`, or `PATH` lookup for `cf-af3-sp`/`af3`) and `--bundle` (or `$CF_AF3_BUNDLE`, or `~/.cache/localfold/af3am-<model>`). Setting `--dial=0.0` guarantees **SHA-256 bit-exact baseline parity**.
+
+---
+
+## 2. Modes & Modifiers: Validated Core vs. Zero-Shot Extensions
+
+### Core Modes (`--steer=<mode>`)
+
+| Mode | Status | Topology / Goal | Key Mechanism in Steer v2-Final |
+| :--- | :---: | :--- | :--- |
+| `auto` *(default)* | **Validated** | Any AF3 job JSON (zero labels needed) | Auto-routes topology, protects cofactors (`MG, ZN, HEM, ATP, GDP, NAD, ...`), runs a 3-dial ensemble (`0.0`, mid, high) + clash-aware focal-pAE `3.0 Å` medoid clusterer (`M1`, `B5`, `clusters.json`). |
+| `pocket` | **Validated** | Small-molecule pocket escape & allosteric discovery | Trunk + diffusion P–L softening, top-`H/4` head-cap (`4.5`), max-bias anchor capping, 2-tier `σ` schedule (`mid=8.2 Å`, `until=2.8 Å`), optional R2/R3 contact blocking. |
+| `conformation` | **Validated** | Large-scale domain/hinge conformational switching | Pass-0 Fiedler spectral bisection (`AUTO_HINGE=1`), intra-domain guard, OPM & TriMul cross-domain damping, cross-boundary `PP_TEMP` (local `|i-j| < 32` 100% native). |
+| `coupled` | **Validated** | Simultaneous cryptic pocket / flap opening + ligand docking | Joint Fiedler cross-domain softening + P–L pocket softening + Tweedie P–L vdW repulsion (`2.35 Å`) + analytical chiral plane reflection. |
+| `multiligand` | **Validated** | Dual-drug / multi-copy / cofactor-protected co-folding | Asymmetric inter-ligand heavy-atom (`3.4 Å`) & COM repulsion + `LL_REPEL`, breaking identical-copy collapse while keeping cofactors native. |
+| `interface` | **Validated** | Antibody–antigen & protein–protein alternative binding modes | Cross-chain `PP_XOR=1` softening + top-anchor suppression (`PP_TOP_SUPPRESS`) on mobile binder chain(s), keeping intra-chain folds 100% native. |
+
+### Orthogonal Modifiers
+
+| Flag | Status | Purpose & Exact Effect |
+| :--- | :---: | :--- |
+| `--dial 0.0..1.0` | **Validated** | Smooth strength dial (default `0.5`; `0.0` = bit-exact unmodified stock). |
+| `--rounds auto\|1\|2\|3` | **Validated** | Iterative contact-blocking rounds (`auto` triggers Round 2 when focal `ipTM < 0.82`). |
+| `--focus-res <spec>` | **Validated** | Attract ligand (`AF3_STEER_ATTRACT_RES`) or focus protein–protein steering (`AF3_STEER_PP_RES`), e.g. `A:45-60`. |
+| `--exclude-res <spec>` | **Validated** | Repel ligand (`AF3_STEER_MASK_RES`) or partner chain (`AF3_STEER_PP_RES_B`) from a known decoy site. |
+| `--msa full\|shallow` | **Validated** | Trim input MSAs to 16 sequences (`shallow`) to weaken evolutionary lock-in when needed. |
+| `--model auto\|openbind0\|boltz2\|rosettafold3\|chai1\|protenix2\|intellifold2` | **Validated** | Cross-model calibration (e.g. diffusion-only + native chirality on `rosettafold3`, skip block-0 on `boltz2`, recycle-capped trunk on `chai1`/`protenix2`/`intellifold2`). |
+| `--flip` | **Zero-shot extension** | Same-pocket `180°` ligand pose flip preset: diffusion-only (`WHERE=2`), elevated top-anchor suppression (`0.20`), and per-block patch dropout (`0.25`, `PATCH_SIZE=8`). |
+| `--loop <spec>` | **Zero-shot extension** | Local loop/flap breathing on a specific residue span (e.g. `A:160-178`): sets `PP_RES=<spec>`, `PP_XOR=1`, `PP_MINSEP=8`, and disables global `AUTO_HINGE`/OPM/TriMul damping. |
+| `--oligomer` | **Zero-shot extension** | Protects inter-subunit receptor interfaces (`AF3_STEER_PP_SAME_CHAIN_ONLY=1`) when steering conformational changes or ligands in homo-/hetero-oligomers. |
+| `--nucleic` | **Zero-shot extension** | Nucleic-acid `NA_GUARD` mode (auto-enabled when RNA/DNA chains are detected): disables OPM/TriMul damping, routes to diffusion-only (`WHERE=2`), and sets `AF3_ATOM_LATE_SIGMA=4.0`. |
+
+*(Honesty note: `--flip`, `--loop`, `--oligomer`, and `--nucleic` are principled zero-shot extensions built from the same validated steering primitives; verify their outputs with unmodified `ConfidenceHead` metrics, heavy-atom clash checks, and PoseBusters on new targets.)*
+
+---
+
+## 3. How the $N \times N$ Pair-Bias Decomposition & 2-Tier `σ` Schedule Work
 
 ```mermaid
 flowchart TD
-    M["N × N Pair-Bias Matrix B(i, j)<br/>(Trunk TriAttn & Diffusion TCACHE)"]
-    M --> B1["1. Local Protein–Protein<br/>(|i - j| < PP_MINSEP, default 12)<br/>100% UNTOUCHED (preserves helices/sheets)"]
-    M --> B2["2. Long-Range Protein–Protein<br/>(|i - j| ≥ PP_MINSEP or inter-chain)<br/>PP_TEMP / PP_REPEL / PP_RES / PP_XOR / PP_RES_B"]
-    M --> B3["3. Cross-Entity Protein ↔ Ligand<br/>(polymer ↔ selected LIG_ASYM)<br/>PL_TEMP / MASK_RES + REPEL / PL_TOP_SUPPRESS"]
-    M --> B4["4. Cross-Ligand (asym_i ≠ asym_j)<br/>(distinct ligand chains)<br/>LL_TEMP / LL_REPEL (intra-ligand 100% untouched)"]
-    B2 --> R["Step DIFF_MAXSTEP + 1 (e.g. step 81 or 146)<br/>100% UNMODIFIED NATIVE WEIGHTS RESTORED"]
-    B3 --> R
-    B4 --> R
-    R --> C["Unhooked ConfidenceHead (CLEAN_CONF=1)<br/>Unbiased pLDDT, ipTM & ranking_score"]
+    M["N × N Pair-Bias Matrix B(h, i, j)<br/>(Trunk TriAttn & Diffusion PairBias)"]
+    M --> B1["1. Local Protein–Protein<br/>(|res_i - res_j| < PP_MINSEP)<br/>100% UNTOUCHED (helices/sheets preserved)"]
+    M --> B2["2. Long-Range / Cross-Domain P–P<br/>(Fiedler AUTO_HINGE or PP_RES/PP_XOR)<br/>PP_TEMP + OPM/TriMul damping + PP_TOP_SUPPRESS"]
+    M --> B3["3. Cross-Entity Protein ↔ Ligand<br/>(Auto-cofactor protected LIG_ASYM)<br/>Top-H/4 Head-Cap (4.5) + PL_TEMP + Max-Anchor Cap"]
+    M --> B4["4. Cross-Ligand (asym_i ≠ asym_j)<br/>LL_REPEL + Tweedie Atom/COM Repulsion<br/>(intra-ligand 100% untouched)"]
+    B2 --> S1["2-Tier Physical-σ Schedule<br/>σ > 8.2 Å: 100% steered | 2.8 < σ ≤ 8.2 Å: 50/50 blend"]
+    B3 --> S1
+    B4 --> S1
+    S1 --> S2["σ ≤ 2.8 Å: 100% UNMODIFIED NATIVE WEIGHTS<br/>+ Chiral Reflection (σ=4.0 Å) + Unhooked ConfidenceHead"]
 ```
 
-| Matrix Block | Token Pair Definition | Steering Controls | What Stays 100% Native |
-| :--- | :--- | :--- | :--- |
-| **1. Local Protein–Protein** | Same polymer chain, `|res_i - res_j| < AF3_STEER_PP_MINSEP` (`12`) | **Never modified** | All secondary structure (α-helices, β-sheets, local turns) |
-| **2. Long-Range Protein–Protein** | `|res_i - res_j| >= PP_MINSEP` or cross-chain (`asym_i != asym_j`) | `AF3_STEER_PP_TEMP`, `AF3_STEER_PP_REPEL`, `AF3_STEER_PP_RES`, `AF3_STEER_PP_XOR`, `AF3_STEER_PP_RES_B`, `AF3_STEER_PP_GLOBAL_TEMP` | Intra-domain contacts when `PP_XOR=1` (e.g. N-lobe and C-lobe stay rigid while inter-lobe hinge softens) |
-| **3. Cross-Entity Protein ↔ Ligand** | Polymer token ↔ ligand token (filtered by `AF3_STEER_LIG_ASYM`) | `AF3_STEER_PL_TEMP`, `AF3_STEER_MASK_RES` + `AF3_STEER_REPEL`, `AF3_STEER_PL_TOP_SUPPRESS`, `AF3_STEER_PL_DROP`, `AF3_STEER_ATTRACT_RES` | Unselected cofactors/partner drugs (NADPH, GDP, GNP, Mg²⁺, Copy 1) + all intra-ligand geometry |
-| **4. Cross-Ligand** | Distinct ligand chains (`asym_i != asym_j`) | `AF3_STEER_LL_TEMP`, `AF3_STEER_LL_REPEL` | All intra-ligand bonds, rings, and torsions (`asym_i == asym_j`) |
-| **5. Annealing & Confidence** | Diffusion steps `> AF3_STEER_DIFF_MAXSTEP` and `confidence.*` | `AF3_STEER_DIFF_MAXSTEP` (`80` or `145`), `AF3_STEER_CLEAN_CONF=1` | Steps `MAXSTEP+1..200` run on **100% unmodified native `TCACHE`**; `ConfidenceHead` is never hooked |
-
-### Independent vs. Simultaneous Steering
-- **Conformation-only (ligand untouched)**: Set `AF3_STEER_PP_TEMP` or `AF3_STEER_PP_REPEL` while leaving `AF3_STEER_PL_TEMP=1.0` and `AF3_STEER_REPEL=0.0` (e.g., WRN helicase `9MJU`, EGFR `36JV`).
-- **Ligand-only (protein untouched)**: Set `AF3_STEER_PL_TEMP` or `AF3_STEER_MASK_RES` + `AF3_STEER_REPEL` while leaving `AF3_STEER_PP_TEMP=1.0` and `AF3_STEER_PP_REPEL=0.0` (e.g., TEM-1 `1PZO`, HSA `2BXE`/`2BXG`, VHR `8TK3`, TRF1 `9HFH`).
-- **Simultaneous backbone + ligand steering**: Combine both in a single run — optionally routing backbone and ligand hooks to different stages via `AF3_STEER_PP_WHERE` vs `AF3_STEER_WHERE` (e.g., DsbA `9PRE` cryptic flap, KRAS–CypA `36JM`, Arf1–Sec7 `1S9D`).
-
----
-
-## 2. Complete Environment Variable Reference (Verified Against `steer_hooks.cu`)
-
-Every variable defaults to **OFF** (`0` / `1.0` / empty), guaranteeing **SHA-256 bit-identical output** to unpatched `colabfold-cuda` when unset.
-
-| Environment Variable | Type | Default | Exact Behavior in `af3/src/steer_hooks.cu` |
-| :--- | :---: | :---: | :--- |
-| `AF3_STEER_WHERE` *(alias `AF3_STEER_SITE`)* | int/str | `0` | Bitmask for steering hooks: `0`=off, `1`=trunk only, `2`=diffusion `TCACHE` only, `3`=both trunk and diffusion. |
-| `AF3_STEER_PP_WHERE` | int/str | `-1` | Override `WHERE` specifically for protein–protein steering (`-1` inherits `AF3_STEER_WHERE`). |
-| `AF3_STEER_DIFF_MAXSTEP` *(alias `AF3_STEER_END_STEP`)* | int | `0` | Diffusion annealing cutoff (`1..199`): restores **100% unmodified native `TCACHE`** at step `MAXSTEP+1` (`0` or `>=200` = no restore). Recommended: `80` ($\hat{\sigma} \approx 12.7\text{ Å}$) for macro jumps, `145` ($\hat{\sigma} \approx 0.31\text{ Å}$) for local flips. |
-| `AF3_STEER_CLEAN_CONF` | int | `1` | `1` = never hook `confidence.*` blocks (keeps `pLDDT`, `ipTM`, `ranking_score` strictly unperturbed). |
-| `AF3_STEER_LIG_ASYM` | string | `""` | Comma-separated ligand chain letters or 1-based asym IDs (e.g., `"B"`, `"C,D"`, or `"NONE"`). Empty = all ligand chains. Unlisted cofactors/drugs remain 100% native. |
-| `AF3_STEER_PL_TEMP` | float | `1.0` | Divides `protein ↔ ligand` pair biases by `PL_TEMP` (`>1.0` softens dominant pockets; e.g., `2.5` or `4.0`). |
-| `AF3_STEER_MASK_RES` | string | `""` | Residue spec to repel ligands from (e.g. `"387-392,410-414"` or `"A:45-60,B:12-20"`). |
-| `AF3_STEER_REPEL` *(alias `AF3_STEER_PENALTY`)* | float | `0.0` | Natural-log penalty subtracted from `(MASK_RES ↔ ligand)` biases (clamped `>= -64`; typical `12.0`–`20.0`). |
-| `AF3_STEER_ATTRACT_RES` / `AF3_STEER_ATTRACT` | str / float | `""` / `0.0` | Optional positive natural-log bias added to `(ATTRACT_RES ↔ ligand)` pairs. |
-| `AF3_STEER_PL_TOP_SUPPRESS` | float | `0.0` | Blind single-run auto-cap `(0, 1)`: suppresses the top `f` fraction of highest-bias protein residues in diffusion `TCACHE` (e.g., `0.15`). |
-| `AF3_STEER_TOP_CAP` / `AF3_STEER_TOP_PENALTY` | int / float | `0` / `8.0` | `TOP_CAP=1` clamps top residues down to the `(1-f)` quantile; `TOP_CAP=0` subtracts `TOP_PENALTY`. |
-| `AF3_STEER_PL_DROP` / `AF3_STEER_PL_DROP_PEN` | float / float | `0.0` / `12.0` | Random contiguous patch dropout probability on `protein ↔ ligand` biases (`AF3_STEER_PATCH_SIZE=16`, `AF3_STEER_DROP_PER_BLOCK=0`). |
-| `AF3_STEER_PP_TEMP` | float | `1.0` | Divides long-range `protein ↔ protein` biases by `PP_TEMP` (`>1.0` softens tertiary lock-in; e.g., `1.35`–`4.0`). |
-| `AF3_STEER_PP_MINSEP` | int | `12` | Minimum intra-chain sequence separation `|res_i - res_j|` for protein–protein steering (local `<12` always native). |
-| `AF3_STEER_PP_RES` | string | `""` | Protein residue/chain spec for surgical backbone or antibody–antigen steering (supports `"160-178"`, `"A"`, `"A:*"`, `"B:108-159"`). |
-| `AF3_STEER_PP_RES_B` *(alias `AF3_STEER_PP_MASK_B`)* | string | `""` | Second residue/chain spec for bipartite protein–protein steering (`PP_REPEL` / `PP_TEMP` act strictly between `PP_RES` and `PP_RES_B`). |
-| `AF3_STEER_PP_REPEL` | float | `0.0` | Natural-log penalty subtracted from selected long-range `protein ↔ protein` pairs. |
-| `AF3_STEER_PP_XOR` | int | `1` | `1` = cross-boundary only (`inPp_i != inPp_j`, keeping intra-domain contacts native); `0` = any pair touching `PP_RES`. |
-| `AF3_STEER_PP_GLOBAL_TEMP` | int | `0` | `0` = `PP_TEMP` follows `PP_RES` scope; `1` = apply `PP_TEMP` globally across all long-range pairs (or bipartite `PP_RES ↔ PP_RES_B`); `2` = `PP_TEMP` on `PP_XOR` while `PP_REPEL` hits `PP_RES_B`. |
-| `AF3_STEER_LL_TEMP` / `AF3_STEER_LL_REPEL` | float / float | `1.0` / `0.0` | Temperature softening and/or repulsion strictly on cross-ligand pairs (`asym_i != asym_j`). |
-| `AF3_STEER_VERBOSE` | int | `0` | `1` = prints `[STEER_INIT]` and `[STEER_STATS] trunkCalls=... diffPrep=... diffRestore=...` diagnostics to stderr. |
-| `AF3_FL_SP_MODE` / `AF3_FL_SP_FLOOR` / `AF3_FL_SP_THR` | int | `2` / `70` / `75` | Native Hopper Pairformer block-sparse `TriAttn` dial (`MODE=0` dense, `MODE=2` softmax-mass sparse; `AF3_FL_SP_MINN` sets min token length). |
-| `AF3_FL_SP_RAND` / `AF3_FL_SP_AUDIT_MASS` | int | `0` / `0` | Control/audit flags: `RAND={1,2}` matched-popcount random mask control; `AUDIT_MASS=1` exact per-query omitted-mass audit. |
-
----
-
-## 3. Build From Scratch & Zero-Diff Verification
+### Copy-Pasteable CLI Recipes
 
 ```bash
-# 1. Clone colabfold-cuda at the pinned base commit and apply the steering patch
-git clone https://github.com/sokrypton/colabfold-cuda.git
-cd colabfold-cuda
-git checkout 386d0dc1
-git apply /path/to/colabfold-sparse-steering/steering/patch/colabfold_cuda_steering.patch
+# 1. Single-chain conformational hinge switching (e.g. kinase/helicase)
+python3 code/steer_af3.py --job inputs/kinase.json --out out_conf --steer=conformation --dial=0.6
 
-# 2. Build the AF3 binary (requires CUDA 12.x+ / Hopper or Ampere+ GPU)
-bash build.sh af3
+# 2. Blind cryptic pocket discovery with 2-round adaptive blocking
+python3 code/steer_af3.py --job inputs/cryptic_lig.json --out out_pocket --steer=pocket --dial=0.5 --rounds=2
 
-# 3. Verify 100% zero-diff baseline parity when steering flags are OFF
-./af3/build/af3 --model=openbind0 --bundle=/path/to/openbind0.weights \
-  --job=inputs/tem1_cbt_1pzo.json --out-dir=out_check --seeds=50 --num-samples=5 --approx=2
-# Compare SHA-256 of output CIFs against an unpatched build: bit-identical!
-```
+# 3. Coupled flap opening + ligand docking on an oligomeric receptor
+python3 code/steer_af3.py --job inputs/dimer_lig.json --out out_coupled --steer=coupled --dial=0.5 --oligomer
 
-*(Note on `model` & `bundle`: `--model` selects `openbind0`, `boltz2`, `rosettafold3`, `protenix2`, `chai1`, or `intellifold2`, and `--bundle` points to that model's compiled weight bundle. Set `AF3_STEER_VERBOSE=1` on any steered run to confirm `[STEER_STATS] trunkCalls=... diffPrep=... diffRestore=...` fired as expected!)*
+# 4. Multi-ligand / dual-drug co-folding (auto-separates identical or distinct copies)
+python3 code/steer_af3.py --job inputs/dual_drug.json --out out_multi --steer=multiligand --dial=0.5
 
----
+# 5. Antibody–antigen alternative epitope exploration
+python3 code/steer_af3.py --job inputs/ab_ag.json --out out_ab --steer=interface --dial=0.6 --rounds=2
 
-## 4. Seven Verified, Copy-Pasteable Steering Recipes
-
-All commands below use the real `colabfold-cuda` CLI (`--model=... --bundle=... --job=... --out-dir=... --seeds=... --num-samples=5 --approx=2`).
-
-### Workflow 1 — Pairformer Sparsity Conformational Dial (`SERCA` E1 → E2)
-```bash
-# Dense baseline (locks into E1: 56:4 across N=60)
-AF3_FL_SP_MODE=0 \
-  ./af3/build/af3 --model=openbind0 --bundle=$WEIGHTS --job=inputs/serca.json \
-  --out-dir=out_serca_dense --seeds=50,51,52,53,54,55 --num-samples=5 --approx=2
-
-# Live C358 sparse dial (unlocks E2 32:28 across N=60, 3.32 A E2, pLDDT 84.7)
-AF3_FL_SP_MODE=2 AF3_FL_SP_SOFT=1 AF3_FL_SP_FLOOR=70 AF3_FL_SP_THR=75 AF3_FL_SP_SEL=0x13 \
-  ./af3/build/af3 --model=openbind0 --bundle=$WEIGHTS --job=inputs/serca.json \
-  --out-dir=out_serca_c358 --seeds=50,51,52,53,54,55 --num-samples=5 --approx=2
-```
-
-### Workflow 2 — Single-Run Blind Attention Softening (`1PZO` Cryptic Core & `2OTY` Dipole Flip)
-```bash
-# 2a. TEM-1 + CBT (1PZO): blind cryptic H11-H12 opening (56/60 <5 A, 0% clash, zero masks)
-AF3_STEER_WHERE=3 AF3_STEER_PL_TEMP=2.5 AF3_STEER_DIFF_MAXSTEP=80 AF3_STEER_VERBOSE=1 \
-  ./af3/build/af3 --model=openbind0 --bundle=$WEIGHTS --job=inputs/tem1_cbt_1pzo.json \
-  --out-dir=out_1pzo_blind --seeds=50,51,52,53,54,55 --num-samples=5 --approx=2
-
-# 2b. T4 Lysozyme + 1,2-DCB (2OTY): same-cavity 180-deg Cl dipole flip (annealed at step 145, 0% clash)
-AF3_STEER_WHERE=3 AF3_STEER_PL_TEMP=4.0 AF3_STEER_DIFF_MAXSTEP=145 AF3_STEER_VERBOSE=1 \
-  ./af3/build/af3 --model=openbind0 --bundle=$WEIGHTS --job=inputs/t4l_dcb_2oty.json \
-  --out-dir=out_2oty_blind145 --seeds=50,51,52,53,54,55 --num-samples=5 --approx=2
-```
-
-### Workflow 3 — Zero-Prior Iterative Pocket Blocking (`2BXE`, `8TK3`, `9HFH`)
-```bash
-# Automated Round 1 (unsteered) -> Round 2 (mask R1 <6 A) -> Round 3 (mask R1+R2 <6 A)
-python3 steering/scripts/iterative_pocket_discover.py \
-  --bin ./af3/build/af3 \
-  --weights $WEIGHTS \
-  --target hsa_dfl_2bxe \
-  --out-dir out_2bxe_m1auto \
-  --rounds 3 --where 3 --repel 20 --maxstep 145 --seeds 50,51,52,53,54,55 --samples 5
-```
-
-### Workflow 4 — Simultaneous Blind Backbone + Ligand Steering (`9PRE` 2026 Cryptic Flap)
-```bash
-# Blind long-range backbone softening (|i-j| >= 12) + auto-masked groove repulsion -> Top-1 1.12 A, 0% clash
-AF3_STEER_WHERE=3 AF3_STEER_PP_TEMP=1.75 AF3_STEER_PP_MINSEP=12 \
-AF3_STEER_MASK_RES="$R1_GROOVE_MASK" AF3_STEER_REPEL=20.0 \
-AF3_STEER_DIFF_MAXSTEP=80 AF3_STEER_VERBOSE=1 \
-  ./af3/build/af3 --model=openbind0 --bundle=$WEIGHTS --job=inputs/dsba_9pre_2026.json \
-  --out-dir=out_9pre_blind --seeds=50,51,52,53,54,55 --num-samples=5 --approx=2
-```
-
-### Workflow 5 — Cross-Boundary Backbone-Only Steering With Native Ligand (`9MJU` Hinge & `36JV` αC-Helix)
-```bash
-# 5a. WRN helicase (9MJU, 17.1 A hinge): soften ONLY inter-lobe pairs (N-lobe 1-233 vs C-lobe), ligand 100% native!
-AF3_STEER_WHERE=3 AF3_STEER_PP_RES="1-233" AF3_STEER_PP_XOR=1 AF3_STEER_PP_TEMP=4.0 \
-AF3_STEER_DIFF_MAXSTEP=80 AF3_STEER_VERBOSE=1 \
-  ./af3/build/af3 --model=openbind0 --bundle=$WEIGHTS --job=inputs/wrn_9mju_2026.json \
-  --out-dir=out_9mju_hinge --seeds=50,51,52,53,54,55 --num-samples=5 --approx=2
-
-# 5b. EGFR (36JV, aC-helix sharpening): soften ONLY aC-helix cross-boundary pairs (56-75), ligand 100% native!
-AF3_STEER_WHERE=3 AF3_STEER_PP_RES="56-75" AF3_STEER_PP_XOR=1 AF3_STEER_PP_TEMP=3.0 \
-AF3_STEER_DIFF_MAXSTEP=50 AF3_STEER_VERBOSE=1 \
-  ./af3/build/af3 --model=openbind0 --bundle=$WEIGHTS --job=inputs/egfr_36jv_a1djt_acout.json \
-  --out-dir=out_36jv_acout --seeds=50,51,52,53,54,55 --num-samples=5 --approx=2
-```
-
-### Workflow 6 — Asymmetric Multi-Ligand & Affinity-Competition Steering (`6LTI`, `1U72`, `7N9G`)
-```bash
-# 6a. HSP90a (6LTI/1BYQ): steer ONLY ADP (chain B), keeping Luminespib (chain C) 100% native -> 30/30 rescue (0.43 A)
-AF3_STEER_WHERE=3 AF3_STEER_LIG_ASYM="B" AF3_STEER_MASK_RES="$ATP_POCKET" AF3_STEER_REPEL=20.0 \
-AF3_STEER_DIFF_MAXSTEP=80 AF3_STEER_VERBOSE=1 \
-  ./af3/build/af3 --model=openbind0 --bundle=$WEIGHTS --job=inputs/hsp90_6lti_1byq_adp_2gj.json \
-  --out-dir=out_hsp90_2gj --seeds=50,51,52,53,54,55 --num-samples=5 --approx=2
-
-# 6b. ABL1 (7N9G): steer ONLY Imatinib (STI, chain C) away from ATP site + gentle PP_TEMP=1.4, keeping Dasatinib (B) native
-AF3_STEER_WHERE=3 AF3_STEER_LIG_ASYM="C" AF3_STEER_MASK_RES="$ATP_POCKET" AF3_STEER_REPEL=20.0 \
-AF3_STEER_PP_TEMP=1.4 AF3_STEER_DIFF_MAXSTEP=80 AF3_STEER_VERBOSE=1 \
-  ./af3/build/af3 --model=openbind0 --bundle=$WEIGHTS --job=inputs/abl1_7n9g_das_ima.json \
-  --out-dir=out_7n9g_dual --seeds=50,51,52,53,54,55 --num-samples=5 --approx=2
-```
-
-### Workflow 7 — Blind Antibody–Antigen Cross-Chain Steering (`8BE3` KRas + Nb84)
-```bash
-# 100% blind cross-chain softening (chain A = Nb84, chain B = KRas; intra-chain folds stay 100% native!)
-AF3_STEER_WHERE=3 AF3_STEER_PP_RES="A" AF3_STEER_PP_RES_B="B" AF3_STEER_PP_GLOBAL_TEMP=1 \
-AF3_STEER_PP_TEMP=2.5 AF3_STEER_DIFF_MAXSTEP=80 AF3_STEER_VERBOSE=1 \
-  ./af3/build/af3 --model=openbind0 --bundle=$WEIGHTS --job=inputs/ab_8be3_kras_nb84.json \
-  --out-dir=out_8be3_blind --seeds=50,51,52,53,54,55 --num-samples=5 --approx=2
+# 6. Zero-shot same-pocket 180-deg flip or local loop breathing
+python3 code/steer_af3.py --job inputs/cavity_lig.json --out out_flip --steer=pocket --dial=0.5 --flip
+python3 code/steer_af3.py --job inputs/flap_prot.json --out out_loop --steer=conformation --dial=0.5 --loop A:160-178
 ```
 
 ---
 
-## 5. Practical Guardrails & Calibration Checklist
+## 4. Optional Local LLM Co-Pilot Recipe (`ollama` / `llama.cpp`)
 
-1. **Always anneal (`AF3_STEER_DIFF_MAXSTEP`)**: Use `80` for large pocket/domain jumps and `145` for local/enclosed-cavity flips. Never omit `DIFF_MAXSTEP` unless testing non-annealed ablations — leaving steering active through step 200 inflates steric clashes.
-2. **Choose `WHERE=3` vs `WHERE=2`**: `WHERE=3` (trunk + diffusion) gives the strongest pocket escape on `pair=128 f16` models (`OpenBind-0`, `Boltz-2`, `RF3`); `WHERE=2` (diffusion-only) is gentler and preserves the trunk distogram untouched. On `pair=256/512 bf16` models (`Protenix-2`, `IntelliFold-v2`, `Chai-1`), only the diffusion hook fires automatically (`check [STEER_STATS]`).
-3. **Calibrate temperature per model & gate by `lig_ipTM` + `PoseBusters`**: Aggressive temperatures (`PL_TEMP=4.0`, `b145`) can destabilize rigid single-site complexes on sensitive models (e.g., `RF3`, `Boltz-2`, `IntelliFold-v2` on `9BT4`). Always filter steered ensembles by unmodified `ConfidenceHead` (`lig_ipTM`, `ranking_score`), heavy-atom clash rate, and official `PoseBusters` (`uv run --with posebusters --with gemmi python3 scripts/run_posebusters_audit.py`).
+Because `code/steer_af3.py` exposes a compact, self-describing CLI and emits structured JSON (`clusters.json` + `steer_summary.json`), any small quantized local LLM (**1.5B–3B**, e.g. `qwen2.5:3b` or `llama3.2:3b` via `ollama` or `llama.cpp`) can act as a lightweight co-pilot that translates a biologist's natural-language goal into a `--dry-run` plan, executes `--steer=auto`, and summarizes `M1` vs. `B5` clusters:
+
+```bash
+# Example: 1.5B-3B local model via Ollama generating & validating a steer_af3.py call
+GOAL="Explore alternative cryptic pockets for ligand B without disturbing the dimer interface"
+CMD=$(ollama run qwen2.5:3b "Return ONLY a single bash command using:
+python3 code/steer_af3.py --job inputs/target.json --out out_copilot \
+  --steer=auto|conformation|pocket|coupled|multiligand|interface --dial 0..1 \
+  [--rounds auto|1|2|3] [--flip] [--loop A:start-end] [--oligomer] [--nucleic]
+User goal: $GOAL")
+
+echo "Proposed: $CMD"
+eval "$CMD --dry-run"   # Inspect exact env vars & commands before running on GPU
+eval "$CMD"             # Execute and rank into out_copilot/clusters.json (M1 + B5)
+```
+
+For `llama.cpp`, replace `ollama run qwen2.5:3b "..."` with `llama-cli -m qwen2.5-3b-instruct-q4_k_m.gguf -p "..." --no-display-prompt`. Always inspect `--dry-run` output before launching GPU runs, and gate final poses by `clusters.json` (`n_clash_2a == 0`, high `iptm_focal`, low `pae_min_focal`).

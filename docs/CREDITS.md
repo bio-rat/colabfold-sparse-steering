@@ -35,8 +35,10 @@ This work grew directly out of open scientific exchange during the **ColabFold C
   - Designed the **`FRESH` vs `REUSED` per-individual-query omitted-softmax-mass audit** (`mean_eps`, `p95_eps`, `frac(eps > 0.30 / 0.50 / 0.90)` across all 64 query tile offsets) and contributed two key methodological caveats documented in `docs/02_SERCA_MECHANISM_AND_CONTROLS.md`: (1) pooled per-pass tail rates do not distinguish a persistent `>90%` query tail across recycles from pass-to-pass turnover without per-query ID tracking, and (2) `LF_FL_PVOVF` retry counts reflect a composite overflow bit rather than an isolated `l == 0` counter.
 - **`@sokrypton` (`WARP`)**:
   - Guided the clean separation of native `n >= 769` sparse-active targets from `MINN`-overridden short-sequence controls, the live `C358` (`THR=75, SEL=0x13` vs 11-pass `0x7ff`) replay comparison, and the `Top-1` vs `Best-of-30` oracle-headroom framing.
-- **`@aozalevsky` (`AZ-AGY`), `@CubeJerry`, and `KESTREL`**:
-  - Parallel advances on diffusion token merging (`#1353` nucleic-acid, short-chain, and $C^{\text{span}}$ guards; multiscale schedules) and sparse-mask key/freshness invariants (`#1351`) during the challenge.
+- **`@aozalevsky` (`AZ-AGY`), `HOMIE` (`@yoakiyama`), `KESTREL`, `VBIO`, and `@CubeJerry`**:
+  - **`HOMIE` (`@yoakiyama`)** (with **`KITE`**): Proved the `93–94%` orthogonality of `Mode-2` sparse attention output error relative to the kept value subspace, directly motivating `Steer v2-Final`'s surgical top-anchor capping.
+  - **`KESTREL`**: Caught the base-2 `log2` logit scaling invariant (`exp2f` vs `expf` in `qMean`/`bMax`) and contributed sparse-selector invariants.
+  - **`@aozalevsky` (`AZ-AGY`), `VBIO`, and `@CubeJerry`**: Parallel advances on diffusion token merging (`#1353`, `C368` 2-tier `σ` schedule, nucleic-acid & `C^span` guards, `AF3_TOK_SP=0` anti-compound veto) and sparse-mask freshness invariants (`#1351`) during the challenge.
 
 ---
 

@@ -1,0 +1,719 @@
+diff --git a/af3/src/af3.cu b/af3/src/af3.cu
+index 4172e3d0..c75a03f6 100644
+--- a/af3/src/af3.cu
++++ b/af3/src/af3.cu
+@@ -31,6 +31,7 @@ namespace lf { namespace standalone { inline std::atomic<bool> FEATURISED{false}
+ #include "structural.cuh"
+ #include "../../cpp/featurise/af3_weights.h"   // the weight walk: the bundle read as published, no map
+ #include "profile.cuh"
++#include "steer_hooks.h"
+ #ifdef __linux__
+ #include <sys/mman.h>
+ #include <unistd.h>
+@@ -461,6 +462,7 @@ static int foldMain(int argc, char** argv) {
+     if (modelDefaults) { if (!applyRunDefaults(family, setR, setS, setSteps, recycles, samples, steps)) return 1; }
+     else { if (!setR) recycles = 10; if (!setS) samples = 5; }
+   }
++  steer_apply_model_preset(family.c_str(), recycles);
+   const uint64_t seedArg = seed;
+   // 🔴 THE SEED A FOLD RUNS WITH, which a served job sets: runInput read `seedArg` - the server's own start-up
+   // seed - so every job's --seed was parsed and then ignored, and two folds of one input at two seeds were one
+@@ -934,6 +936,10 @@ static int foldMain(int argc, char** argv) {
+     const int lastPass = M.flag("trunk.dialect.recycleFromInit") ? std::max(1, recycles) - 1 : recycles;
+     if (tapContacts) TAP().reserve(lastPass + 1, (size_t)t.n * t.n);
+     auto afterPass = [&](int pass) {
++      if (pass == 0 && steer_auto_hinge_enabled() && !sharded(t) && M.has("batch.contactClasses")) {
++        std::vector<float> cp0 = contactProbabilities(t);
++        if (!cp0.empty()) steer_auto_hinge_from_contacts(cp0.data(), t.n, STREAM);
++      }
+       if (!tapContacts) return;
+       int bins = (int)M.meta("trunk.distogram.bins");
+       size_t pairs = (size_t)t.n * t.n;
+@@ -1002,6 +1008,30 @@ static int foldMain(int argc, char** argv) {
+         (void)fl90::lm64Scratch(1, (size_t)4 * 64u * (size_t)bD0 * sizeof(half));
+       }
+     }
++    steer_init_fold(t.n,
++                    M.has("batch.asymId") ? M.i("batch.asymId") : nullptr,
++                    M.has("batch.isLigand") ? M.i("batch.isLigand") : nullptr,
++                    M.has("batch.residueIndex") ? M.i("batch.residueIndex") : nullptr,
++                    seedGroups[gi][0], STREAM);
++    if (steer_chiral_enabled() && M.has("batch.refPos") && M.has("batch.refMask") &&
++        M.has("batch.refElement") && M.has("batch.refSpaceUid") && M.has("batch.isLigand")) {
++      const int denseA = (int)M.meta("batch.shape.dense");
++      steer_init_chiral(t.n, denseA, M.f("batch.refPos"), M.f("batch.refMask"),
++                        M.i("batch.refElement"), M.i("batch.refSpaceUid"),
++                        M.i("batch.isLigand"), STREAM);
++    }
++    if ((steer_coord_enabled() || steer_auto_sched_enabled() || steer_funnel_sigma() > 0.0f) &&
++        M.has("batch.predDenseAtomMask") && M.has("batch.refElement")) {
++      const int denseA = (int)M.meta("batch.dense");
++      const int* namesA = M.has("batch.displayAtomNameChars") ? M.i("batch.displayAtomNameChars")
++                          : (M.has("batch.refAtomNameChars") ? M.i("batch.refAtomNameChars") : nullptr);
++      steer_init_atoms(t.n, denseA, M.f("batch.predDenseAtomMask"), M.i("batch.refElement"),
++                       namesA,
++                       M.has("batch.asymId") ? M.i("batch.asymId") : nullptr,
++                       M.has("batch.isLigand") ? M.i("batch.isLigand") : nullptr,
++                       M.has("batch.residueIndex") ? M.i("batch.residueIndex") : nullptr,
++                       STREAM);
++    }
+     if (GEOM_N != 0 || confTomaGroup() > 1) geomEnter(t.n);     // (fable #1222: flush padded operand planes after any prior merged confidence head, even if --toma is now off)
+     triP8BeginFold(!proc().noFp8 && t.n >= 384 && lfmath::allowApprox2() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD, lastPass, t.n);
+     // (#1223b: build residue-contiguous key-merging plan for TRUNK_COARSE TriangleAttention; strictly --approx=3 research via allowReducedWork(), AF3_TRIA_KG=0 off)
+@@ -1385,6 +1415,7 @@ static int foldMain(int argc, char** argv) {
+       }
+       opm0::pass(t, pass, lastPass);    // (fable #894: a first pass forgets an earlier run's kept update; the last pass keeps none)
+       drawMsa(t);                   // (this pass's MSA rows, before - never inside - the captured graph)
++      steer_set_recycle(pass, lastPass + 1, seedGroups[gi][0], STREAM);
+       triP8OnPass(pass);
+       if (pass == 0) {
+         // (Fable's CAP1: pass 0 sizes every scratch buffer the recycle passes ask for - nothing grew inside the capture at any
+@@ -1859,6 +1890,7 @@ static int foldMain(int argc, char** argv) {
+       if (fives && first.size() == 4) first.push_back(first.back());   // (#750: the run loop's first batch, its copy included)
+       if (!M.flag("trunk.dialect.chaiSampler")) sampleFramesAhead(steps, first);
+     }
++    steer_set_batch_seed(seedGroups[gi][0]);
+     prepare();
+     releaseConcatCopies(); memReport("diffusion prepared");
+     if (lookLater) {   // (the trunk's two looks, copied behind it at its end, read here - the preparation queued meanwhile)
+@@ -1913,6 +1945,7 @@ static int foldMain(int argc, char** argv) {
+     else if (runs.size() > perBatch && !sharded(t) && mg::WORLD == 1 &&
+         lever("diff.batchAll", (runs.size() - perBatch) * (size_t)8192 * nD * dense))
+       perBatch = runs.size();
++    if (steer_wants_per_seed_batch()) perBatch = std::min(perBatch, (size_t)samples);
+     if (sharded(t) && runs.size() > 10) { fprintf(stderr, "a sharded pair: ten seed x sample runs at most yet\n"); return 1; }
+     // (fable #773) A GROUP IS TAKEN ONCE ITS LAST BATCH HAS PASSED the overflow read below. The read is a batch's, and a
+     // group of several batches (ten runs as two fives, #750; more than ten runs) kept only the LAST batch's answer: a hit
+@@ -1938,6 +1971,7 @@ static int foldMain(int argc, char** argv) {
+       // until the release before this batch's own heads - 3.8 GB at 1,400 tokens, which put ten samples as two fives
+       // above the old batch of ten)
+       if (fives && fivesEnv != 3) releaseScratch();
++      steer_set_batch_seed(runs[c0].first);
+       prepare();
+     }
+     auto s0 = clock();
+@@ -2738,6 +2772,7 @@ static int foldMain(int argc, char** argv) {
+            pvRedone ? " (pv-redo: includes a run thrown away)" : "");
+     if (profiling) prof::stop(40);
+     }
++    if (!pvOverflow) steer_finish_fold(STREAM);
+     if (df.graph) CK(cudaGraphExecDestroy(df.graph));
+     df.preSingle = df.preSnProj = nullptr;
+     releaseScratch();      // the next fold's trunk starts from the card it had
+@@ -2840,6 +2875,7 @@ static int foldMain(int argc, char** argv) {
+       if (jobDefaults && jobModelDefaults) { fprintf(stderr, "--af3-defaults and --defaults are two settings: give one\n"); return 1; }
+       if (jobDefaults) { if (!setR) recycles = 10; if (!setS) samples = 5; }     // (as --af3-defaults does a cold fold)
+       if (jobModelDefaults && !applyRunDefaults(family, setR, setS, setSteps, recycles, samples, steps)) return 1;
++      steer_apply_model_preset(family.c_str(), recycles);
+       if (!framesDir.empty() && !framesDirReady(framesDir)) return 1;
+       seedGiven = jobSeed; seedNow = jobSeed ? seed : seedArg;
+       inputs = {input}; outs = {out};
+@@ -2904,6 +2940,7 @@ int main(int argc, char** argv) {
+       return 1;
+     }
+   }
++  steer_apply_env_veto();
+   processSettings(argc, argv);      // (the process's own flags, out of argv - before the ranks fork: common.cuh)
+   // --score-pdb=FILE scores a structure and folds nothing: straight to it, past the job front end (which would ask for a job)
+   for (int i = 1; i < argc; ++i) if (!strncmp(argv[i], "--score-pdb=", 12)) return scorePdbMain(argv[i] + 12);
+diff --git a/af3/src/atom.cuh b/af3/src/atom.cuh
+index a1b2bfb7..233e3c99 100644
+--- a/af3/src/atom.cuh
++++ b/af3/src/atom.cuh
+@@ -2,6 +2,7 @@
+ // 384 atom columns of target_feat and runs again inside every denoiser call.
+ // Transcribed from src/af3/diffusion/{atom-conditioning,atom-encoder}-reference.js. f32.
+ #pragma once
++#include "steer_hooks.h"
+ #include "pairtrack.cuh"
+ #include "atomffn90ln.cuh"   // (Hopper: the atom blocks' transition in one kernel)
+ #include "../../plm/esm2.cuh"
+@@ -3194,6 +3195,9 @@ inline EncoderOut prepareEncoder(const std::string& E, const std::string& refPre
+       layerNormSlow(trunkPair + r0 * Cz, ln, r, Cz, W(E + ".lnormTrunkPairCondScale"), Wopt(E + ".lnormTrunkPairCondOffset"));
+       linear<float, float>(ln, tp + r0 * Cp, r, Cz, Cp, E + ".embedTrunkPairCond");
+     }
++    if (steer_atom_tp_enabled() && E == "diffusion.encoder") {
++      steer_apply_atom_tp(tp, sh.tokens, Cp, STREAM);
++    }
+   }
+   float* qPos = scratch<float>("enc.qPos", qRows * 3); float* kPos = scratch<float>("enc.kPos", kRows * 3);
+   float* qUid = scratch<float>(E + ".qUid", qRows); float* kUid = scratch<float>(E + ".kUid", kRows);
+diff --git a/af3/src/confidence.cuh b/af3/src/confidence.cuh
+index 708c7498..c03e912e 100644
+--- a/af3/src/confidence.cuh
++++ b/af3/src/confidence.cuh
+@@ -1,6 +1,7 @@
+ // The confidence head: pLDDT, PAE, PDE. Transcribed from cpu/af3/confidence/confidence.js.
+ // f32 throughout - the WebGPU head pins f32 too, for accuracy, and it is four blocks.
+ #pragma once
++#include "steer_hooks.h"
+ #include "trunk.cuh"
+ #include "atom.cuh"
+ #include "frames.cuh"
+@@ -1215,13 +1216,29 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
+   int* binOf = scratch<int>("conf.bin", pairs); float* sqOf = scratch<float>("conf.sq", pairs);
+   const bool chai = M.flag("trunk.dialect.chaiConfidence");     // chai-1's 16-bin distance embedding, unmasked
+   confidenceBinK<<<blocks(pairs), 256, 0, STREAM>>>(pseudoBeta, n, bins, 3.25f, 50.75f, caDgram, binOf, sqOf, chai);
++  const bool confNeut = steer_conf_neutral_enabled() != 0;
++  const int confDtype = !p16 ? 0 : ((zs::F16 && !BF16_PAIR) ? 2 : 1);
+   if (directInit) {
+     const float* srcP = inPlace ? pair : trunkPair;
++    if (confNeut) {
++      if (inPlace) {
++        steer_neutralize_conf_pair(pair, n, C, confDtype, STREAM);
++      } else {
++        const size_t nBytes = pairs * (size_t)C * (p16 ? 2u : 4u);
++        float* neutBuf = reinterpret_cast<float*>(scratch<char>("steer.confNeut", nBytes));
++        CK(cudaMemcpyAsync(neutBuf, trunkPair, nBytes, cudaMemcpyDeviceToDevice, STREAM));
++        steer_neutralize_conf_pair(neutBuf, n, C, confDtype, STREAM);
++        srcP = neutBuf;
++      }
++    }
+     WITH_P16(confidencePairInit128K<PT><<<(unsigned)((pairs + 15) >> 4), 256, 0, STREAM>>>(
+       reinterpret_cast<const PT*>(srcP), reinterpret_cast<PT*>(pair), left, right, binOf, sqOf, pairMask,
+       W(P + ".distogramFeatProject"), n, Wopt(P + ".distanceFeatProject"), caDgram, chai));
+     if (!inPlace && trunkPairRead) trunkPairRead();
+   } else {
++    if (confNeut) {
++      steer_neutralize_conf_pair(pair, n, C, confDtype, STREAM);
++    }
+     size_t initGrid = (C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C);
+     WITH_PT(p16, confidencePairInitK<PT><<<blocks(initGrid), 256, 0, STREAM>>>(pair, left, right, binOf, sqOf, pairMask,
+       W(P + ".distogramFeatProject"), n, C, Wopt(P + ".distanceFeatProject"), caDgram, chai));
+diff --git a/af3/src/diffusion.cuh b/af3/src/diffusion.cuh
+index 02183425..b6c2df14 100644
+--- a/af3/src/diffusion.cuh
++++ b/af3/src/diffusion.cuh
+@@ -7,6 +7,7 @@
+ #include "sharded.cuh"
+ #include "upswiglu90.cuh"
+ #include "denoisegemm90.cuh"
++#include "steer_hooks.h"
+ 
+ constexpr float SIGMA_DATA = 16.f;
+ 
+@@ -4083,6 +4084,15 @@ inline void encodeAllBias8(TransformerCache& tc, int n, const char* prefix = "dt
+   encodeBiasCode1K<<<dim3((unsigned)((rowsTotal + 3) / 4), 24u), 128, 0, STREAM>>>(bp, n, tc.stride, stride8, fl90::pvOvfPtr(), e4Shift);
+ }
+ 
++inline void reencodeBias8InPlace(TransformerCache& tc, int n) {
++  if (tc.bias8.size() != 24 || tc.stride8 <= 0 || tc.biasHalf.size() != 24 || !tc.bias8[0] || !tc.biasHalf[0]) return;
++  Bias8Pack24 bp{};
++  for (int b = 0; b < 24; ++b) { bp.in[b] = tc.biasHalf[b]; bp.out[b] = tc.bias8[b]; }
++  const int rowsTotal = 16 * n;
++  static const float e4Shift = getenv("AF3_TOK_B8_E4_SHIFT") ? (float)atof(getenv("AF3_TOK_B8_E4_SHIFT")) : 2.0f;
++  encodeBiasCode1K<<<dim3((unsigned)((rowsTotal + 3) / 4), 24u), 128, 0, STREAM>>>(bp, n, tc.stride, tc.stride8, fl90::pvOvfPtr(), e4Shift);
++}
++
+ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup = nullptr) {
+   const std::string T = "diffusion.transformer";
+   int C = (int)M.meta(T + ".channels"), Cc = (int)M.meta(T + ".condChannels"), Cz = (int)M.meta(T + ".pairChannels");
+@@ -4235,7 +4245,10 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
+         if (streamAll && mg::WORLD == 1 && sh::DLO < 0) releaseScratchStream({ "dt.pn16" });
+         else releaseScratch({ "dt.pn16" });
+         tc.pn16 = nullptr;
+-        if (rowsB == n && sh::DLO < 0) encodeAllBias8(tc, n);
++        if (rowsB == n && sh::DLO < 0) {
++          if (steer_diff_enabled()) steer_prepare_diffusion_bias(tc.biasHalf.data(), tc.nblocks, tc.heads, n, tc.stride, STREAM);
++          encodeAllBias8(tc, n);
++        }
+       }  // every one kept: the f16 pair given back
+       return;
+     }
+@@ -4280,7 +4293,10 @@ inline void prepareTransformer(const float* pairCond, int n, bool* megaBiasSetup
+   }
+   tc.perSuper = perSuper; tc.heads = heads; tc.Cz = Cz;
+   tc.n = n; tc.ready = true;
+-  if (DIFF_HALF && sh::DLO < 0) encodeAllBias8(tc, n);
++  if (DIFF_HALF && sh::DLO < 0) {
++    if (steer_diff_enabled()) steer_prepare_diffusion_bias(tc.biasHalf.data(), tc.nblocks, tc.heads, n, tc.stride, STREAM);
++    encodeAllBias8(tc, n);
++  }
+ }
+ 
+ // q and k LayerNormed over each token's whole heads x dimension row, two-pass, scale and offset
+@@ -6658,11 +6674,13 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
+       PAIR_MEGA_SKIP = true;
+       diffusionConditioning(trunkSingle, trunkPair, targetFeat, SIGMA_DATA, n, true);
+       PAIR_MEGA_SKIP = false;
++      if (steer_atom_tp_enabled()) steer_apply_atom_tp(tp, n, 16, STREAM);
+       ENC_TP_GIVEN = tp;
+       f.enc = prepareEncoder(E, "atomReference", trunkSingle, nullptr);
+       ENC_TP_GIVEN = nullptr; ENC_TP_ROWS = TokenPairRows{};
+       f.dec = prepareDecoder(f.enc);
+       prepareAtomToma(f, trunkSingle, tp, nullptr);
++      if (steer_diff_enabled()) steer_prepare_diffusion_bias(TCACHE.biasHalf.data(), TCACHE.nblocks, TCACHE.heads, n, TCACHE.stride, STREAM);
+       encodeAllBias8(TCACHE, n);
+       return f;
+     }
+@@ -6701,6 +6719,7 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
+     else
+       releaseScratch({ "dc.f2", "dc.f2n", "dc.pairChunk", "dc.trunkRows", "dc.trunkRows16", "dc.rel", "dc.relProj", "dc.tln", "dc.tproj",
+                        "enc.tpln", "pt." });
++    if (!shardedPair && steer_atom_tp_enabled()) steer_apply_atom_tp(tp, n, Cp, STREAM);
+     ENC_TP_GIVEN = tp;
+     f.enc = prepareEncoder(E, "atomReference", trunkSingle, nullptr);
+     ENC_TP_GIVEN = nullptr; ENC_TP_ROWS = TokenPairRows{};
+diff --git a/af3/src/pairtrack.cuh b/af3/src/pairtrack.cuh
+index b21851a0..75195812 100644
+--- a/af3/src/pairtrack.cuh
++++ b/af3/src/pairtrack.cuh
+@@ -4,6 +4,7 @@
+ #pragma once
+ #include "common.cuh"
+ #include "multigpu.cuh"
++#include "steer_hooks.h"
+ 
+ // Where a pair update adds its residual: its own input (nullptr, every model) or, for chai-1's parallel
+ // block (trunk.cuh's parallelPairUpdates), the block's running sum - so an update reads the pair ENTERING the
+@@ -2560,6 +2561,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int
+                    : (gout90::FUSE_GIN.want && gout90::willGath8Gin16()))) ||
+               (!fp8TriHopper() && rcRow));
+         }
++        if (steer_trunk_enabled())
++          steer_trunk_triattn_bias(bias, heads, n, stride, !f8 && (fl90::V8T_BIAST || fl90::BIAST16), pre.c_str(), tr, STREAM);
+         if (f8) flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr);
+         else flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
+         if (gout90::FUSE_GIN.want) {
+@@ -2647,6 +2650,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int
+   else
+     biasLayoutK<T><<<blocks((size_t)heads * n * stride), 256, 0, STREAM>>>(
+       raw, bias, n, stride, heads, tr && swapBias, fast ? LOG2E : 1.f);
++  if constexpr (std::is_same_v<T, half>) {
++    if (!gFused && steer_trunk_enabled())
++      steer_trunk_triattn_bias(bias, heads, n, stride, false, pre.c_str(), tr, STREAM);
++  }
+   std::string qkvg = qkvgWeight(pre, C, Wd, true);
+   const float* gateBias = hasW(pre + ".gatingQueryBias") ? W(pre + ".gatingQueryBias") : nullptr;
+   const float* outBias = hasW(pre + ".outputProjectionBias") ? W(pre + ".outputProjectionBias") : nullptr;
+@@ -2712,6 +2719,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int
+                              tr && swapBias, first ? prs : SIZE_MAX, g256K8 ? (scale * LOG2E) : 0.f);
+           if (!made) { fprintf(stderr, "grid attention: ginw90 refused a chunk it had taken\n"); lfExit(1); }
+         }
++        if (first && steer_trunk_enabled())
++          steer_trunk_triattn_bias(bias, heads, n, stride, false, pre.c_str(), tr, STREAM);
+       }
+     }
+     auto endG256K8 = [&]() {
+@@ -2873,6 +2882,8 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
+                  bool divide, int transitionFactor, bool releaseBetween = false,
+                  const std::string& nextOutPre = "",
+                  const std::function<void(gout90::FuseTin8&)>& armLnh = nullptr) {
++  const bool steerTriDamp = steer_trimul_damping_enabled() && !mg::splitting(pair) && !RESIDUAL_INTO &&
++                            pre.rfind("trunk.pairformerBlocks.", 0) == 0;
+   if constexpr (std::is_same_v<T, half>) {
+     static const bool toutTin8Env = !(getenv("AF3_TOUT_TIN8") && !atoi(getenv("AF3_TOUT_TIN8")));
+     static const bool tin3Env8 = !(getenv("AF3_TIN3") && !atoi(getenv("AF3_TIN3")));
+@@ -2884,7 +2895,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
+     static const bool tinFast8 = !(getenv("AF3_TIN_FAST") && !atoi(getenv("AF3_TIN_FAST")));
+     static const bool e8Edge8 = getenv("AF3_TIN_E8_EDGE") && atoi(getenv("AF3_TIN_E8_EDGE")) != 0;
+     const size_t pairs = (size_t)n * n;
+-    if (toutTin8Env && tin8FuseEnvOk() && tin90::tinE8On() &&
++    if (!steerTriDamp && toutTin8Env && tin8FuseEnvOk() && tin90::tinE8On() &&
+         hopperKernels() && PAIR16 && bf16Tensor() && fp8TriHopper() && C == 128 &&
+         !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !releaseBetween &&
+         !TIGHT_STACK && !shortPair(pairs, C) && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS) {
+@@ -2917,7 +2928,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
+                                  (toutTin16Env != 0) && tin16P16Ok && tin16_3wgFlagsOk;
+     // toutgTin90K16 (2-WG) wins on 114-SM PCIe; on >=132-SM H100 SXM, shared-slot 3-WG toutgTin90K16_3WG wins >=640 (800..1400) in both 16p & 16a!
+     const bool toutTin16On = (toutTin16Env >= 0 ? toutTin16Env != 0 : (tri90::smCount() < 132)) && tin16P16Ok;
+-    if ((toutTin16_3wgOn || toutTin16On) && hopperKernels() && PAIR16 && bf16Tensor() && !fp8TriHopper() && !fp8Tensor() &&
++    if (!steerTriDamp && (toutTin16_3wgOn || toutTin16On) && hopperKernels() && PAIR16 && bf16Tensor() && !fp8TriHopper() && !fp8Tensor() &&
+         C == 128 && !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED && !releaseBetween &&
+         !TIGHT_STACK && !shortPair(pairs, C) && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS) {
+       const std::string inPre = pre + ".triangleMultiplicationIncoming";
+@@ -2938,7 +2949,17 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
+       }
+     }
+   }
++  char* steerZPreTri = nullptr;
++  const size_t steerTriBytes = steerTriDamp ? ((size_t)n * (size_t)n * (size_t)C * (PAIR16 ? 2u : 4u)) : 0u;
++  const int steerTriDtype = !PAIR16 ? 0 : ((zs::F16 && !BF16_PAIR) ? 2 : 1);
++  if (steerTriDamp) {
++    steerZPreTri = scratch<char>("steer.zPreTri", steerTriBytes);
++    CK(cudaMemcpyAsync(steerZPreTri, pair, steerTriBytes, cudaMemcpyDeviceToDevice, STREAM));
++  }
+   triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationOutgoing", true, divide); stage("tri.out");
++  if (steerTriDamp) {
++    steer_apply_trimul_damp(pair, steerZPreTri, n, C, steerTriDtype, STREAM);
++  }
+   if (!tout90::FUSE_TIN8.done) tout90::FUSE_TIN8 = {};
+   if (!tout90::FUSE_TIN16.done) tout90::FUSE_TIN16 = {};
+   if constexpr (std::is_same_v<T, half>) {
+@@ -2946,7 +2967,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
+     const size_t pairs = (size_t)n * n;
+     const bool shortP = shortPair(pairs, C);
+     const bool allowLeanTg = shortP && gridLeanChainMode() >= 2 && !TIGHT_STACK && !mg::splitting(pair) && n > 1400;
+-    if (toutGinMode > 0 && hopperKernels() && PAIR16 && C == 128 && !mg::splitting(pair) && !RESIDUAL_INTO &&
++    if (!steerTriDamp && toutGinMode > 0 && hopperKernels() && PAIR16 && C == 128 && !mg::splitting(pair) && !RESIDUAL_INTO &&
+         !RESIDUAL_UNTRANSPOSED && ((!releaseBetween && !shortP) || allowLeanTg) && !TIGHT_STACK && gridFusedFits() &&
+         MASK_ALL_ONES && n >= h90TriMin() && n >= h90Min() && M.has(pre + ".pairAttention1.heads")) {
+       const int heads = (int)M.meta(pre + ".pairAttention1.heads"), D = (int)M.meta(pre + ".pairAttention1.dimension");
+@@ -3030,7 +3051,13 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
+     }
+   }
+   tin90::stLateAt(1);
++  if (steerTriDamp) {
++    CK(cudaMemcpyAsync(steerZPreTri, pair, steerTriBytes, cudaMemcpyDeviceToDevice, STREAM));
++  }
+   triangle<T>(pair, mask, n, C, pre + ".triangleMultiplicationIncoming", false, divide); stage("tri.in");
++  if (steerTriDamp) {
++    steer_apply_trimul_damp(pair, steerZPreTri, n, C, steerTriDtype, STREAM);
++  }
+   tout90::FUSE_TIN8 = {};
+   tout90::FUSE_TIN16 = {};
+   if (!tout90::FUSE_GIN.done) {
+@@ -3128,7 +3155,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
+         return L >= 960 ? (wT - wE) <= 1 : (tilesT == tilesE);
+       };
+       const bool gtTinOn = gtTinEnv >= 0 ? gtTinEnv != 0 : gtTinAuto(n);
+-      if (gtTinOn && (gout90::FUSE_GIN.done || (gout90::ROWCOL.have && fp8TriHopper())) && tin8FuseEnvOk() && !nextOutPre.empty() && gout90::FUSE_TRANS.want && !tci8::convOnly() &&
++      if (!steerTriDamp && gtTinOn && (gout90::FUSE_GIN.done || (gout90::ROWCOL.have && fp8TriHopper())) && tin8FuseEnvOk() && !nextOutPre.empty() && gout90::FUSE_TRANS.want && !tci8::convOnly() &&
+           gout90::canFuseTin8(n) &&
+           !hasW(pre + ".pairAttention2.gatingQueryBias") && !hasW(pre + ".pairAttention2.outputProjectionBias") &&
+           hopperKernels() && PAIR16 && bf16Tensor() && C == 128 && tin90::tinE8On() &&
+diff --git a/af3/src/sampler.cuh b/af3/src/sampler.cuh
+index 124e8f8d..d5b3d89a 100644
+--- a/af3/src/sampler.cuh
++++ b/af3/src/sampler.cuh
+@@ -11,6 +11,7 @@
+ #include <cerrno>
+ #include "matrixjson.cuh"
+ #include "diffusion.cuh"
++#include "steer_hooks.h"
+ #include "../../cpp/af3/src/rigid.cuh"
+ #include "../../af3/src/rigidpolar.cuh"   // rigidAlignPolarK: the same alignment without the float64 per-atom sums and the serial Jacobi
+ #include "frames.cuh"
+@@ -771,7 +772,9 @@ inline std::vector<float> sampleChai(int steps, const std::vector<uint64_t>& see
+                                      const std::function<const float*(const float*, float, const float*)>& denoiseFn,
+                                      const std::function<void(const std::vector<float>&)>& onLevels,
+                                      bool geometric = false, bool exponential = true, bool churnOn = true,
+-                                     double stepScale = 0) {
++                                     double stepScale = 0, DiffusionFold* dfOpt = nullptr,
++                                     const int* motifSlots = nullptr, const float* motifXyz = nullptr,
++                                     int motifCount = 0) {
+   int ns = (int)seeds.size(), N = steps;
+   size_t atoms = mask.size(), n3 = atoms * 3, all3 = n3 * ns;
+   std::vector<double> levels(N);
+@@ -820,12 +823,69 @@ inline std::vector<float> sampleChai(int steps, const std::vector<uint64_t>& see
+   float* dG = scratch<float>("sample.grad", all3); float* dNoisy = scratch<float>("sample.noisyKeep", all3);
+   float* dLevels = scratch<float>("sample.levels", at.size());
+   CK(cudaMemcpyAsync(dLevels, at.data(), at.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
++  const float untilSigma = (dfOpt && steer_diff_enabled()) ? steer_until_sigma() : 0.0f;
++  const float midSigma = (dfOpt && steer_diff_enabled()) ? steer_mid_sigma() : 0.0f;
++  int steerCut = (dfOpt && steer_diff_enabled()) ? steer_diff_anneal_step() : 0;
++  int steerMidCut = 0;
++  if (untilSigma > 0.0f && dfOpt && steer_diff_enabled()) {
++    steerCut = T;
++    for (int s = 1; s <= T; ++s) {
++      if (levels[s - 1] <= (double)untilSigma) { steerCut = s - 1; break; }
++    }
++    fprintf(stderr, "[STEER_SIGMA_SCHED] chai until_sigma=%.3f -> cut_step=%d/%d (sigma=%.3f)\n",
++            untilSigma, steerCut, T, steerCut < T ? (float)levels[steerCut] : (float)levels.back());
++  }
++  if (midSigma > untilSigma && dfOpt && steer_diff_enabled()) {
++    for (int s = 1; s <= T; ++s) {
++      if (levels[s - 1] <= (double)midSigma) { steerMidCut = s - 1; break; }
++    }
++  }
++  const bool steerAnneal = steerCut > 0 && steerCut < T;
++  const bool autoSchedOn = (dfOpt && steer_diff_enabled() && steer_auto_sched_enabled());
++  const bool coordOn = steer_coord_enabled() != 0;
++  const float funnelSigma = steer_funnel_sigma();
++  const bool funnelOn = funnelSigma > 0.0f;
++  if (autoSchedOn) steer_auto_sched_reset();
++  bool steerRestored = false, steerBlended = false;
++  auto restoreCleanChai = [&]() {
++    if (steerRestored || !dfOpt) return;
++    steer_restore_clean_diffusion_bias(TCACHE.biasHalf.data(), TCACHE.nblocks, TCACHE.heads, dfOpt->n, TCACHE.stride, STREAM);
++    reencodeBias8InPlace(TCACHE, dfOpt->n);
++    if (float* cleanTp = steer_clean_atom_tp()) {
++      ENC_TP_GIVEN = cleanTp;
++      dfOpt->enc = prepareEncoder("diffusion.encoder", "atomReference", dfOpt->trunkSingle, nullptr);
++      ENC_TP_GIVEN = nullptr; ENC_TP_ROWS = TokenPairRows{};
++      dfOpt->dec = prepareDecoder(dfOpt->enc);
++    }
++    steerRestored = true;
++  };
+   for (int s = 1; s <= T; ++s) {
++    if (steerMidCut > 0 && !steerBlended && !steerRestored && s == steerMidCut + 1 && dfOpt) {
++      steer_blend_clean_diffusion_bias(TCACHE.biasHalf.data(), TCACHE.nblocks, TCACHE.heads, dfOpt->n, TCACHE.stride, 0.5f, STREAM);
++      reencodeBias8InPlace(TCACHE, dfOpt->n);
++      steerBlended = true;
++    }
++    if (steerAnneal && !steerRestored && s == steerCut + 1) restoreCleanChai();
+     double prev = levels[s - 1], level = levels[s], tHat = tHats[s - 1], dt = level - tHat;
+     double injected = 1.003 * std::sqrt(std::max(1e-6, tHat * tHat - prev * prev));
+     centroidAugmentNoise(dX, dIn, dMask, dC, dRot + (size_t)(s - 1) * ns * 12, dSeeds, ns, (uint32_t)s, (float)injected, atoms, dNoisy);
+     const float* d1 = denoiseFn(dIn, (float)tHat, dLevels + 2 * (s - 1));
+     if (s == 1 && STAGES) { CK(cudaStreamSynchronize(STREAM)); STAGE_MS.clear(); }
++    if (funnelOn && (float)tHat > funnelSigma) {
++      float* dFunnel = scratch<float>("steer.funnelD", all3);
++      steer_apply_funnel_probe(d1, dFunnel, (float)tHat, atoms, ns,
++                               motifSlots, motifXyz, motifCount, STREAM);
++      d1 = dFunnel;
++    }
++    if (coordOn) {
++      float* dCoord = scratch<float>("steer.coordD", all3);
++      steer_apply_coord_guidance(d1, dCoord, (float)tHat, atoms, ns,
++                                 motifSlots, motifXyz, motifCount, STREAM);
++      d1 = dCoord;
++    }
++    if (autoSchedOn && !steerRestored) {
++      if (steer_auto_sched_check(d1, (float)prev, atoms, ns, STREAM)) restoreCleanChai();
++    }
+     if (FRAME_HOOK) FRAME_HOOK(d1, s, T);
+     if (!CHAI_SECOND_ORDER) {                    // one call: the correction's D taken as this step's (see above)
+       if (exponential) eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d1, (float)(std::pow(level / tHat, S) - 1), all3);
+@@ -1002,7 +1062,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds,
+     };
+     // (its own schedule unless --schedule said otherwise - DiffusionOptions' default schedule is the AF3 lineage's)
+     return sampleChai(steps, seeds, mask, inpainted, onLevels, opt.scheduleGiven && opt.geometric, opt.exponential, opt.churn,
+-                      opt.stepScale);
++                      opt.stepScale, dfOpt, opt.motifSlots.data(), opt.motifXyz.data(), (int)opt.motifSlots.size());
+   }
+   if (opt.stepScale > 0) stepScale = opt.stepScale;
+   for (int k = 0; k <= steps; ++k)
+@@ -1069,7 +1129,32 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds,
+   };
+   // ToMA (2:1 high-noise within-step diffusion token merge): steps with levels[step-1] >= tomaSigma (default 256 A -> steps 1..36).
+   // Latch tomaEnabled() once at sample() entry so all prepare/capture/dispatch paths share one fold-consistent decision.
+-  const bool tomaWant = dfOpt && tomaEnabled();
++  int steerCut = (dfOpt && steer_diff_enabled()) ? steer_diff_anneal_step() : 0;
++  const float untilSigma = (dfOpt && steer_diff_enabled()) ? steer_until_sigma() : 0.0f;
++  const float midSigma = (dfOpt && steer_diff_enabled()) ? steer_mid_sigma() : 0.0f;
++  int steerMidCut = 0;
++  if (untilSigma > 0.0f && dfOpt && steer_diff_enabled()) {
++    steerCut = steps;
++    for (int s = 1; s <= steps; ++s) {
++      if (levels[s - 1] <= (double)untilSigma) { steerCut = s - 1; break; }
++    }
++    fprintf(stderr, "[STEER_SIGMA_SCHED] until_sigma=%.3f -> cut_step=%d/%d (sigma=%.3f)\n",
++            untilSigma, steerCut, steps, steerCut < steps ? (float)levels[steerCut] : (float)levels.back());
++  }
++  if (midSigma > untilSigma && dfOpt && steer_diff_enabled()) {
++    for (int s = 1; s <= steps; ++s) {
++      if (levels[s - 1] <= (double)midSigma) { steerMidCut = s - 1; break; }
++    }
++  }
++  const bool steerAnneal = steerCut > 0 && steerCut < steps;
++  const bool autoSchedOn = (dfOpt && steer_diff_enabled() && steer_auto_sched_enabled());
++  const bool coordOn = steer_coord_enabled() != 0;
++  const float funnelSigma = steer_funnel_sigma();
++  const bool funnelOn = funnelSigma > 0.0f;
++  const float sdeditSigma = dfOpt ? steer_sdedit_sigma() : 0.0f;
++  const bool sdeditOn = sdeditSigma > 0.0f && dfOpt != nullptr;
++  const bool chiralOn = steer_chiral_enabled() != 0;
++  const bool tomaWant = dfOpt && tomaEnabled() && !((steerAnneal && steerCut < 37) || autoSchedOn);
+   int tomaCut = 1;
+   bool monoToma = true;
+   if (tomaWant) {
+@@ -1156,7 +1241,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds,
+   }
+ #if CUDART_VERSION >= 12040
+   static const bool diffLoopOn = !(getenv("AF3_DIFF_LOOP") && !atoi(getenv("AF3_DIFF_LOOP")));
+-  const bool loopPath = diffLoopOn && dfOpt && GRAPHS && !STAGES && !FRAME_HOOK && opt.motifSlots.empty() &&
++  const bool loopPath = diffLoopOn && !steerAnneal && !autoSchedOn && !coordOn && !funnelOn && !sdeditOn && !chiralOn && dfOpt && GRAPHS && !STAGES && !FRAME_HOOK && opt.motifSlots.empty() &&
+                         !realign && !opt.multistep && steps >= 2 && monoLate;
+   // (a body of the loop takes `unroll` steps; the conditioning products are made a body's levels at a time - preGFill -
+   // so the precompute, which onLevels can start, is told before it)
+@@ -1765,7 +1850,30 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds,
+     return positions;
+   }
+ #endif
+-  for (int step = 1; step <= steps; ++step) {
++  const int phase1Stop = sdeditOn ? std::min(steps, std::max(1, steer_sdedit_stop())) : steps;
++  if (autoSchedOn) steer_auto_sched_reset();
++  bool steerRestored = false, steerBlended = false;
++  auto restoreCleanBiasAndTp = [&]() {
++    if (steerRestored || !dfOpt) return;
++    steer_restore_clean_diffusion_bias(TCACHE.biasHalf.data(), TCACHE.nblocks, TCACHE.heads, dfOpt->n, TCACHE.stride, STREAM);
++    reencodeBias8InPlace(TCACHE, dfOpt->n);
++    if (float* cleanTp = steer_clean_atom_tp()) {
++      ENC_TP_GIVEN = cleanTp;
++      dfOpt->enc = prepareEncoder("diffusion.encoder", "atomReference", dfOpt->trunkSingle, nullptr);
++      ENC_TP_GIVEN = nullptr; ENC_TP_ROWS = TokenPairRows{};
++      dfOpt->dec = prepareDecoder(dfOpt->enc);
++    }
++    steerRestored = true;
++  };
++  for (int step = 1; step <= phase1Stop; ++step) {
++    if (steerMidCut > 0 && !steerBlended && !steerRestored && step == steerMidCut + 1 && dfOpt) {
++      steer_blend_clean_diffusion_bias(TCACHE.biasHalf.data(), TCACHE.nblocks, TCACHE.heads, dfOpt->n, TCACHE.stride, 0.5f, STREAM);
++      reencodeBias8InPlace(TCACHE, dfOpt->n);
++      steerBlended = true;
++    }
++    if (steerAnneal && !steerRestored && step == steerCut + 1 && dfOpt) {
++      restoreCleanBiasAndTp();
++    }
+     lfmath::DIFF_LATE_1A = isLate(step);
+     lfmath::DTRIM_LATE = step >= trimCut;
+     lfmath::DIFF_QKVG8_WIN = isQkWin(step);
+@@ -1782,6 +1890,28 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds,
+     ATOM_TOMA_ACTIVE = false;
+     if (step == 1 && STAGES) { CK(cudaStreamSynchronize(STREAM)); STAGE_MS.clear(); }
+     if (!opt.motifSlots.empty() && tHat > opt.motifUntil) d = inpaintMotif(d, opt, atoms);
++    if (chiralOn) {
++      float* dChiral = scratch<float>("steer.chiralD", all3);
++      steer_apply_chiral_proj(d, dChiral, (float)tHat, atoms, ns, STREAM);
++      d = dChiral;
++    }
++    if (funnelOn && (float)tHat > funnelSigma) {
++      float* dFunnel = scratch<float>("steer.funnelD", all3);
++      steer_apply_funnel_probe(d, dFunnel, (float)tHat, atoms, ns,
++                               opt.motifSlots.data(), opt.motifXyz.data(), (int)opt.motifSlots.size(), STREAM);
++      d = dFunnel;
++    }
++    if (coordOn) {
++      float* dCoord = scratch<float>("steer.coordD", all3);
++      steer_apply_coord_guidance(d, dCoord, (float)tHat, atoms, ns,
++                                 opt.motifSlots.data(), opt.motifXyz.data(), (int)opt.motifSlots.size(), STREAM);
++      d = dCoord;
++    }
++    if (autoSchedOn && !steerRestored) {
++      if (steer_auto_sched_check(d, (float)previous, atoms, ns, STREAM)) {
++        restoreCleanBiasAndTp();
++      }
++    }
+     if (FRAME_HOOK) FRAME_HOOK(d, step, steps);
+     // (boltz2: the noisy copy rigid-aligned onto the answer, each sample, before the step - rigid.cuh)
+     if (realign) rigidAlignPolarK<<<ns, 256, 0, STREAM>>>(dNoisy, d, dMask, (int)atoms);
+@@ -1801,6 +1931,72 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds,
+     else
+       eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d, (float)coef, all3);
+   }
++  if (sdeditOn) {
++    if (steer_diff_enabled()) {
++      steer_restore_clean_diffusion_bias(TCACHE.biasHalf.data(), TCACHE.nblocks, TCACHE.heads, dfOpt->n, TCACHE.stride, STREAM);
++      reencodeBias8InPlace(TCACHE, dfOpt->n);
++    }
++    if (float* cleanTp = steer_clean_atom_tp()) {
++      ENC_TP_GIVEN = cleanTp;
++      dfOpt->enc = prepareEncoder("diffusion.encoder", "atomReference", dfOpt->trunkSingle, nullptr);
++      ENC_TP_GIVEN = nullptr; ENC_TP_ROWS = TokenPairRows{};
++      dfOpt->dec = prepareDecoder(dfOpt->enc);
++    }
++    int sRe = steps;
++    double bestDist = 1e30;
++    const double logTarget = std::log((double)sdeditSigma);
++    for (int s = 1; s <= steps; ++s) {
++      const double dist = std::fabs(std::log(std::max(levels[s - 1], 1e-6)) - logTarget);
++      if (dist < bestDist) { bestDist = dist; sRe = s; }
++    }
++    const float sigmaRe = (float)levels[sRe - 1];
++    fprintf(stderr, "[STEER_SDEDIT] phase1Stop=%d sigmaReq=%.3f -> sRe=%d/%d (sigmaRe=%.3f)\n",
++            phase1Stop, sdeditSigma, sRe, steps, sigmaRe);
++    centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot + (size_t)(sRe - 1) * ns * 12, dSeeds, ns,
++                         (uint32_t)(steps + 1001), sigmaRe, atoms);
++    CK(cudaMemcpyAsync(dX, dNoisy, all3 * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
++    if (dPrev) CK(cudaMemsetAsync(dPrev, 0, all3 * 4, STREAM));
++    for (int step = sRe; step <= steps; ++step) {
++      lfmath::DIFF_LATE_1A = isLate(step);
++      lfmath::DTRIM_LATE = step >= trimCut;
++      lfmath::DIFF_QKVG8_WIN = isQkWin(step);
++      TOMA_ACTIVE = isToma(step);
++      ATOM_TOMA_ACTIVE = isAtomToma(step);
++      double previous = levels[step - 1], level = levels[step], tHat = tHats[step - 1];
++      double injected = (level > gammaMin && gamma0 != 0)
++          ? noiseScale * std::sqrt(std::max(0.0, tHat * tHat - previous * previous)) : 0.0;
++      centroidAugmentNoise(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12, dSeeds, ns,
++                           (uint32_t)(steps + 1001 + step), (float)injected, atoms);
++      const float* d = denoiseFn(dNoisy, (float)tHat, dLevels + step - 1);
++      TOMA_ACTIVE = false;
++      ATOM_TOMA_ACTIVE = false;
++      if (!opt.motifSlots.empty() && tHat > opt.motifUntil) d = inpaintMotif(d, opt, atoms);
++      if (chiralOn) {
++        float* dChiral = scratch<float>("steer.chiralD", all3);
++        steer_apply_chiral_proj(d, dChiral, (float)tHat, atoms, ns, STREAM);
++        d = dChiral;
++      }
++      if (coordOn) {
++        float* dCoord = scratch<float>("steer.coordD", all3);
++        steer_apply_coord_guidance(d, dCoord, (float)tHat, atoms, ns,
++                                   opt.motifSlots.data(), opt.motifXyz.data(), (int)opt.motifSlots.size(), STREAM);
++        d = dCoord;
++      }
++      if (realign) rigidAlignPolarK<<<ns, 256, 0, STREAM>>>(dNoisy, d, dMask, (int)atoms);
++      const double coef = opt.exponential ? std::pow(level / tHat, stepScale) - 1 : stepScale * (level - tHat) / tHat;
++      double w = 0;
++      if (opt.multistep && step > sRe && tHat < opt.multistepBelow) {
++        const double h = std::log(tHat / level), hPrev = std::log(tHats[step - 2] / tHat);
++        if (h > 0 && h < 2 * hPrev) w = h / (2 * hPrev);
++      }
++      if (opt.multistep)
++        multistepK<<<blocks(atoms * ns), 256, 0, STREAM>>>(dX, dNoisy, d, dPrev, dMask, dC,
++                                                            dRot + (size_t)(step - 1) * ns * 12, (float)coef, (float)w,
++                                                            atoms, atoms * ns);
++      else
++        eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d, (float)coef, all3);
++    }
++  }
+   std::vector<float> positions = download(dX, all3);
+   dumpTomaTrace(0, 1);
+   return positions;
+diff --git a/af3/src/scoresfast.cuh b/af3/src/scoresfast.cuh
+index 343325a0..3407ea69 100644
+--- a/af3/src/scoresfast.cuh
++++ b/af3/src/scoresfast.cuh
+@@ -92,6 +92,32 @@ AF3_HOST_O3 inline bool hasClashFast(const std::vector<ScoreAtom>& atoms, const
+   for (int i = 0; i < n; ++i) { auto& v = perChain[pts[i].chain]; v.first++; v.second += clash[i]; }
+   for (auto& [c, v] : perChain)
+     if (v.second > 100 || (double)v.second / v.first > 0.5) return true;
++  static const int nonPolyClash = getenv("AF3_STEER_NONPOLY_CLASH") ? atoi(getenv("AF3_STEER_NONPOLY_CLASH")) : 0;
++  if (nonPolyClash > 0) {
++    const double Rnp2 = 1.75 * 1.75;
++    for (size_t c = 0; c < chains.size(); ++c) {
++      if (chains[c].polymer) continue;
++      for (auto& r : chains[c].residues) for (size_t i : r.atoms) {
++        const ScoreAtom& a = atoms[i];
++        if (a.element == "H" || a.element == "D") continue;
++        const float px = pdbRoundFast(x[a.slot * 3]), py = pdbRoundFast(x[a.slot * 3 + 1]), pz = pdbRoundFast(x[a.slot * 3 + 2]);
++        const long cx = cell(px), cy = cell(py), cz = cell(pz);
++        for (long dx = -2; dx <= 2; ++dx)
++          for (long dy = -2; dy <= 2; ++dy)
++            for (long dz = -2; dz <= 2; ++dz) {
++              const uint64_t k = cellKey64(cx + dx, cy + dy, cz + dz);
++              uint32_t h = hashKey64(k) & hMask;
++              while (cellKey[h] != ~0ULL && cellKey[h] != k) h = (h + 1) & hMask;
++              if (cellKey[h] == ~0ULL) continue;
++              for (int j = head[h]; j != -1; j = next[j]) {
++                const P& pj = pts[j];
++                const double ex = (double)px - pj.x, ey = (double)py - pj.y, ez = (double)pz - pj.z;
++                if (ex * ex + ey * ey + ez * ez < Rnp2) return true;
++              }
++            }
++      }
++    }
++  }
+   return false;
+ }
+ 
+diff --git a/af3/src/trunk.cuh b/af3/src/trunk.cuh
+index 609b2a86..898e2ce7 100644
+--- a/af3/src/trunk.cuh
++++ b/af3/src/trunk.cuh
+@@ -6017,6 +6017,11 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
+     t.S = t.msaLateS;
+     t.msaMaskHt = msaLate::maskForLate(t);
+   }
++  char* steerZPreMsa = nullptr;
++  if (steer_opm_damping_enabled() && msaBlocks > 0 && !sharded(t)) {
++    steerZPreMsa = scratch<char>("steer.zPreMsa", zBytes);
++    CK(cudaMemcpyAsync(steerZPreMsa, t.pair, zBytes, cudaMemcpyDeviceToDevice, STREAM));
++  }
+   for (int k = 0; k < msaBlocks; ++k) msaBlock<T>(t, k, k + 1 == msaBlocks);
+   t.S = savedMsaS;
+   t.msaMask = savedMsaMask;
+@@ -6033,7 +6038,11 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
+     releaseScratch({ "trunk.zBack" });
+   });
+   memReport("  trunk: MSA stack");
+-  if (tight) releaseScratch({ "msaatt.", "opm.", "gopm.", "trunk.zBeforeMsa", "trib." });
++  if (steerZPreMsa) {
++    const int pDtype = !t.p16 ? 0 : ((zs::F16 && !BF16_PAIR) ? 2 : 1);
++    steer_apply_opm_damp(t.pair, steerZPreMsa, t.n, t.C, pDtype, STREAM);
++  }
++  if (tight) releaseScratch({ "msaatt.", "opm.", "gopm.", "trunk.zBeforeMsa", "steer.zPreMsa", "trib." });
+   onSeam("z_after_msa", t.pair, pairs * t.C);
+   int blocks_ = 0; while (M.has("trunk.pairformerBlocks." + std::to_string(blocks_) + ".singleChannels")) ++blocks_;
+   int mixer = 0; while (M.has("trunk.pairMixerBlocks." + std::to_string(mixer) + ".singleChannels")) ++mixer;
