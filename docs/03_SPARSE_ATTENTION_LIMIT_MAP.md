@@ -55,4 +55,4 @@ Open community findings through `colabfold-cuda` `C366`–`C368` explained *why*
 
 Raw machine-readable data for the `C358` limit map is in [`../altpose_bench/results/sparse_limit_map.json`](../altpose_bench/results/sparse_limit_map.json).
 
-![Figure S2: Sparse attention speed-vs-accuracy limit map](../figures/fig2_sparse_limit_map.png)
+![Figure S2: Sparse attention speed-vs-accuracy limit map](../figures/figs2_sparse_limit_map.png)

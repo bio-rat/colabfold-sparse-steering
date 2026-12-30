@@ -49,12 +49,13 @@ To verify that steering rescues genuinely rare basins rather than merely duplica
 
 ---
 
-## 4. Five Things Training-Free Attention Steering CANNOT Fix
+## 4. Six Things Training-Free Attention Steering CANNOT Fix
 
 1. **Missing Training Basins**: If a conformational state, cryptic flap, or antibody epitope has zero probability mass in the frozen weights (`8UP2`, `9S9E` Site 2, `7PB2` TCR docking, `8URV`, `8EXF`), steering cannot invent it.
 2. **Blind Ranking of Rare Basins (`M1`/`B5` vs `B30` Gap)**: Unmodified `ConfidenceHead` often assigns higher confidence to memorized decoys than to newly uncovered true states (`8BE3` `B30=0.619` vs `M1=0.010`; `H1204_apo` `B30=0.286` vs `M1=0.008`; `8C1E` `B5=0.98 Å` vs `M1=22.18 Å`). Clash-aware focal-pAE medoid clustering recovers `B5` on most ligand targets (`8TK3`, `8C1E`, `L4026`), but rare-hit Ab–Ag ranking remains an open problem.
 3. **Thermodynamic Affinity / $\Delta G$ Ranking**: On competitive binding systems (`HSP90α` Luminespib vs ADP, `DHFR` MTX vs FOL), steering cleanly samples both bound poses, but unmodified `ConfidenceHead` can score the weaker binder higher than the picomolar/nanomolar inhibitor. Steering explores structural states; it does not predict binding free energy.
 4. **Full-MSA Lock-In on Deeply Conserved Hinges**: Without MSA subsampling, tightly conserved holo-locked proteins (`GBP`, `RBP`, `AdK` open state) remain largely in their dominant crystal basin under conservative full-MSA steering (`--msa shallow` is still required when co-evolutionary lock-in overwhelms pair-bias relaxation).
-5. **Unvalidated Zero-Shot Extensions**: The `--flip`, `--loop`, `--oligomer`, and `--nucleic` CLI flags in [`../code/steer_af3.py`](../code/steer_af3.py) are principled zero-shot extensions of the validated primitives; treat their outputs as exploratory and validate with clash checks and PoseBusters.
+5. **Weak Co-Ligand Ejection (`7N9G`, `8OV7`)**: On complexes with weakly anchored or transient co-ligands, default steering (`d=0.5`) can over-soften the native interaction and eject the ligand — degrading `7N9G` (`B5: 3.04 → 12.00/20.16 Å`) and `8OV7` (`M1: 1.74 → 11.21/8.70 Å`). Use a lower `--dial` or protect sensitive co-ligands when preserving weak binders.
+6. **Unvalidated Zero-Shot Extensions**: The `--flip`, `--loop`, `--oligomer`, and `--nucleic` CLI flags in [`../code/steer_af3.py`](../code/steer_af3.py) are principled zero-shot extensions of the validated primitives; treat their outputs as exploratory and validate with clash checks and PoseBusters.
 
 ![Figure 5: Six-model transfer, clash annihilation, rigid FP controls and funnel-probe boundary](../figures/fig5_transfer_safety_controls.png)

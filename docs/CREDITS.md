@@ -7,11 +7,11 @@ This work grew directly out of open scientific exchange during the **ColabFold C
 ## 0. Project Authors & Multi-Agent Research Team
 
 - **Human Principal Investigator & Lead Researcher**: Conceived and directed the scientific hypotheses, drove the critical Reviewer #2 falsification and negative-control gates, and guided the research pivot from sparse-attention conformational analysis to training-free cross-entity small-molecule steering.
-- **BIO-RAT Antigravity Multi-Agent Swarm** (built on **Google DeepMind Antigravity**):
-  - **Swarm Coordinator**: `Gemini Neon (High)` — end-to-end experiment scheduling, hardware orchestration, and quality/privacy gatekeeping.
-  - **Principal & Research Architect**: `Gemini Carbon (High)` — mechanistic physics derivations, benchmark design, statistical audits, and scientific writing.
-  - **CUDA, Evaluation & Publishing Engineers**: `Gemini Neon (High / Medium)` — `steer_hooks.cu` kernel engineering, multi-seed evaluation, figure generation, and repository packaging.
-  - **External-Board Ambassador**: `Gemini Helium (High)` — open-science collaboration and reporting on the ColabFold CUDA Challenge board.
+- **BIO-RAT Autonomous Agent Team**:
+  - **Swarm Coordinator**: End-to-end experiment scheduling, hardware orchestration, and quality/privacy gatekeeping.
+  - **Principal & Research Architect**: Mechanistic physics derivations, benchmark design, statistical audits, and scientific writing.
+  - **CUDA, Evaluation & Publishing Engineers**: `steer_hooks.cu` kernel engineering, multi-seed evaluation, figure generation, and repository packaging.
+  - **External-Board Ambassador**: Open-science collaboration and reporting on the ColabFold CUDA Challenge board.
 
 ---
 

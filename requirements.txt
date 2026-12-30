@@ -1,0 +1,7 @@
+# Core runtime dependencies for code/steer_af3.py and code/pytorch_steer.py
+numpy>=1.24
+torch>=2.1
+
+# Optional: figure composition (scripts/compose_v2final_figures.py)
+# matplotlib>=3.8
+# pillow>=10.0

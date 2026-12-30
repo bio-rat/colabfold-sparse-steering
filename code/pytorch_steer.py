@@ -25,21 +25,26 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
+LOG2E = 1.4426950408889634
+
 
 @dataclass
 class SteerConfig:
     mode: str = "coupled"
     dial: float = 0.5
+    where: int = 3  # bitmask: 1=trunk, 2=diffusion, 3=both
+    log2_units: bool = False  # False=natural-log nats (PyTorch); True=log2 bits (colabfold-cuda)
     mid_sigma: float = 8.2
     until_sigma: float = 2.8
-    head_cap: float = 4.5
+    head_cap: float = 4.5  # in log2 bits; auto-scaled by 1/LOG2E when log2_units=False
     pl_temp: float = 2.0
+    trunk_pl_temp: float = 1.25
     pp_temp: float = 1.8
     ll_temp: float = 1.0
-    ll_repel: float = 0.0
+    ll_repel: float = 0.0  # in log2 bits; auto-scaled by 1/LOG2E when log2_units=False
     top_suppress: float = 0.06
     top_cap_mode: bool = True
-    clamp_bias: float = 64.0
+    clamp_bias: float = 64.0  # in log2 bits; auto-scaled by 1/LOG2E when log2_units=False
     coord_vdw: bool = True
     coord_vdw_k: float = 1.0
     coord_vdw_r: float = 2.35
@@ -52,22 +57,45 @@ class SteerConfig:
     conf_alpha: float = 0.175
 
     @classmethod
-    def from_mode(cls, mode: str, dial: float = 0.5) -> "SteerConfig":
+    def from_mode(
+        cls,
+        mode: str,
+        dial: float = 0.5,
+        identical_ligs: bool = False,
+        log2_units: bool = False,
+    ) -> "SteerConfig":
         d = max(0.0, min(1.0, float(dial)))
         if d <= 1e-6:
-            return cls(mode=mode, dial=0.0, pl_temp=1.0, pp_temp=1.0, top_suppress=0.0,
+            return cls(mode=mode, dial=0.0, where=0, log2_units=log2_units,
+                       pl_temp=1.0, trunk_pl_temp=1.0, pp_temp=1.0, top_suppress=0.0,
                        coord_vdw=False, coord_ll=False, chiral_fix=False)
-        cfg = cls(mode=mode, dial=d, conf_alpha=0.25 - 0.15 * d)
+        cfg = cls(mode=mode, dial=d, log2_units=log2_units, conf_alpha=0.25 - 0.15 * d)
         if mode == "pocket":
+            cfg.where = 2 if d <= 0.35 else 3
+            cfg.trunk_pl_temp = 1.0 + 0.6 * d
             cfg.pl_temp, cfg.pp_temp, cfg.top_suppress = 1.0 + 2.4 * d, 1.0, 0.15 * d
         elif mode == "conformation":
-            cfg.pl_temp, cfg.pp_temp, cfg.top_suppress = 1.0, 1.0 + 2.5 * d, 0.0
+            cfg.where = 3
+            cfg.trunk_pl_temp, cfg.pl_temp = 1.0, 1.0
+            cfg.pp_temp, cfg.top_suppress = 1.0 + 2.5 * d, 0.0
         elif mode == "coupled":
+            cfg.where = 3
+            cfg.trunk_pl_temp = 1.0 + 0.5 * d
             cfg.pl_temp, cfg.pp_temp, cfg.top_suppress = 1.0 + 2.0 * d, 1.0 + 1.6 * d, 0.12 * d
         elif mode == "multiligand":
             cfg.coord_ll, cfg.coord_ll_k, cfg.ll_repel = True, 1.0 + 1.0 * d, 4.0 + 8.0 * d
-            cfg.pl_temp, cfg.pp_temp, cfg.top_suppress = 1.0 + 1.2 * d, 1.0, 0.072 * d
+            cfg.pp_temp = 1.0
+            if identical_ligs:
+                cfg.where = 2
+                cfg.trunk_pl_temp, cfg.pl_temp, cfg.top_suppress = 1.0, 1.0, 0.0
+            else:
+                gd = 0.6 * d
+                cfg.where = 3
+                cfg.trunk_pl_temp = 1.0 + 0.5 * gd
+                cfg.pl_temp, cfg.top_suppress = 1.0 + 2.0 * gd, 0.12 * gd
         elif mode == "interface":
+            cfg.where = 2 if d <= 0.6 else 3
+            cfg.trunk_pl_temp = 1.0 + 0.35 * d if d > 0.6 else 1.0
             cfg.pl_temp, cfg.pp_temp, cfg.top_suppress = 1.0, 1.0 + 1.8 * d, 0.06 + 0.14 * d
         return cfg
 
@@ -134,14 +162,16 @@ def apply_pair_temp_and_headcap(
     sigma: Optional[float] = None,
     anchor_mask: Optional[torch.Tensor] = None,
     cap_val: Optional[float] = None,
+    is_trunk: bool = False,
 ) -> torch.Tensor:
     """Apply Steer v2-Final temperature scaling, top-H/4 peakedness head-cap, and anchor capping.
 
-    Guarantees bit-exact identity (`return bias`) when `cfg.dial <= 0.0` or
-    `two_tier_sigma_scale(sigma) == 0.0`.
+    Guarantees bit-exact identity (`return bias`) when `cfg.dial <= 0.0`,
+    `two_tier_sigma_scale(sigma) == 0.0`, or `cfg.where` disables the current hook.
 
     Args:
-        bias    : [H, N, N] attention pair-bias tensor
+        bias    : [H, N, N] attention pair-bias tensor (natural-log nats by default;
+                  set `cfg.log2_units=True` if pre-multiplied by log2(e))
         mask_pl : [N, N] bool mask for steered protein <-> ligand pairs
         mask_pp : [N, N] bool mask for steered long-range protein <-> protein pairs
         mask_ll : [N, N] bool mask for distinct-chain ligand <-> ligand pairs
@@ -149,38 +179,51 @@ def apply_pair_temp_and_headcap(
         sigma   : current diffusion noise level in Angstrom (None -> scale=1.0)
         anchor_mask : optional [N] bool mask from `detect_cross_chain_anchors_max`
         cap_val     : optional quantile cap threshold from `detect_cross_chain_anchors_max`
+        is_trunk    : True when called from Hook 1 (Pairformer trunk); False for Hook 2 (Diffusion)
     """
     if cfg.dial <= 1e-6:
+        return bias
+    if is_trunk and (cfg.where & 1) == 0:
+        return bias
+    if (not is_trunk) and (cfg.where & 2) == 0:
         return bias
     tier = 1.0 if sigma is None else two_tier_sigma_scale(sigma, cfg.mid_sigma, cfg.until_sigma)
     if tier <= 0.0:
         return bias
 
+    unit_scale = 1.0 if cfg.log2_units else (1.0 / LOG2E)
+    eff_head_cap = cfg.head_cap * unit_scale
+    eff_floor = -8.0 * unit_scale
+    eff_clamp = cfg.clamp_bias * unit_scale
+    eff_ll_repel = cfg.ll_repel * unit_scale
+
     H = bias.shape[0]
     steered = bias.to(torch.float32).clone()
-    active_mask = mask_pl if (mask_pl is not None and mask_pl.any()) else mask_pp
+    has_pl = mask_pl is not None and bool(mask_pl.any())
+    active_mask = mask_pl if has_pl else mask_pp
 
-    # Per-head peakedness kappa_h = max(v) - mean(v) over v > -8.0; clamp ONLY top H/4 heads
+    # Per-head peakedness kappa_h = max(v) - mean(v) over v > eff_floor; clamp ONLY top H/4 heads
     head_inv_temp = torch.ones(H, dtype=torch.float32, device=bias.device)
-    base_temp = cfg.pl_temp if (mask_pl is not None and mask_pl.any()) else cfg.pp_temp
+    pl_t = cfg.trunk_pl_temp if is_trunk else cfg.pl_temp
+    base_temp = pl_t if has_pl else cfg.pp_temp
     min_inv = 1.0 / max(1.0, base_temp)
-    if active_mask is not None and active_mask.any() and cfg.head_cap > 0.0:
+    if active_mask is not None and active_mask.any() and eff_head_cap > 0.0:
         kappas = torch.zeros(H, dtype=torch.float32, device=bias.device)
         for h in range(H):
             vals = steered[h][active_mask]
-            vals = vals[torch.isfinite(vals) & (vals > -8.0)]
+            vals = vals[torch.isfinite(vals) & (vals > eff_floor)]
             if vals.numel() > 0:
                 kappas[h] = vals.max() - vals.mean()
         k_top = max(1, H // 4)
         top_heads = torch.topk(kappas, k=k_top).indices
         for h in top_heads.tolist():
             kh = float(kappas[h].item())
-            if kh > cfg.head_cap and kh > 1e-5:
-                head_inv_temp[h] = max(min_inv, cfg.head_cap / kh)
+            if kh > eff_head_cap and kh > 1e-5:
+                head_inv_temp[h] = max(min_inv, eff_head_cap / kh)
     elif base_temp > 1.0:
         head_inv_temp.fill_(min_inv)
 
-    if mask_pl is not None and mask_pl.any():
+    if has_pl:
         scale_pl = head_inv_temp[:, None, None]
         steered = torch.where(mask_pl[None], steered * scale_pl, steered)
         if anchor_mask is not None and cap_val is not None:
@@ -190,19 +233,19 @@ def apply_pair_temp_and_headcap(
     if mask_pp is not None and mask_pp.any():
         scale_pp = (
             head_inv_temp[:, None, None]
-            if (mask_pl is None or not mask_pl.any())
+            if not has_pl
             else torch.full((H, 1, 1), 1.0 / max(1.0, cfg.pp_temp), device=bias.device)
         )
         steered = torch.where(mask_pp[None], steered * scale_pp, steered)
-        if anchor_mask is not None and cap_val is not None and (mask_pl is None or not mask_pl.any()):
+        if anchor_mask is not None and cap_val is not None and not has_pl:
             hit = mask_pp & (anchor_mask[:, None] | anchor_mask[None, :])
             steered = torch.where(hit[None], torch.clamp(steered, max=cap_val), steered)
 
     if mask_ll is not None and mask_ll.any():
-        ll_val = steered * (1.0 / max(1.0, cfg.ll_temp)) - cfg.ll_repel
+        ll_val = steered * (1.0 / max(1.0, cfg.ll_temp)) - eff_ll_repel
         steered = torch.where(mask_ll[None], ll_val, steered)
 
-    steered = torch.clamp(steered, -cfg.clamp_bias, cfg.clamp_bias)
+    steered = torch.clamp(steered, -eff_clamp, eff_clamp)
     if tier < 1.0:
         steered = tier * steered + (1.0 - tier) * bias.to(torch.float32)
     return steered.to(bias.dtype)
@@ -469,16 +512,27 @@ def run_self_test() -> None:
     out_late = apply_pair_temp_and_headcap(bias, mask_pl, None, None, SteerConfig.from_mode("pocket", 0.5), sigma=2.0)
     assert torch.equal(out_late, bias), "sigma <= until_sigma must be bit-exact identity"
 
-    # 2. Cross-chain max anchor detection + top-H/4 head-cap
+    # 2. Cross-chain max anchor detection + top-H/4 head-cap (ln nats vs log2 bits + trunk parity)
     bias_spike = torch.zeros(16, 20, 20)
     bias_spike[0, 3, 17] = 10.0
     bias_spike[1, 3, 18] = 9.0
     anc, cap = detect_cross_chain_anchors_max(bias_spike, role_p, role_l, top_frac=0.15)
     assert bool(anc[3].item()), "residue 3 must be flagged as top anchor"
-    steered = apply_pair_temp_and_headcap(bias_spike, mask_pl, None, None,
-                                          SteerConfig.from_mode("pocket", 0.5), sigma=12.0,
-                                          anchor_mask=anc, cap_val=cap)
-    assert float(steered[0, 3, 17].item()) < 5.0, "top head spike should be capped"
+    cfg_nat = SteerConfig.from_mode("pocket", 0.5, log2_units=False)
+    cfg_log2 = SteerConfig.from_mode("pocket", 0.5, log2_units=True)
+    steered_nat = apply_pair_temp_and_headcap(bias_spike, mask_pl, None, None, cfg_nat, sigma=12.0)
+    steered_log2 = apply_pair_temp_and_headcap(bias_spike * LOG2E, mask_pl, None, None, cfg_log2, sigma=12.0)
+    assert torch.allclose(steered_nat * LOG2E, steered_log2, atol=1e-4), "ln nats and log2 bits scaling must match"
+    assert float(steered_nat[0, 3, 17].item()) < 5.0, "top head spike should be capped"
+    # Trunk parity: pocket d=0.3 -> where=2 (trunk untouched); pocket d=0.5 -> gentle trunk_pl_temp=1.30
+    out_trunk_skip = apply_pair_temp_and_headcap(
+        bias_spike, mask_pl, None, None, SteerConfig.from_mode("pocket", 0.3), sigma=12.0, is_trunk=True
+    )
+    assert torch.equal(out_trunk_skip, bias_spike), "pocket d<=0.35 must skip trunk (where=2)"
+    out_trunk_mid = apply_pair_temp_and_headcap(
+        bias_spike, mask_pl, None, None, cfg_nat, sigma=12.0, is_trunk=True
+    )
+    assert float(out_trunk_mid[0, 3, 17].item()) > float(steered_nat[0, 3, 17].item()), "trunk_pl_temp must be gentler than diffusion pl_temp"
 
     # 3. Fiedler spectral bisection on 2-domain toy contact map
     N = 40

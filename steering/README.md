@@ -1,25 +1,18 @@
-# Training-Free Cross-Entity Steering (`steering/`)
+# Legacy Stage 0–10 Exploratory Archive (`steering/`)
 
-This directory contains the minimal CUDA steering patch against `sokrypton/colabfold-cuda` (`386d0dc1`), reproducible evaluation and pocket-discovery scripts, target manifests, verified Stage 0–10 summary JSONs (including official PoseBusters and pre-2021 homolog/Tanimoto audits), and 25 `Mol*`/`PyMOL`-ready showcase `.cif` structures.
+> **Important**: For the current **`Steer v2-Final`** CUDA add-on, CLI wrapper, and post-bugfix unified benchmarks (`S1` exact Kabsch `P@R+t` & `S2` homomer-aware scoring), use [`../code/colabfold_cuda_addon/`](../code/colabfold_cuda_addon/), [`../code/steer_af3.py`](../code/steer_af3.py), and [`../data/unified_v2final_results.json`](../data/unified_v2final_results.json). The stale v1 patch (`patch/colabfold_cuda_steering.patch`) has been removed to prevent accidental conflicts with `Steer v2-Final`.
+
+This directory archives reproducible evaluation scripts, target manifests, historical Stage 0–10 prototype summary JSONs, and `Mol*`/`PyMOL`-ready showcase `.cif` structures.
 
 ## Directory Contents
 
-- `patch/colabfold_cuda_steering.patch` — Clean unified diff (`af3/src/steer_hooks.h`, `af3/src/steer_hooks.cu`, and minimal host hooks covering ligand, long-range backbone, cross-ligand, and bipartite protein–protein steering). All steering flags default to `OFF` (SHA-256 bit-exact baseline parity).
 - `scripts/score_ligand_steering.py` — Exact molecular-graph automorphism `BiSyRMSD`, `lDDT-PLI`, steric clash gate, and `Top-1` / `Top-3` cluster medoid scorer (`python3 steering/scripts/score_ligand_steering.py --self-test`).
-- `scripts/iterative_pocket_discover.py` — Zero-prior automated sequential pocket discovery driver (`Mode 1-Auto`, Rounds 1 → 2 → 3).
+- `scripts/iterative_pocket_discover.py` — Earlier sequential pocket discovery driver (`Mode 1-Auto`, Rounds 1 → 2 → 3).
 - `scripts/prepare_ligand_panel.py` — Reproducible panel builder downloading RCSB PDB crystal references and preparing AF3 v2 JSONs.
 - `manifests/ligand_panel_manifest.json` — Complete 8-system, 19-pose crystallographic target manifest.
-- `results/` — Verified Stage 0–10 summary JSONs (`stage1_serca/` through `stage4_holdout_s56_61/`, `stage5_specificity_summary.json`, `stage6_postcutoff_summary.json`, `stage7_*.json`, `stage8_backbone_steering.json`, `stage9_drugmech_summary.json`, `stage10_multimodel_transfer.json`, `posebusters_official_audit.json`, `postcutoff_homolog_tanimoto_audit.json`).
-- `showcase_structures/` — 25 `.cif` structures across Stages 1–9 ready to open directly in Mol* or PyMOL.
+- `results/` — Archived Stage 0–10 prototype summary JSONs (superseded for `Steer v2-Final` claims by [`../data/unified_v2final_results.json`](../data/unified_v2final_results.json), [`../data/smoke_gate_scores.json`](../data/smoke_gate_scores.json), and [`../data/stage14_v2_scores.json`](../data/stage14_v2_scores.json)).
+- `showcase_structures/` — Representative `.cif` structures ready to open directly in Mol* or PyMOL.
 
-## Applying the Patch
+## Installing `Steer v2-Final`
 
-```bash
-git clone https://github.com/sokrypton/colabfold-cuda.git
-cd colabfold-cuda
-git checkout 386d0dc1
-git apply /path/to/colabfold-sparse-steering/steering/patch/colabfold_cuda_steering.patch
-bash build.sh af3
-```
-
-See [`docs/HOW_TO_STEER.md`](../docs/HOW_TO_STEER.md) for the complete replication guide, env-var reference, and verified CLI recipes, and [`docs/04_SMALL_MOLECULE_STEERING.md`](../docs/04_SMALL_MOLECULE_STEERING.md) / [`docs/06_STAGE9_DRUG_MECHANISMS_AND_ANTIBODIES.md`](../docs/06_STAGE9_DRUG_MECHANISMS_AND_ANTIBODIES.md) for full benchmarks.
+Follow [`../code/colabfold_cuda_addon/INSTALL_CUDA.md`](../code/colabfold_cuda_addon/INSTALL_CUDA.md) to drop the current `Steer v2-Final` CUDA hooks into `sokrypton/colabfold-cuda`, or see [`../docs/HOW_TO_STEER.md`](../docs/HOW_TO_STEER.md), [`../docs/01_UNIFIED_STEER_V2_BENCHMARKS.md`](../docs/01_UNIFIED_STEER_V2_BENCHMARKS.md), and [`../docs/05_HONEST_LIMITATIONS_AND_CONTROLS.md`](../docs/05_HONEST_LIMITATIONS_AND_CONTROLS.md) for usage and verified benchmarks.

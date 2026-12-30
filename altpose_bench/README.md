@@ -10,4 +10,4 @@ This directory contains the 21-target multi-state conformational benchmark manif
 - `results/sparse_limit_map.json` — Complete `8a2` & `16a2` Sparse Attention Accuracy-vs-Speed Limit Map across `(FLOOR, THR, PERQT)`.
 - `results/serca_controls/` — `KITE` 554.1M-query omitted-softmax-mass audit (`kite_audit_summary.json`) and `GENIE` 240-structure matched-popcount random-mask control (`genie_rand_serca_scores.json`).
 
-See [`docs/01_ALTPOS_BENCHMARK.md`](../docs/01_ALTPOS_BENCHMARK.md), [`docs/02_SERCA_MECHANISM_AND_CONTROLS.md`](../docs/02_SERCA_MECHANISM_AND_CONTROLS.md), and [`docs/03_SPARSE_ATTENTION_LIMIT_MAP.md`](../docs/03_SPARSE_ATTENTION_LIMIT_MAP.md) for full analysis.
+See [`docs/01_UNIFIED_STEER_V2_BENCHMARKS.md`](../docs/01_UNIFIED_STEER_V2_BENCHMARKS.md), [`docs/02_SERCA_MECHANISM_AND_CONTROLS.md`](../docs/02_SERCA_MECHANISM_AND_CONTROLS.md), and [`docs/03_SPARSE_ATTENTION_LIMIT_MAP.md`](../docs/03_SPARSE_ATTENTION_LIMIT_MAP.md) for full analysis.

@@ -36,6 +36,8 @@ All metrics below are verified directly against [`../data/unified_v2final_result
 | `abl1_2gqg_1iep` | `conf_d050` | **1.11** | **1.72** | **0.963** | **0.953** | 90.7 | **28/1** | **YES** | 100.0% |
 | `abl1_2gqg_1iep` | `conf_d085` | 1.14 | 3.69 | 0.941 | 0.910 | 90.8 | 29/0 | no | 100.0% |
 
+*(Note: `serca` `thr75` above evaluates the `s50..s55` `N=30` unified rerun, where `min RMSD_B = 6.24 Å`; the `3.32 Å` E2 pose reported for `c358_live` in [`02_SERCA_MECHANISM_AND_CONTROLS.md`](02_SERCA_MECHANISM_AND_CONTROLS.md) comes from the 12-seed `s50..s61` `N=60` replication.)*
+
 ---
 
 ## 2. Suite B — Core Small-Molecule, Cryptic, Post-Cutoff & 6-Model Transfer
@@ -81,22 +83,24 @@ All metrics below are verified directly against [`../data/unified_v2final_result
 | `9BT4` | `auto_d050` | 1.378 | 1.028 | 0.58 | 30/30 | 30/30 | 0.0% | 22/22 |
 | `9BT4` | `pocket_r2_d050` | 1.373 | 1.045 | 0.58 | 30/30 | 30/30 | 0.0% | 22/22 |
 
-### B.2 — 6-Model Zero-Shot Transfer (`9BT4` & `2BXG`)
+### B.2 — 6-Model Cross-Architecture Zero-Drift Safety (`9BT4` & `2BXG`)
 
-| Target | Checkpoint | Unsteered M1 / B30 (`<2 Å`) | `Steer v2-Final auto d=0.5` M1 / B30 (`<2 Å`) | Clash% (`auto`) |
-| :--- | :--- | :---: | :---: | ---: |
-| `9BT4` | `openbind0` | 1.378 / 0.483 (30/30) | 1.378 / 0.583 (30/30) | 0.0% |
-| `9BT4` | `boltz2` | 1.281 / 1.077 (30/30) | 1.557 / 0.818 (30/30) | 0.0% |
-| `9BT4` | `rosettafold3` | 0.564 / 0.488 (30/30) | 0.977 / 0.480 (30/30) | 0.0% |
-| `9BT4` | `chai1` | 0.954 / 0.781 (30/30) | 0.954 / 0.781 (30/30) | 0.0% |
-| `9BT4` | `protenix2` | 1.247 / 0.776 (30/30) | 1.247 / 0.776 (30/30) | 0.0% |
-| `9BT4` | `intellifold2` | 1.238 / 0.584 (30/30) | 0.919 / 0.594 (30/30) | 0.0% |
-| `2BXG` | `openbind0` | 1.524 / 0.697 (30/30) | 1.504 / 0.699 (25/30) | 0.0% |
-| `2BXG` | `boltz2` | 1.692 / 0.998 (24/30) | **1.040** / 0.939 (26/30) | 0.0% |
-| `2BXG` | `rosettafold3` | 1.392 / 0.848 (29/30) | 1.392 / 0.848 (30/30) | 0.0% |
-| `2BXG` | `chai1` | 1.281 / 0.789 (29/30) | 1.405 / 0.772 (26/30) | 0.0% |
-| `2BXG` | `protenix2` | 1.266 / 1.257 (24/30) | 1.284 / 0.947 (25/30) | 3.3% |
-| `2BXG` | `intellifold2` | 1.488 / 0.673 (30/30) | 1.665 / 0.819 (25/30) | 0.0% |
+This panel tests **cross-architecture zero-drift safety**: on rigid `9BT4`, unsteered models are already `30/30` clean `<2 Å`, and `Steer v2-Final` (`auto d=0.5`) preserves `30/30` (`0%` clash) across all 6 checkpoints — eliminating v1's cross-model collapse (`rosettafold3` drifted to `0/30` in `stage14_v2_scores.json`). On `2BXG`, `Steer v2-Final` preserves `25–30/30` clean `<2 Å` across all 6 architectures and sharpens Boltz-2 `M1` (`1.692 → 1.040 Å`, `23→26/30` clean `<2 Å`).
+
+| Target | Checkpoint | Unsteered M1 / B30 (`Clean <2 Å`, `Clash%`) | `Steer v2-Final auto d=0.5` M1 / B30 (`Clean <2 Å`, `Clash%`) |
+| :--- | :--- | :---: | :---: |
+| `9BT4` | `openbind0` | 1.378 / 0.483 (`30/30`, `0.0%`) | 1.378 / 0.583 (`30/30`, `0.0%`) |
+| `9BT4` | `boltz2` | 1.281 / 1.077 (`30/30`, `0.0%`) | 1.557 / 0.818 (`30/30`, `0.0%`) |
+| `9BT4` | `rosettafold3` | 0.564 / 0.488 (`30/30`, `0.0%`) | 0.977 / 0.480 (`30/30`, `0.0%`) |
+| `9BT4` | `chai1` | 0.954 / 0.781 (`30/30`, `0.0%`) | 0.954 / 0.781 (`30/30`, `0.0%`) |
+| `9BT4` | `protenix2` | 1.247 / 0.776 (`30/30`, `0.0%`) | 1.247 / 0.776 (`30/30`, `0.0%`) |
+| `9BT4` | `intellifold2` | 1.238 / 0.584 (`30/30`, `0.0%`) | 0.919 / 0.594 (`30/30`, `0.0%`) |
+| `2BXG` | `openbind0` | 1.524 / 0.697 (`30/30`, `0.0%`) | 1.504 / 0.699 (`25/30`, `0.0%`) |
+| `2BXG` | `boltz2` | 1.692 / 0.998 (`23/30`, `3.3%`) | **1.040** / 0.939 (`26/30`, `0.0%`) |
+| `2BXG` | `rosettafold3` | 1.392 / 0.848 (`29/30`, `0.0%`) | 1.392 / 0.848 (`30/30`, `0.0%`) |
+| `2BXG` | `chai1` | 1.281 / 0.789 (`29/30`, `0.0%`) | 1.405 / 0.772 (`26/30`, `0.0%`) |
+| `2BXG` | `protenix2` | 1.266 / 1.257 (`24/30`, `3.3%`) | 1.284 / 0.947 (`25/30`, `3.3%`) |
+| `2BXG` | `intellifold2` | 1.488 / 0.673 (`30/30`, `0.0%`) | 1.665 / 0.819 (`25/30`, `0.0%`) |
 
 *(Rigid single-site false-positive controls — `0/8` FP, `AUROC = 1.000` — are detailed in [`05_HONEST_LIMITATIONS_AND_CONTROLS.md`](05_HONEST_LIMITATIONS_AND_CONTROLS.md).)*
 
@@ -203,9 +207,9 @@ Replacing flat step-index diffusion cutoffs (`b145`, `σ ≈ 0.22 Å`) with the 
 | :--- | ---: | ---: | :--- |
 | `36JV` (EGFR) | 56.7% (v1 `surg_aC`) | **0.0%** (`multiligand`) / **3.3%** (`auto`) | `PB(M1) 22/22`, `PB(B30) 22/22` (smoke gate) |
 | `3PXQ` (CDK2) | 46.7% (v1 `both145`) | **0.0%** (`auto` & `pocket_r2`) | `PB(M1) 22/22` |
-| `9RED` (PKA) | 43.3% (v1 `both145`) | **0.0%** (`pocket_r2`) / **3.3%** (`auto`) | `chiral_match=True (2/2 OK)` on M1 & B30; `PB(B30) 22/22` |
+| `9RED` (PKA) | 43.3% (v1 `both145`) | **0.0%** (`pocket_r2`) / **3.3%** (`auto`) | `pocket_r2`: `PB(M1) 22/22, chiral=True`, `PB(B30) 19/22, chiral=False`; `auto`: `PB(M1) 21/22, chiral=True`, `PB(B30) 22/22, chiral=True` (smoke gate `chiral=True` on `M1` & `B30`) |
 | `1S9D` (Arf1–Sec7) | 63.3% (`unsteered`) | **0.0%** (`pocket_r2`) / 16.7% (`auto`) | `10/30` clean `<2 Å`, `M1 = 1.086 Å` |
 | `8TSD` (PI3Kα) | 73.3% (`unsteered`) | **3.3%** (`pocket_r2`) / 26.7% (`auto`) | `-70 pp` clash reduction |
 | `9ZL6` (dual-ligand) | 63.3% (`unsteered`) | **10.0%** (`multiligand`) / 26.7% (`auto`) | `-53 pp` clash reduction |
 | `2V0M` (CYP3A4 + HEM) | 26.7% (`unsteered`) | **3.3%** (`multiligand`) / 13.3% (`auto`) | `HEM` auto-protected; Copy 2 `1.18 Å` (smoke gate) |
-| `9BT4` (`openbind0` / `boltz2` / `rf3`) | v1 `rf3` drifted to `0/30` | **0.0%** across all 6 models | `30/30 <2 Å`, `PB(M1) 22/22`, `chiral_match=True` |
+| `9BT4` (`openbind0` / `boltz2` / `rf3`) | v1 `rf3` drifted to `0/30` | **0.0%** across all 6 models | `30/30 <2 Å`, `PB(M1) 22/22 (chiral=True)` across all arms; `PB(B30) 22/22` (`chiral=False` on `B30` across unsteered & steered) |

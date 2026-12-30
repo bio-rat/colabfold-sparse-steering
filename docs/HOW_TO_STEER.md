@@ -6,7 +6,7 @@ This guide documents **how training-free attention steering works** in `colabfol
 
 ## 1. Quickstart: Plug-and-Play CLI (`code/steer_af3.py`)
 
-Install the CUDA add-on ([`code/colabfold_cuda_addon/INSTALL_CUDA.md`](../code/colabfold_cuda_addon/INSTALL_CUDA.md)) or wire [`code/pytorch_steer.py`](../code/pytorch_steer.py) into any AF3-class PyTorch repo ([`code/AGENT_INSTALL.md`](../code/AGENT_INSTALL.md)), then run:
+Install Python dependencies (`pip install -r requirements.txt` — `numpy>=1.24`, `torch>=2.1`), add the CUDA add-on ([`code/colabfold_cuda_addon/INSTALL_CUDA.md`](../code/colabfold_cuda_addon/INSTALL_CUDA.md)) or wire [`code/pytorch_steer.py`](../code/pytorch_steer.py) into any AF3-class PyTorch repo ([`code/AGENT_INSTALL.md`](../code/AGENT_INSTALL.md)), then run:
 
 ```bash
 # Default zero-prior auto mode (adaptive 3-dial ensemble + clash-aware 3.0 A medoid clusterer -> M1 + B5 + clusters.json)
@@ -44,7 +44,7 @@ Binary & weight lookup is 100% portable: `--binary` (or `$CF_AF3_BIN`, or `PATH`
 | Flag | Status | Purpose & Exact Effect |
 | :--- | :---: | :--- |
 | `--dial 0.0..1.0` | **Validated** | Smooth strength dial (default `0.5`; `0.0` = bit-exact unmodified stock). |
-| `--rounds auto\|1\|2\|3` | **Validated** | Iterative contact-blocking rounds (`auto` triggers Round 2 when focal `ipTM < 0.82`). |
+| `--rounds auto\|1\|2\|3` | **Validated** | Iterative contact-blocking rounds (`auto` triggers Round 2 only when `prior_best_iptm < 0.82`; pass `--rounds 2` explicitly when escaping a high-confidence primary/decoy pocket with `ipTM >= 0.82`, e.g. `8C1E` ATP decoy). |
 | `--focus-res <spec>` | **Validated** | Attract ligand (`AF3_STEER_ATTRACT_RES`) or focus protein–protein steering (`AF3_STEER_PP_RES`), e.g. `A:45-60`. |
 | `--exclude-res <spec>` | **Validated** | Repel ligand (`AF3_STEER_MASK_RES`) or partner chain (`AF3_STEER_PP_RES_B`) from a known decoy site. |
 | `--msa full\|shallow` | **Validated** | Trim input MSAs to 16 sequences (`shallow`) to weaken evolutionary lock-in when needed. |

@@ -1,6 +1,6 @@
 // Training-free conformational & small-molecule alt-pose steering hooks
 // + GENIE matched-popcount random-mask control + KITE per-query omitted-mass audit.
-// Compiled as standalone side .cu via scripts/fast_cu_relink.py (0 spills, 0 C751x).
+// Compiled into colabfold-cuda via `bash build.sh af3` (see INSTALL_CUDA.md).
 #include "steer_hooks.h"
 
 #include <cuda_bf16.h>

@@ -1,6 +1,8 @@
 # Showcase Structures (`Mol*` / `PyMOL` Ready)
 
-Representative top-accuracy `.cif` structures from our sparse-attention conformational unlocking and training-free cross-entity small-molecule steering experiments. Open any file directly in [Mol*](https://molstar.org/viewer/) or PyMOL.
+Representative `.cif` structures from our sparse-attention conformational unlocking and training-free cross-entity steering experiments. Open any file directly in [Mol*](https://molstar.org/viewer/) or PyMOL.
+
+> **Note**: Authoritative `Steer v2-Final` benchmark metrics (post-`S1` exact Kabsch & `S2` homomer-matching verification) live in [`../../data/unified_v2final_results.json`](../../data/unified_v2final_results.json) (e.g., `36JV` `auto B30 = 1.40 Å`; `9MJU` `0/30 <2 Å`, `B30 = 5.27–5.91 Å`). Pre-bugfix `9MJU` and `36JV` prototype rows have been removed from the table below.
 
 | File | System & Discovery | Key Accuracy Metric | `lDDT-PLI` | Clashes (`<2.0 A`) | Protein `pLDDT` |
 |:---|:---|---:|---:|---:|---:|
@@ -19,13 +21,11 @@ Representative top-accuracy `.cif` structures from our sparse-attention conforma
 | `9hfh_post2025_siteB.cif` | **Human TRF1 + A1ITZ (`9HFH`, Nov 2025)** unseen post-cutoff Site B (`17 A` from Site A) | `0.83 A` BiSyRMSD | — | `0` | `90.2` |
 | `9red_post2025_siteA.cif` | **PKA + A1JEV (`9RED`, Dec 2025)** unseen post-cutoff Site A (`~29 A` from Site B) | `3.70 A` BiSyRMSD | — | `0` | `94.9` |
 | `9pre_2026_blind_top1.cif` | **E. coli DsbA + A1CJH (`9PRE`, Mar 2026)** 100% blind cryptic flap opening (`Top-1/30`, `ipTM=0.900`) | `1.12 A` BiSyRMSD | `0.821` | `0` | `95.2` |
-| `9mju_2026_hinge_097A.cif` | **Human WRN Helicase + A1BL1 (`9MJU`, Jan 2026)** inter-lobe hinge swing (`~12-13 A`, `ipTM=0.980`) | `0.97 A` BiSyRMSD | `0.836` | `0` | `83.2` |
 | `6lti_hsp90_2gj_wins_048A.cif` | **HSP90α (`6LTI`/`1BYQ`)** `1.7 nM` Luminespib `2GJ` beats `20 µM` `ADP` (`30/30`, `LIG_ASYM=B`) | `0.48 A` (`2GJ`) | — | `0` | `94.4` (`2GJ`) |
 | `1u72_dhfr_mtx_wins_044A.cif` | **DHFR (`1U72`/`2W3M`)** reversible toggle: `5 pM` `MTX` wins (`30/30` clean, native `NADPH`) | `0.44 A` (`MTX`) | — | `0` | `94.8` (`MTX`) |
 | `2w3m_dhfr_fol_flip_028A.cif` | **DHFR (`1U72`/`2W3M`)** reversible toggle: `180°`-flipped `40 nM` `FOL` wins (`30/30` clean) | `0.28 A` (`FOL`) | — | `0` | `95.6` (`FOL`) |
 | `5mo4_abl1_dual_nil_ay7.cif` | **ABL1 (`5MO4`)** dual-pocket `NIL` (ATP) + `AY7` (myristoyl, `28 A` apart, `ipTM=0.96`) | `1.23 A / 1.37 A` | — | `0` | `85.5` (lig) |
 | `3k8s_pparg_2x_t2384_dual.cif` | **PPARγ + 2× T2384 (`3K8S`)** cooperative dual-ligand stacking (`siteA` + `siteB_omega`, `0%` LL clash) | `1.26 A / 1.10 A` | — | `0` | `91.2` |
-| `36jv_2026_egfr_acout_098A.cif` | **EGFR + A1DJT (`36JV`, Dec 2026)** `αC-in → αC-out` switch (`0.88 A` αC-helix, `14×` clean boost) | `0.98 A` (`A1DJT`) | — | `0` | `ipTM 0.97` |
 | `8be3_kras_nb84_blind_dq054.cif` | **KRas G12V + Nanobody 84 (`8BE3`)** 100% blind Ab–Ag rescue (Medium CAPRI, `iRMS 2.18 A`) | `DockQ 0.541` | — | `0` | `Ag 1.0 A` |
 | `36jm_2026_kras_cypa_glue_dq082.cif` | **KRAS Q61H + CypA + A1AOL (`36JM`, Nov 2026)** neomorphic molecular glue (High CAPRI) | `DockQ 0.815` / `1.24 A` | — | `0` | `ipTM 0.91` |
 | `1s9d_arf1_sec7_bfa_078A.cif` | **Arf1–Sec7–GDP + Brefeldin A (`1S9D`)** interfacial uncompetitive wedge (`DockQ 0.754`) | `0.78 A` (`AFB`) | — | `0` | `ipTM 0.75` |
