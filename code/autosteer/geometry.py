@@ -1,0 +1,977 @@
+"""Shared structural, ontology, token-grid, SASA, and geometry helpers for autosteer.
+
+Zero external dependencies beyond NumPy and the Python standard library.
+"""
+from __future__ import annotations
+
+import json
+import math
+import re
+from collections import Counter
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+import numpy as np
+
+# Standard physiological cofactors, common glycans, and AF3 SI Table 10 crystallization additives
+COFACTOR_CCDS: Set[str] = {
+    "MG", "ZN", "CA", "MN", "FE", "NA", "K", "CL",
+    "HEM", "HEC", "ATP", "ADP", "GTP", "GDP", "GNP",
+    "NAD", "NAP", "NDP", "FAD", "FMN",
+    "FE2", "CU", "CU1", "NI", "CO", "SF4", "FES", "F3S",
+    "SAH", "SAM", "MPO", "TLA",
+    "NAG", "MAN", "BMA", "FUC",
+    "144", "15P", "1PE", "2F2", "2JC", "3HR", "3SY", "7N5", "7PE", "9JE",
+    "AAE", "ABA", "ACE", "ACN", "ACT", "ACY", "AZI", "BAM", "BCN", "BCT",
+    "BDN", "BEN", "BME", "BO3", "BTB", "BTC", "BU1", "C8E", "CAD", "CAQ",
+    "CBM", "CCN", "CIT", "CLR", "CM", "CMO", "CO3", "CPT", "CXS", "D10",
+    "DEP", "DIO", "DMS", "DN", "DOD", "DOX", "EDO", "EEE", "EGL", "EOH",
+    "EOX", "EPE", "ETF", "FCY", "FJO", "FLC", "FMT", "FW5", "GOL", "GSH",
+    "GTT", "GYF", "HED", "IHP", "IHS", "IMD", "IOD", "IPA", "IPH", "LDA",
+    "MB3", "MEG", "MES", "MLA", "MLI", "MOH", "MPD", "MRD", "MSE", "MYR",
+    "N", "NH2", "NH4", "NHE", "NO3", "O4B", "OHE", "OLA", "OLC", "OMB",
+    "OME", "OXA", "P6G", "PE3", "PE4", "PEG", "PEO", "PEP", "PG0", "PG4",
+    "PGE", "PGR", "PLM", "PO4", "POL", "POP", "PVO", "SAR", "SCN", "SEO",
+    "SEP", "SIN", "SO4", "SPD", "SPM", "SR", "STE", "STO", "STU", "TAR",
+    "TBU", "TME", "TPO", "TRS", "UNK", "UNL", "UNX", "UPL", "URE",
+}
+
+# Conserved Ig V-domain motif (covers VH, VL, and long VHH CDR3s)
+IG_V_DOMAIN_RE = re.compile(r"C.{8,22}W.{40,85}C.{5,28}[WFY]G.G")
+
+# Tien et al. (2013) theoretical max solvent-accessible surface area (A^2) per amino acid
+MAX_ASA_TIEN: Dict[str, float] = {
+    "ALA": 129.0, "ARG": 274.0, "ASN": 195.0, "ASP": 193.0, "CYS": 167.0,
+    "GLN": 225.0, "GLU": 223.0, "GLY": 104.0, "HIS": 224.0, "ILE": 197.0,
+    "LEU": 201.0, "LYS": 236.0, "MET": 224.0, "PHE": 240.0, "PRO": 159.0,
+    "SER": 155.0, "THR": 172.0, "TRP": 285.0, "TYR": 263.0, "VAL": 174.0,
+    "A": 129.0, "R": 274.0, "N": 195.0, "D": 193.0, "C": 167.0,
+    "Q": 225.0, "E": 223.0, "G": 104.0, "H": 224.0, "I": 197.0,
+    "L": 201.0, "K": 236.0, "M": 224.0, "F": 240.0, "P": 159.0,
+    "S": 155.0, "T": 172.0, "W": 285.0, "Y": 263.0, "V": 174.0,
+}
+
+VDW_RADII: Dict[str, float] = {
+    "C": 1.70, "N": 1.55, "O": 1.52, "S": 1.80, "P": 1.80,
+    "F": 1.47, "CL": 1.75, "BR": 1.85, "I": 1.98, "SE": 1.90,
+    "MG": 1.73, "ZN": 1.39, "CA": 2.00, "FE": 1.60, "MN": 1.60,
+}
+
+
+def seq_asym_id(idx: int) -> str:
+    """Sequential mmCIF asym_id (0->A .. 25->Z, 26->AA ..)."""
+    out: List[str] = []
+    n = idx + 1
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        out.append(chr(ord("A") + rem))
+    return "".join(reversed(out))
+
+
+def detect_ig_v_domain(seq: str) -> Optional[Tuple[int, int]]:
+    """Return 1-indexed (v_start, v_end) if seq contains a conserved Ig V-domain motif."""
+    if not seq or len(seq) < 80:
+        return None
+    m = IG_V_DOMAIN_RE.search(seq)
+    if not m:
+        return None
+    return (1, min(len(seq), m.end() + 12))
+
+
+def parse_job_ontology(
+    job_path: Path,
+    explicit_lig_chains: Optional[List[str]] = None,
+    flip_flag: bool = False,
+) -> Dict[str, Any]:
+    """Parse an AF3-format input JSON into a canonical topology/ontology dictionary."""
+    data = json.loads(Path(job_path).read_text())
+    name = data.get("name", Path(job_path).stem)
+    polymers: List[Dict[str, Any]] = []
+    ligands: List[Dict[str, Any]] = []
+    has_nucleic = False
+    chain_order: List[str] = []
+    raw_to_seq: Dict[str, str] = {}
+
+    for entry in data.get("sequences", []):
+        if "protein" in entry:
+            p = entry["protein"]
+            ids = p["id"] if isinstance(p["id"], list) else [p["id"]]
+            seq = p.get("sequence", "")
+            unpaired_msa = p.get("unpairedMsa", "") or ""
+            for cid in ids:
+                sid = seq_asym_id(len(chain_order))
+                raw_to_seq[str(cid)] = sid
+                polymers.append({
+                    "id": sid, "raw_id": str(cid), "kind": "protein",
+                    "length": len(seq), "seq": seq, "has_msa": bool(unpaired_msa),
+                })
+                chain_order.append(sid)
+        elif "rna" in entry or "dna" in entry:
+            has_nucleic = True
+            kind = "rna" if "rna" in entry else "dna"
+            p = entry[kind]
+            ids = p["id"] if isinstance(p["id"], list) else [p["id"]]
+            seq = p.get("sequence", "")
+            for cid in ids:
+                sid = seq_asym_id(len(chain_order))
+                raw_to_seq[str(cid)] = sid
+                polymers.append({
+                    "id": sid, "raw_id": str(cid), "kind": kind,
+                    "length": len(seq), "seq": seq, "has_msa": False,
+                })
+                chain_order.append(sid)
+        elif "ligand" in entry:
+            l = entry["ligand"]
+            ids = l["id"] if isinstance(l["id"], list) else [l["id"]]
+            ccds = [str(c).upper() for c in (l.get("ccdCodes") or [])]
+            smiles = l.get("smiles") or ""
+            is_cof = (len(ccds) == 1 and ccds[0] in COFACTOR_CCDS)
+            for cid in ids:
+                sid = seq_asym_id(len(chain_order))
+                raw_to_seq[str(cid)] = sid
+                ligands.append({
+                    "id": sid, "raw_id": str(cid), "ccd": tuple(ccds),
+                    "smiles": smiles, "is_cofactor": is_cof,
+                })
+                chain_order.append(sid)
+
+    non_cof_ligs = [l for l in ligands if not l["is_cofactor"]]
+    if explicit_lig_chains:
+        exp_set = set(explicit_lig_chains)
+        steered_ligs = [l for l in ligands if l["id"] in exp_set or l.get("raw_id") in exp_set]
+        cofactors = [l for l in ligands if l not in steered_ligs]
+    elif flip_flag and ligands:
+        steered_ligs = non_cof_ligs if non_cof_ligs else list(ligands)
+        cofactors = [l for l in ligands if l not in steered_ligs]
+    else:
+        if non_cof_ligs:
+            steered_ligs = non_cof_ligs
+            cofactors = [l for l in ligands if l["is_cofactor"]]
+        elif len(polymers) >= 2:
+            steered_ligs = []
+            cofactors = list(ligands)
+        else:
+            steered_ligs = list(ligands)
+            cofactors = []
+
+    identical_ligs = False
+    if len(steered_ligs) >= 2:
+        sig0 = (steered_ligs[0]["ccd"], steered_ligs[0]["smiles"])
+        identical_ligs = all((l["ccd"], l["smiles"]) == sig0 for l in steered_ligs[1:])
+
+    prots = [p for p in polymers if p["kind"] == "protein"]
+    seq_counts = Counter(p["seq"] for p in prots if p["seq"])
+    n_homomer_subunits = max(seq_counts.values(), default=1)
+
+    ab_v_doms: Dict[str, Tuple[int, int]] = {}
+    for p in prots:
+        vr = detect_ig_v_domain(p["seq"])
+        if vr is not None:
+            ab_v_doms[p["id"]] = vr
+
+    ab_chains = [p["id"] for p in prots if p["id"] in ab_v_doms]
+    ag_chains = [p["id"] for p in polymers if p["id"] not in ab_v_doms]
+    ab_v_dom_spec = ""
+
+    pep_chains = [p["id"] for p in prots if p["length"] < 35]
+    non_pep_prots = [p for p in prots if p["length"] >= 35]
+
+    mobile_binders: List[str] = []
+    if len(polymers) >= 2:
+        if pep_chains and non_pep_prots and not ab_chains:
+            mobile_binders = list(pep_chains)
+        elif ab_chains and ag_chains:
+            mobile_binders = list(ab_chains)
+            ab_v_dom_spec = ",".join(f"{cid}:{ab_v_doms[cid][0]}-{ab_v_doms[cid][1]}" for cid in ab_chains)
+        elif prots:
+            unique_prots = [p for p in prots if seq_counts[p["seq"]] == 1]
+            multi_prots = [p for p in prots if seq_counts[p["seq"]] >= 2]
+            if multi_prots and unique_prots:
+                mobile_binders = [p["id"] for p in unique_prots]
+            elif len(prots) >= 3:
+                sorted_p = sorted(prots, key=lambda x: x["length"])
+                if (
+                    90 <= sorted_p[0]["length"] <= 260
+                    and 90 <= sorted_p[1]["length"] <= 260
+                    and abs(sorted_p[0]["length"] - sorted_p[1]["length"]) <= 60
+                ):
+                    mobile_binders = [sorted_p[0]["id"], sorted_p[1]["id"]]
+                else:
+                    mobile_binders = [sorted_p[0]["id"]]
+            else:
+                mobile_binders = [min(prots, key=lambda x: x["length"])["id"]]
+        else:
+            mobile_binders = [min(polymers, key=lambda x: x["length"])["id"]]
+
+    poly_len_map = {p["id"]: p["length"] for p in polymers}
+    poly_seq_map = {p["id"]: p["seq"] for p in polymers}
+    min_focal_len = min((poly_len_map[c] for c in mobile_binders if c in poly_len_map), default=200)
+    is_peptide = (not steered_ligs and len(polymers) >= 2 and min_focal_len < 35 and not has_nucleic)
+
+    if steered_ligs:
+        focal_chains = [l["id"] for l in steered_ligs]
+        partner_chains = [p["id"] for p in polymers]
+    elif len(polymers) >= 2:
+        focal_chains = list(mobile_binders)
+        partner_chains = [p["id"] for p in polymers if p["id"] not in focal_chains]
+    else:
+        focal_chains = [p["id"] for p in polymers]
+        partner_chains = []
+
+    total_tokens = sum(p["length"] for p in polymers) + len(ligands) * 20
+
+    return {
+        "name": name,
+        "chain_order": chain_order,
+        "raw_to_seq": raw_to_seq,
+        "polymers": polymers,
+        "poly_len_map": poly_len_map,
+        "poly_seq_map": poly_seq_map,
+        "ligands": ligands,
+        "steered_ligs": steered_ligs,
+        "cofactors": cofactors,
+        "identical_ligs": identical_ligs,
+        "n_homomer_subunits": n_homomer_subunits,
+        "ab_chains": ab_chains,
+        "ag_chains": ag_chains,
+        "ab_v_doms": ab_v_doms,
+        "ab_v_dom_spec": ab_v_dom_spec,
+        "mobile_binders": mobile_binders,
+        "focal_chains": focal_chains,
+        "partner_chains": partner_chains,
+        "min_focal_len": min_focal_len,
+        "is_peptide": is_peptide,
+        "has_nucleic": has_nucleic,
+        "total_tokens": total_tokens,
+    }
+
+
+def route_topology(onto: Dict[str, Any]) -> Tuple[str, bool]:
+    """Return (mode, auto_oligomer) for automatic topology routing."""
+    n_lig = len(onto["steered_ligs"])
+    n_poly = len(onto["polymers"])
+    if n_lig >= 2:
+        return "multiligand", (n_poly >= 2)
+    if n_lig == 1 and n_poly >= 1:
+        return "coupled", (n_poly >= 2)
+    if n_poly >= 2:
+        return "interface", False
+    return "conformation", False
+
+
+def parse_cif_atoms(cif_path: Path) -> List[Dict[str, Any]]:
+    """Fast minimal mmCIF heavy-atom parser."""
+    atoms: List[Dict[str, Any]] = []
+    cols: List[str] = []
+    in_loop = False
+    idx: Dict[str, int] = {}
+    with Path(cif_path).open() as fh:
+        for line in fh:
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            if s == "loop_":
+                cols = []
+                in_loop = False
+                idx = {}
+                continue
+            if s.startswith("_atom_site."):
+                in_loop = True
+                col = s.split()[0].split(".", 1)[1]
+                idx[col] = len(cols)
+                cols.append(col)
+                continue
+            if s.startswith("_"):
+                in_loop = False
+                continue
+            if not in_loop or not (s.startswith("ATOM ") or s.startswith("HETATM ")):
+                continue
+            toks = s.split()
+            if len(toks) < len(cols):
+                continue
+            elem = toks[idx["type_symbol"]].upper() if "type_symbol" in idx else ""
+            if elem in ("H", "D"):
+                continue
+            chain = toks[idx["label_asym_id"]] if "label_asym_id" in idx else toks[idx["auth_asym_id"]]
+            seq_s = toks[idx["label_seq_id"]] if "label_seq_id" in idx else toks[idx.get("auth_seq_id", 0)]
+            seq = int(seq_s) if seq_s.lstrip("-").isdigit() else 0
+            comp = toks[idx["label_comp_id"]].upper() if "label_comp_id" in idx else ""
+            aname = toks[idx["label_atom_id"]].strip("\"'") if "label_atom_id" in idx else ""
+            x = float(toks[idx["Cartn_x"]])
+            y = float(toks[idx["Cartn_y"]])
+            z = float(toks[idx["Cartn_z"]])
+            b = float(toks[idx["B_iso_or_equiv"]]) if "B_iso_or_equiv" in idx else 0.0
+            atoms.append({
+                "group": toks[0], "chain": chain, "seq": seq, "comp": comp,
+                "name": aname, "elem": elem, "xyz": (x, y, z), "b": b,
+            })
+    return atoms
+
+
+def kabsch_transform(P: np.ndarray, Q: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Compute R, t such that P @ R + t aligns P onto Q."""
+    cP = P.mean(axis=0)
+    cQ = Q.mean(axis=0)
+    P0 = P - cP
+    Q0 = Q - cQ
+    H = P0.T @ Q0
+    if not np.isfinite(H).all():
+        return np.eye(3, dtype=np.float64), np.zeros(3, dtype=np.float64)
+    try:
+        U, _, Vt = np.linalg.svd(H)
+    except np.linalg.LinAlgError:
+        return np.eye(3, dtype=np.float64), np.zeros(3, dtype=np.float64)
+    d = np.linalg.det(U @ Vt)
+    D = np.diag([1.0, 1.0, -1.0 if d < 0 else 1.0])
+    R = U @ D @ Vt
+    t = cQ - cP @ R
+    return R, t
+
+
+def _paired_folded_ca(
+    m1: Dict[Tuple[str, int], Tuple[Tuple[float, float, float], float]],
+    m2: Dict[Tuple[str, int], Tuple[Tuple[float, float, float], float]],
+) -> Tuple[np.ndarray, np.ndarray]:
+    by_chain: Dict[str, List[Tuple[str, int]]] = {}
+    for k in m1:
+        if k in m2:
+            by_chain.setdefault(k[0], []).append(k)
+    sel: List[Tuple[str, int]] = []
+    for _, keys in by_chain.items():
+        core = [k for k in keys if m1[k][1] >= 50.0 and m2[k][1] >= 50.0]
+        sel.extend(core if len(core) >= 5 else keys)
+    if not sel:
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
+    return (
+        np.array([m1[k][0] for k in sel], dtype=np.float64),
+        np.array([m2[k][0] for k in sel], dtype=np.float64),
+    )
+
+
+def focal_rmsd_between(r1: Dict[str, Any], r2: Dict[str, Any], is_conf: bool = False) -> float:
+    """Compute anchor-aligned focal RMSD (A) between two scored model records."""
+    if r1.get("_anchor_ca_map") is not None and r2.get("_anchor_ca_map") is not None:
+        A1, A2 = _paired_folded_ca(r1["_anchor_ca_map"], r2["_anchor_ca_map"])
+    else:
+        A1 = np.asarray(r1.get("_anchor_ca", np.empty((0, 3))), dtype=np.float64)
+        A2 = np.asarray(r2.get("_anchor_ca", np.empty((0, 3))), dtype=np.float64)
+        if len(A1) != len(A2):
+            return 99.0
+    if len(A1) < 3:
+        return 99.0
+    if is_conf:
+        R, t = kabsch_transform(A1, A2)
+        return float(np.sqrt(np.mean(np.sum((A1 @ R + t - A2) ** 2, axis=-1))))
+    if r1.get("_focal_ca_map") is not None and r2.get("_focal_ca_map") is not None:
+        F1, F2 = _paired_folded_ca(r1["_focal_ca_map"], r2["_focal_ca_map"])
+    else:
+        F1 = np.asarray(r1.get("_focal_xyz", np.empty((0, 3))), dtype=np.float64)
+        F2 = np.asarray(r2.get("_focal_xyz", np.empty((0, 3))), dtype=np.float64)
+    if len(F1) > 0 and len(F1) == len(F2):
+        R, t = kabsch_transform(A1, A2)
+        return float(np.sqrt(np.mean(np.sum((F1 @ R + t - F2) ** 2, axis=-1))))
+    return 99.0
+
+
+def compute_focal_rg(rec: Dict[str, Any]) -> float:
+    """Compute focal Radius of Gyration (A)."""
+    if rec.get("focal_rg") is not None:
+        return float(rec["focal_rg"])
+    pts = rec.get("_focal_xyz")
+    if pts is None or len(pts) < 2:
+        pts = rec.get("_anchor_ca")
+    if pts is None or len(pts) < 2:
+        return 10.0
+    pts = np.asarray(pts, dtype=np.float64)
+    c = pts.mean(axis=0)
+    return float(np.sqrt(np.mean(np.sum((pts - c) ** 2, axis=-1))))
+
+
+def average_linkage_clusters(dist_mat: np.ndarray, threshold: float) -> List[List[int]]:
+    n = dist_mat.shape[0]
+    if n == 0:
+        return []
+    clusters = [[i] for i in range(n)]
+    while len(clusters) > 1:
+        best_d = 1e18
+        best_pair = (-1, -1)
+        for a in range(len(clusters)):
+            for b in range(a + 1, len(clusters)):
+                sub = dist_mat[np.ix_(clusters[a], clusters[b])]
+                d = float(np.mean(sub))
+                if d < best_d:
+                    best_d = d
+                    best_pair = (a, b)
+        if best_d > threshold:
+            break
+        a, b = best_pair
+        clusters[a] = clusters[a] + clusters[b]
+        clusters.pop(b)
+    return clusters
+
+
+def infer_rigid_components(top_cif: Path, onto: Dict[str, Any]) -> Tuple[List[List[str]], str, float]:
+    """Spectral-gap subunit graph from T0 A_ij = ipTM_ij * exp(-pAE_min_ij / 6.0)."""
+    poly_ids = [p["id"] for p in onto["polymers"]]
+    if len(poly_ids) < 2:
+        return [[c] for c in poly_ids], ";".join(poly_ids), 0.0
+    sp = Path(top_cif).with_name(Path(top_cif).stem + "_summary_confidences.json")
+    if not sp.exists():
+        return [[c] for c in poly_ids], ";".join(poly_ids), 0.0
+    conf = json.loads(sp.read_text())
+    cids = [str(c) for c in conf.get("chain_ids", onto["chain_order"])]
+    c2i = {c: i for i, c in enumerate(cids)}
+    cp_ip = conf.get("chain_pair_iptm") or []
+    cp_pae = conf.get("chain_pair_pae_min") or []
+
+    edges: List[Tuple[float, str, str]] = []
+    for i, a in enumerate(poly_ids):
+        for b in poly_ids[i + 1:]:
+            if a not in c2i or b not in c2i:
+                continue
+            ia, ib = c2i[a], c2i[b]
+            ip = float(cp_ip[ia][ib]) if (cp_ip and cp_ip[ia][ib] is not None) else 0.0
+            p1 = float(cp_pae[ia][ib]) if (cp_pae and cp_pae[ia][ib] is not None) else 31.75
+            p2 = float(cp_pae[ib][ia]) if (cp_pae and cp_pae[ib][ia] is not None) else 31.75
+            aff = max(0.0, ip) * math.exp(-min(p1, p2) / 6.0)
+            edges.append((aff, a, b))
+
+    if len(poly_ids) == 2:
+        mc = edges[0][0] if edges else 0.0
+        return [[poly_ids[0]], [poly_ids[1]]], f"{poly_ids[0]};{poly_ids[1]}", mc
+
+    vals = sorted((e[0] for e in edges), reverse=True)
+    tau_gap = 0.18
+    best_lgap = 0.35
+    for k in range(len(vals) - 1):
+        hi, lo = vals[k], vals[k + 1]
+        if 0.08 <= hi <= 0.55:
+            lgap = math.log((hi + 0.02) / (lo + 0.02))
+            if lgap > best_lgap:
+                best_lgap = lgap
+                tau_gap = 0.5 * (hi + lo)
+
+    edges.sort(key=lambda x: -x[0])
+    parent = {c: c for c in poly_ids}
+    n_comp = len(poly_ids)
+
+    def find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for aff, a, b in edges:
+        if aff < tau_gap or n_comp <= 2:
+            break
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+            n_comp -= 1
+
+    groups_d: Dict[str, List[str]] = {}
+    for c in poly_ids:
+        groups_d.setdefault(find(c), []).append(c)
+    groups = list(groups_d.values())
+    comp_spec = ";".join(",".join(g) for g in groups)
+    max_cross = max((aff for aff, a, b in edges if find(a) != find(b)), default=0.0)
+    return groups, comp_spec, float(max_cross)
+
+
+def build_chain_component_map(
+    focal_ch: Sequence[str],
+    partner_ch: Sequence[str],
+    comp_groups: Sequence[Sequence[str]],
+) -> Dict[str, int]:
+    fset = set(focal_ch)
+    cmap: Dict[str, int] = {ch: 0 for ch in partner_ch}
+    next_id = 1
+    used_g = False
+    for g in comp_groups:
+        fg = [c for c in g if c in fset]
+        if fg:
+            for c in fg:
+                cmap[c] = next_id
+            next_id += 1
+            used_g = True
+    if not used_g:
+        for ch in focal_ch:
+            cmap[ch] = next_id
+            next_id += 1
+    for ch in focal_ch:
+        if ch not in cmap:
+            cmap[ch] = next_id
+            next_id += 1
+    return cmap
+
+
+def build_token_grid(
+    cif_path: Path,
+    onto: Dict[str, Any],
+) -> Tuple[List[str], List[int], List[str]]:
+    """Build AF3 token grid (tok_chains, tok_res, tok_comps) in chain_order.
+
+    Polymer chains emit 1 token per residue (1..length); non-polymer ligand/cofactor
+    chains emit 1 token per heavy atom in mmCIF order.
+    """
+    atoms = parse_cif_atoms(cif_path)
+    poly_map = {p["id"]: p for p in onto["polymers"]}
+    atoms_by_chain: Dict[str, List[Dict[str, Any]]] = {}
+    for a in atoms:
+        atoms_by_chain.setdefault(a["chain"], []).append(a)
+
+    tok_chains: List[str] = []
+    tok_res: List[int] = []
+    tok_comps: List[str] = []
+
+    for cid in onto["chain_order"]:
+        if cid in poly_map:
+            p = poly_map[cid]
+            ch_atoms = atoms_by_chain.get(cid, [])
+            res_comp = {a["seq"]: a.get("comp", "") for a in ch_atoms if a["seq"] > 0}
+            seq_str = p.get("seq", "")
+            L = max(int(p["length"]), max(res_comp.keys(), default=0))
+            for r in range(1, L + 1):
+                tok_chains.append(cid)
+                tok_res.append(r)
+                comp = res_comp.get(r) or (seq_str[r - 1] if 0 <= r - 1 < len(seq_str) else "UNK")
+                tok_comps.append(comp)
+        else:
+            ch_atoms = atoms_by_chain.get(cid, [])
+            if ch_atoms:
+                for idx_a, a in enumerate(ch_atoms, start=1):
+                    tok_chains.append(cid)
+                    tok_res.append(idx_a)
+                    tok_comps.append(a.get("comp", "LIG"))
+            else:
+                # Fallback if ligand chain has no atoms in CIF
+                tok_chains.append(cid)
+                tok_res.append(1)
+                tok_comps.append("LIG")
+    return tok_chains, tok_res, tok_comps
+
+
+def map_atoms_to_tokens(
+    atoms: Sequence[Dict[str, Any]],
+    tok_chains: Sequence[str],
+    tok_res: Sequence[int],
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Stoichiometry-driven atom -> token map (modality-agnostic)."""
+    ch_to_toks: Dict[str, List[int]] = {}
+    ch_res_to_tok: Dict[Tuple[str, int], int] = {}
+    for tidx, (c, r) in enumerate(zip(tok_chains, tok_res)):
+        ch_to_toks.setdefault(c, []).append(tidx)
+        ch_res_to_tok.setdefault((c, r), tidx)
+    ch_atom_cnt: Dict[str, int] = {}
+    for a in atoms:
+        ch_atom_cnt[a["chain"]] = ch_atom_cnt.get(a["chain"], 0) + 1
+
+    atom_tok = np.full(len(atoms), -1, dtype=np.int32)
+    ch_seen: Dict[str, int] = {}
+    xyz = np.empty((len(atoms), 3), dtype=np.float32)
+    plddt = np.empty(len(atoms), dtype=np.float32)
+    for k, a in enumerate(atoms):
+        c = a["chain"]
+        xyz[k] = a["xyz"]
+        plddt[k] = float(a.get("b", 0.0))
+        tlist = ch_to_toks.get(c, [])
+        if not tlist:
+            continue
+        loc = ch_seen.get(c, 0)
+        ch_seen[c] = loc + 1
+        if len(tlist) == ch_atom_cnt[c]:
+            atom_tok[k] = tlist[loc]
+        else:
+            ti = ch_res_to_tok.get((c, int(a["seq"])), -1)
+            atom_tok[k] = ti if ti >= 0 else tlist[min(loc, len(tlist) - 1)]
+    return xyz, plddt, atom_tok
+
+
+def compute_token_rep_xyz(
+    atoms: Sequence[Dict[str, Any]],
+    atom_tok: np.ndarray,
+    n_tok: int,
+) -> np.ndarray:
+    """AF3 distogram representative-atom coordinates per token (CB > C4' > C2 > CA > first)."""
+    prio = {"CB": 4, "C4'": 3, "C2": 2, "CA": 1}
+    best_p = np.full(n_tok, -1, dtype=np.int32)
+    rep = np.full((n_tok, 3), np.nan, dtype=np.float32)
+    for k, a in enumerate(atoms):
+        ti = int(atom_tok[k])
+        if ti < 0 or ti >= n_tok:
+            continue
+        p = prio.get(a.get("name", ""), 0)
+        if p > best_p[ti]:
+            best_p[ti] = p
+            rep[ti] = a["xyz"]
+    return rep
+
+
+def compute_token_plddt(
+    atoms: Sequence[Dict[str, Any]],
+    atom_tok: np.ndarray,
+    n_tok: int,
+) -> np.ndarray:
+    """Mean heavy-atom pLDDT per token."""
+    sums = np.zeros(n_tok, dtype=np.float64)
+    cnts = np.zeros(n_tok, dtype=np.int32)
+    for k, a in enumerate(atoms):
+        ti = int(atom_tok[k])
+        if 0 <= ti < n_tok:
+            sums[ti] += float(a.get("b", 0.0))
+            cnts[ti] += 1
+    out = np.zeros(n_tok, dtype=np.float32)
+    mask = cnts > 0
+    out[mask] = (sums[mask] / cnts[mask]).astype(np.float32)
+    return out
+
+
+def _fibonacci_sphere(n_points: int = 64) -> np.ndarray:
+    """Generate quasi-uniform points on the unit sphere (Fibonacci lattice)."""
+    i = np.arange(n_points, dtype=np.float64)
+    golden = math.pi * (3.0 - math.sqrt(5.0))
+    y = 1.0 - 2.0 * (i + 0.5) / n_points
+    r = np.sqrt(np.maximum(0.0, 1.0 - y * y))
+    theta = golden * i
+    return np.stack([np.cos(theta) * r, y, np.sin(theta) * r], axis=-1)
+
+
+def compute_relative_sasa(
+    atoms: Sequence[Dict[str, Any]],
+    tok_chains: Sequence[str],
+    tok_res: Sequence[int],
+    tok_comps: Optional[Sequence[str]] = None,
+    polymer_chains: Optional[Set[str]] = None,
+    probe_radius: float = 1.4,
+    n_sphere: int = 64,
+) -> np.ndarray:
+    """Compute per-token relative SASA in [0, 1] using Shrake-Rupley on heavy atoms.
+
+    Non-polymer (ligand/cofactor) tokens receive 1.0. For polymer tokens, per-chain
+    isolation is used (matching monomeric receptor exposure before docking) so a ligand
+    bound at T0 does not artificially bury its own pocket!
+    """
+    n_tok = len(tok_chains)
+    rel_sasa = np.ones(n_tok, dtype=np.float32)
+    if not atoms or n_tok == 0:
+        return rel_sasa
+
+    xyz, _, atom_tok = map_atoms_to_tokens(atoms, tok_chains, tok_res)
+    sphere = _fibonacci_sphere(n_sphere)
+    # Group heavy atoms by polymer chain so each polymer's intrinsic surface exposure is measured
+    chain_atoms: Dict[str, List[int]] = {}
+    for k, a in enumerate(atoms):
+        c = a["chain"]
+        if polymer_chains is None or c in polymer_chains:
+            if a.get("group", "ATOM") == "ATOM":
+                chain_atoms.setdefault(c, []).append(k)
+
+    tok_asa = np.zeros(n_tok, dtype=np.float64)
+    tok_seen = np.zeros(n_tok, dtype=bool)
+
+    for _, idxs in chain_atoms.items():
+        if not idxs:
+            continue
+        arr = np.asarray(idxs, dtype=np.int32)
+        c_xyz = xyz[arr].astype(np.float64)
+        c_rad = np.array(
+            [VDW_RADII.get(atoms[k].get("elem", "C").upper(), 1.70) + probe_radius for k in idxs],
+            dtype=np.float64,
+        )
+        m = len(idxs)
+        # Precompute neighbor pairs within (r_i + r_j)
+        max_r = float(c_rad.max())
+        cut2 = (2.0 * max_r) ** 2
+        for a_i in range(m):
+            pos_i = c_xyz[a_i]
+            r_i = c_rad[a_i]
+            diff = c_xyz - pos_i
+            d2 = np.sum(diff * diff, axis=-1)
+            nbrs = np.where((d2 > 1e-6) & (d2 <= cut2))[0]
+            if nbrs.size == 0:
+                exposed_frac = 1.0
+            else:
+                # Filter strictly by (r_i + r_j)^2
+                r_sum = r_i + c_rad[nbrs]
+                nbrs = nbrs[d2[nbrs] < r_sum * r_sum]
+                if nbrs.size == 0:
+                    exposed_frac = 1.0
+                else:
+                    pts = pos_i[None, :] + r_i * sphere  # [S, 3]
+                    n_xyz = c_xyz[nbrs]                  # [M, 3]
+                    n_r2 = (c_rad[nbrs] ** 2)[None, :]   # [1, M]
+                    pd2 = np.sum((pts[:, None, :] - n_xyz[None, :, :]) ** 2, axis=-1)
+                    occluded = np.any(pd2 < n_r2, axis=-1)
+                    exposed_frac = float(np.mean(~occluded))
+            asa = exposed_frac * 4.0 * math.pi * (r_i * r_i)
+            ti = int(atom_tok[idxs[a_i]])
+            if 0 <= ti < n_tok:
+                tok_asa[ti] += asa
+                tok_seen[ti] = True
+
+    for ti in range(n_tok):
+        if not tok_seen[ti]:
+            continue
+        comp = tok_comps[ti].upper() if tok_comps and ti < len(tok_comps) else "ALA"
+        max_asa = MAX_ASA_TIEN.get(comp, 180.0)
+        rel_sasa[ti] = float(np.clip(tok_asa[ti] / max_asa, 0.0, 1.0))
+    return rel_sasa
+
+
+def compute_msa_conservation(job_path: Path, onto: Dict[str, Any]) -> Dict[str, np.ndarray]:
+    """Compute per-residue Shannon-entropy conservation in [0, 1] from unpairedMsa."""
+    data = json.loads(Path(job_path).read_text())
+    cons_map: Dict[str, np.ndarray] = {}
+    chain_idx = 0
+    for entry in data.get("sequences", []):
+        if "protein" in entry:
+            p = entry["protein"]
+            ids = p["id"] if isinstance(p["id"], list) else [p["id"]]
+            seq = p.get("sequence", "")
+            L = len(seq)
+            msa = p.get("unpairedMsa", "") or ""
+            aligned: List[str] = []
+            if msa:
+                cur: List[str] = []
+                for ln in msa.splitlines():
+                    if ln.startswith(">"):
+                        if cur:
+                            s_clean = "".join(c for c in "".join(cur) if not c.islower())
+                            if len(s_clean) == L:
+                                aligned.append(s_clean)
+                            cur = []
+                        if len(aligned) >= 256:
+                            break
+                    else:
+                        cur.append(ln.strip())
+                if cur and len(aligned) < 256:
+                    s_clean = "".join(c for c in "".join(cur) if not c.islower())
+                    if len(s_clean) == L:
+                        aligned.append(s_clean)
+            if len(aligned) >= 2 and L > 0:
+                cons = np.zeros(L, dtype=np.float32)
+                log20 = math.log(20.0)
+                for pos in range(L):
+                    col = [s[pos] for s in aligned if s[pos] not in ("-", "X", "U", "B", "Z", "O")]
+                    if not col:
+                        continue
+                    cnt = Counter(col)
+                    tot = float(len(col))
+                    ent = -sum((v / tot) * math.log(v / tot) for v in cnt.values())
+                    occ = len(col) / float(len(aligned))
+                    cons[pos] = float(np.clip((1.0 - ent / log20) * occ, 0.0, 1.0))
+            else:
+                cons = np.full(L, 0.5, dtype=np.float32)
+            for _ in ids:
+                sid = seq_asym_id(chain_idx)
+                cons_map[sid] = cons.copy()
+                chain_idx += 1
+        elif "rna" in entry or "dna" in entry:
+            kind = "rna" if "rna" in entry else "dna"
+            ids = entry[kind]["id"]
+            ids = ids if isinstance(ids, list) else [ids]
+            L = len(entry[kind].get("sequence", ""))
+            for _ in ids:
+                sid = seq_asym_id(chain_idx)
+                cons_map[sid] = np.full(L, 0.5, dtype=np.float32)
+                chain_idx += 1
+        elif "ligand" in entry:
+            ids = entry["ligand"]["id"]
+            ids = ids if isinstance(ids, list) else [ids]
+            chain_idx += len(ids)
+    return cons_map
+
+
+def extract_exact2d_pairs(
+    cif_path: Path,
+    tok_chains: Sequence[str],
+    tok_res: Sequence[int],
+    chain_comp: Dict[str, int],
+    cutoff: float = 5.0,
+) -> Set[Tuple[int, int]]:
+    """Extract cross-component contacting token pairs within heavy-atom cutoff (A)."""
+    atoms = parse_cif_atoms(cif_path)
+    xyz, _, atom_tok = map_atoms_to_tokens(atoms, tok_chains, tok_res)
+    tok_comp = np.array([chain_comp.get(c, 0) for c in tok_chains], dtype=np.int32)
+    valid = np.where(atom_tok >= 0)[0]
+    f_idx = valid[tok_comp[atom_tok[valid]] > 0]
+    p_idx = valid[tok_comp[atom_tok[valid]] == 0]
+    if f_idx.size == 0 or p_idx.size == 0:
+        return set()
+    pairs: Set[Tuple[int, int]] = set()
+    c2 = cutoff * cutoff
+    for s0 in range(0, f_idx.size, 512):
+        fc = f_idx[s0 : s0 + 512]
+        d2 = np.sum((xyz[fc, None, :] - xyz[None, p_idx, :]) ** 2, axis=-1)
+        hf, hp = np.where(d2 <= c2)
+        for fi, pi in zip(hf.tolist(), hp.tolist()):
+            ti = int(atom_tok[fc[fi]])
+            tj = int(atom_tok[p_idx[pi]])
+            if ti != tj and abs(ti - tj) > 4:
+                pairs.add((ti, tj) if ti < tj else (tj, ti))
+    return pairs
+
+
+def build_smooth_gaussian_bias(
+    cif_path: Path,
+    tok_chains: Sequence[str],
+    tok_res: Sequence[int],
+    chain_comp: Dict[str, int],
+    peak: float = 3.0,
+    d0: float = 3.0,
+    dmax: float = 8.0,
+    sigma: float = 1.8,
+    drep_max: float = 8.5,
+) -> Tuple[np.ndarray, int, int]:
+    """Smooth gentle +3.0 Gaussian seed bias restricted to AF3 distogram-reachable pairs."""
+    peak = float(np.clip(peak, 0.0, 3.5))
+    n = len(tok_chains)
+    mat = np.zeros((n, n), dtype=np.float32)
+    atoms = parse_cif_atoms(cif_path)
+    xyz, _, atom_tok = map_atoms_to_tokens(atoms, tok_chains, tok_res)
+    rep_xyz = compute_token_rep_xyz(atoms, atom_tok, n)
+    tok_comp = np.array([chain_comp.get(c, 0) for c in tok_chains], dtype=np.int32)
+    valid = np.where(atom_tok >= 0)[0]
+    f_idx = valid[tok_comp[atom_tok[valid]] > 0]
+    p_idx = valid[tok_comp[atom_tok[valid]] == 0]
+    if f_idx.size == 0 or p_idx.size == 0:
+        return mat, 0, 0
+    inv_2sig2 = 1.0 / (2.0 * sigma * sigma)
+    dm2 = dmax * dmax
+    drep2 = drep_max * drep_max
+    for s0 in range(0, f_idx.size, 512):
+        fc = f_idx[s0 : s0 + 512]
+        d2 = np.sum((xyz[fc, None, :] - xyz[None, p_idx, :]) ** 2, axis=-1)
+        hf, hp = np.where(d2 <= dm2)
+        for fi, pi in zip(hf.tolist(), hp.tolist()):
+            ti = int(atom_tok[fc[fi]])
+            tj = int(atom_tok[p_idx[pi]])
+            if tok_comp[ti] == tok_comp[tj] or abs(ti - tj) <= 4:
+                continue
+            ri, rj = rep_xyz[ti], rep_xyz[tj]
+            if not (np.isfinite(ri[0]) and np.isfinite(rj[0])):
+                continue
+            if float(np.sum((ri - rj) ** 2)) > drep2:
+                continue
+            d = math.sqrt(float(d2[fi, pi]))
+            dd = max(0.0, d - d0)
+            w = float(peak * math.exp(-(dd * dd) * inv_2sig2))
+            if w > mat[ti, tj]:
+                mat[ti, tj] = mat[tj, ti] = w
+    idx = np.arange(n)
+    mat[np.abs(idx[:, None] - idx[None, :]) <= 4] = 0.0
+    n_pos = int(np.sum(np.triu(mat, k=1) > 0.0))
+    n_pos_03 = int(np.sum(np.triu(mat, k=1) > 0.3))
+    return mat, n_pos, n_pos_03
+
+
+def write_fp16_matrix(mat: np.ndarray, path: Path) -> Path:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    arr = np.ascontiguousarray(mat, dtype=np.float16)
+    arr.tofile(path)
+    return path
+
+
+def read_fp16_matrix(path: Path, n: int) -> np.ndarray:
+    arr = np.fromfile(Path(path), dtype=np.float16)
+    return arr.reshape((n, n)).astype(np.float32)
+
+
+def contact_jaccard(pa: Set[Tuple[int, int]], pb: Set[Tuple[int, int]]) -> float:
+    if not pa and not pb:
+        return 1.0
+    u = len(pa | pb)
+    return (len(pa & pb) / u) if u > 0 else 1.0
+
+
+def compress_residue_list(residues: Iterable[Tuple[str, int]], gap_merge: int = 1) -> str:
+    """Compress [(chain, res), ...] into compact string e.g. 'A:244-255,743-748'."""
+    by_ch: Dict[str, List[int]] = {}
+    for ch, r in residues:
+        by_ch.setdefault(ch, []).append(int(r))
+    parts: List[str] = []
+    for ch in sorted(by_ch):
+        rs = sorted(set(by_ch[ch]))
+        if not rs:
+            continue
+        spans: List[str] = []
+        s = e = rs[0]
+        for r in rs[1:]:
+            if r <= e + gap_merge:
+                e = r
+            else:
+                spans.append(f"{s}-{e}" if e > s else f"{s}")
+                s = e = r
+        spans.append(f"{s}-{e}" if e > s else f"{s}")
+        parts.append(f"{ch}:{','.join(spans)}")
+    return ";".join(parts)
+
+
+def compress_contact_pairs(
+    pairs: Iterable[Tuple[int, int]],
+    tok_chains: Sequence[str],
+    tok_res: Sequence[int],
+    focal_chains: Sequence[str],
+    max_groups: int = 4,
+) -> List[str]:
+    """Compress cross-interface token pairs into compact strings like ['B:*↔A:244-255']."""
+    fset = set(focal_chains)
+    by_pair_ch: Dict[Tuple[str, str], Tuple[Set[int], Set[int]]] = {}
+    for i, j in pairs:
+        ci, cj = tok_chains[i], tok_chains[j]
+        ri, rj = tok_res[i], tok_res[j]
+        if ci in fset and cj not in fset:
+            key = (ci, cj)
+            f_r, p_r = ri, rj
+        elif cj in fset and ci not in fset:
+            key = (cj, ci)
+            f_r, p_r = rj, ri
+        else:
+            key = (ci, cj) if ci <= cj else (cj, ci)
+            f_r, p_r = (ri, rj) if ci <= cj else (rj, ri)
+        if key not in by_pair_ch:
+            by_pair_ch[key] = (set(), set())
+        by_pair_ch[key][0].add(f_r)
+        by_pair_ch[key][1].add(p_r)
+
+    out: List[str] = []
+    # Sort by partner residue count descending
+    for (fc, pc), (f_rs, p_rs) in sorted(
+        by_pair_ch.items(), key=lambda kv: len(kv[1][1]), reverse=True
+    )[:max_groups]:
+        f_txt = f"{fc}:*" if len(f_rs) > 4 else compress_residue_list([(fc, r) for r in f_rs])
+        p_txt = compress_residue_list([(pc, r) for r in p_rs], gap_merge=2)
+        out.append(f"{f_txt}↔{p_txt}")
+    return out
+
+
+def make_shallow_msa_job(job_path: Path, out_dir: Path, max_seqs: int = 64) -> Path:
+    """Create a shallow-MSA copy of an AF3 JSON job."""
+    data = json.loads(Path(job_path).read_text())
+
+    def trim_a3m(txt: str) -> str:
+        if not txt:
+            return txt
+        lines = txt.splitlines()
+        out, n_seq = [], 0
+        for ln in lines:
+            if ln.startswith(">"):
+                n_seq += 1
+                if n_seq > max_seqs:
+                    break
+            out.append(ln)
+        return "\n".join(out) + ("\n" if out else "")
+
+    for entry in data.get("sequences", []):
+        if "protein" in entry:
+            p = entry["protein"]
+            if p.get("unpairedMsa"):
+                p["unpairedMsa"] = trim_a3m(p["unpairedMsa"])
+            if p.get("pairedMsa"):
+                p["pairedMsa"] = trim_a3m(p["pairedMsa"])
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dst = out_dir / f"{Path(job_path).stem}_msa{max_seqs}.json"
+    dst.write_text(json.dumps(data))
+    return dst

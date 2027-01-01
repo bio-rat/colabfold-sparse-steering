@@ -1,124 +1,85 @@
-# Leak-Free Biological Steering Priors by Modality
+# Symbolic Bio-Selectors & Leak-Free Biological Priors by Modality
 
-When steering a hard individual target, AI agents should synthesize
-**sequence-only** and **pre-structure literature** priors — **never peeking at
-the target crystal/cryo-EM structure or any source citing it**.
-
----
-
-## 1. Antibodies & Nanobodies (Ab–Ag)
-
-**Sequence-only signals (zero PDB knowledge):**
-- **VH / VHH CDR3:** Immediately follows the conserved `Y[YFH]C` motif and ends
-  before `WGxG` (e.g., `Y[YFH]C(.{4,28}?)WG.G`).
-- **VL CDR3:** Immediately follows `Y[YFH]C` and ends before `FGxG`.
-- **CDR1 & CDR2:** Standard IMGT/Chothia loop intervals relative to conserved
-  `Cys23`, `Trp41`, and `Cys104` framework anchors.
-- **Non-paratope framework / constant domains:** Everything outside CDR1/2/3.
-
-**Agent steering recipe:**
-1. Inspect `T0`: Did the antigen stick to the antibody's β-barrel framework or
-   constant domain?
-2. **Repel framework–antigen contacts (`-8.0` to `-10.0`)** so Pairformer cannot
-   cheat by docking against the framework.
-3. **Gently attract CDR1/2/3 (`+2.0` to `+3.0`, `ADAPT_RELEASE=1`)** toward the
-   antigen (or toward a mutagenesis/HDX/alanine-scanning epitope patch if known
-   from prior literature), then peel antigen surface basins to scan epitopes
-   exclusively through the real paratope.
+When steering a hard target, synthesize **sequence-only**, **MSA-conservation**,
+and **pre-structure literature** priors — **never peeking at the target
+structure or any source citing it**. `BioPriorCompiler` compiles all symbolic
+selectors below directly against unsteered `T0` and input sequences.
 
 ---
 
-## 2. Membrane Proteins (GPCRs, Ion Channels, Transporters)
+## 1. Symbolic Selector Quick Reference
 
-**Sequence-only signals:**
-- 7-TM hydrophobic helical spans (Kyte–Doolittle hydropathy window or conserved
-  Class A GPCR motifs like `N-L-x-x-A-D`, `D-R-Y`, `C-W-x-P`, `N-P-x-x-Y`)
-  define the **lipid-buried mid-transmembrane belt**.
-- Soluble binders (nanobodies, antibodies, G-proteins, soluble peptides) cannot
-  bind the hydrophobic mid-membrane lipid belt; they bind **extracellular loops
-  (N-term / ECL1–3)** or the **intracellular cavity (ICL1–3 / TM3–6 tips)**.
-
-**Agent steering recipe:**
-- **Repel (`-10.0`)** soluble binder contacts against the mid-membrane
-  hydrophobic TM belt.
-- **Gently attract (`+2.0` to `+3.0`, `ADAPT_RELEASE=1`)** the binder paratope
-  toward the soluble extracellular or intracellular face (test both faces if
-  unknown from prior pharmacology!).
+| Selector | What It Resolves (Zero Target Leakage) | Typical Primitive |
+| :--- | :--- | :--- |
+| `pocket_of("t0_m1", radius=5.0\|10.0)` | Partner residues within `radius` Å of focal heavy atoms in `t0_m1` (or any registered basin ID) | `exclude` |
+| `cdr("H", "L")` / `framework("H", "L")` | Sequence-only IMGT/Chothia CDR1/2/3 vs. non-CDR framework via `Cys23`, `Trp41`, `Y[YFH]C...WG.G/FG.G` | `attract` / `exclude` |
+| `tm_belt("A")` | Kyte–Doolittle hydropathy transmembrane helical spans (lipid-buried belt) | `exclude` |
+| `soluble_loops("A", "extra"\|"intra")` | Non-TM exposed extracellular or intracellular loops | `attract` |
+| `signal_peptide("A")` | N-terminal hydrophobic cleaved signal peptide (`residues 1..30`) | `exclude` |
+| `low_plddt_tails("A", lt=55)` | Terminal contiguous disordered tails with `T0` `pLDDT < lt` | `exclude` |
+| `cofactor_shell("ZN", radius=8.0)` | Partner residues within `radius` Å of a cofactor chain/CCD (`ZN`, `MG`, `HEM`, `ATP`) in `T0` | `attract` / `exclude` |
+| `motif("A", "H.H.D")` | Regex match on chain sequence (`1`-indexed residues; supports `pad=2`) | `attract` / `exclude` |
+| `conserved_patches("A", top_k=2)` | Top-`k` exposed (`rel_sasa >= 0.25`, `pLDDT >= 65`) patches ranked by `MSA_conservation × concavity` | `attract` |
+| `"A:242-258"` / `"focal"` / `"partner"` | Explicit 1-indexed residue spans or topology roles | `attract` / `exclude` / `distance_band` |
 
 ---
 
-## 3. Enzymes & Small-Molecule Ligands
+## 2. Modality Recipes (`SteerSpec` Patterns)
 
-**Sequence-only & prior enzymology signals:**
-- **Catalytic sites & metal cofactors:** Universal sequence motifs reveal the
-  active site without any crystal structure:
-  - Subclass B1 metallo-β-lactamases: `H-x-H-x-D` + `H` + `C` + `H` coordinating
-    catalytic `Zn²⁺` ions.
-  - Aspartic proteases (pepsin, endothiapepsin, BACE1): paired `D-T-G` catalytic
-    dyad inside the flap cleft.
-  - Kinases / NTPases: Walker A (`G-x-x-x-x-G-K-[TS]`), `HRD`, `DFG` motifs.
-- **Non-physiological decoys:** Unprocessed N-terminal signal peptides
-  (hydrophobic first `15–30` residues) and co-solvent molecules (`DMS`, `GOL`,
-  `EDO`) frequently trap unsteered ligands.
+### Antibodies & Nanobodies (Ab–Ag)
+- **Exclude:** `framework("H", "L")` (`-10.0`) + `pocket_of("t0_m1", radius=5.0)`
+  if `T0` docked the antigen onto the framework or constant domain.
+- **Attract:** `between: ['cdr("H","L")', 'conserved_patches("A", top_k=2)']`
+  (or mutagenesis/HDX epitope span `"A:135-160"`, `peak: 2.5, surface_only: true`).
+- **Guided peel:** Pass the `exclude: [framework("H","L")]` spec to
+  `steer_af3.py auto --spec ab_base.yaml` to peel epitopes strictly through the
+  real paratope.
 
-**Agent steering recipes:**
-- **Active-site inhibitor stuck at a decoy (`T0` missed the catalytic cleft):**
-  Gently attract ligand toward the catalytic motif / cofactor ions (`+2.5` to
-  `+3.5`, `ADAPT_RELEASE=1`) + repel cleaved signal peptide (`-10.0`) and `T0`'s
-  decoy pocket (`-10.0`).
-- **Allosteric / non-orthosteric binder suffering "orthostery burnout":**
-  Automatically take all residues within **`10.0 Å`** of `T0`'s orthosteric
-  ligand pose and apply **Sustained Exclusion** (`-10.0`, `ADAPT_RELEASE=0`) —
-  widening to `10 Å` stops lateral sliding inside the ATP/thalidomide cleft.
-  *(Note: For covalent probes at flat exposed cysteines, non-covalent AF3
-  weights may still prefer alternate hydrophobic cavities even after escaping
-  the orthosteric site.)*
+### Membrane Proteins (GPCRs, Ion Channels, Transporters)
+- **Exclude:** `tm_belt("A")` (`-10.0`) so soluble binders cannot stick to the
+  hydrophobic lipid belt.
+- **Branch hypotheses:** When pharmacology does not specify extracellular vs.
+  intracellular face, test both cleanly in one round:
+  ```yaml
+  exclude: [{select: 'tm_belt("A")'}]
+  hypotheses:
+    - id: H1_ecl
+      attract: [{between: ["focal", 'soluble_loops("A", "extra")'], peak: 2.5}]
+    - id: H2_icl
+      attract: [{between: ["focal", 'soluble_loops("A", "intra")'], peak: 2.5}]
+  ```
 
----
+### Enzymes & Small-Molecule Ligands
+- **Active-site rescue (`T0` trapped on signal peptide or decoy):**
+  `exclude: [signal_peptide("A"), pocket_of("t0_m1", radius=5.0)]` +
+  `attract: [{between: ["focal", 'cofactor_shell("ZN", radius=8.0)'], peak: 2.8}]`
+  (or `motif("A", "H.H.D")`, `motif("A", "DTG")`, Walker A `motif("A", "G....GK[TS]")`).
+- **Allosteric escape ("orthostery burnout"):**
+  `exclude: [{select: 'pocket_of("t0_m1", radius=10.0)', weight: -10.0, sustained: true}]`
+  (widening to `10.0 Å` stops lateral sliding inside deep ATP/cofactor clefts).
 
-## 4. Protein – RNA / DNA Complexes
+### Protein–RNA / DNA Complexes
+- **Attract** nucleic acid (`focal`) toward sequence motifs (e.g., `[KR]FRD[ILV]`,
+  RRM `RNP1/RNP2`, basic patches) at `peak: 2.8`, while **excluding** catalytic
+  pockets if `T0` mis-docked RNA into an enzyme cleft.
 
-**Sequence-only & prior molecular-biology signals:**
-- Conserved nucleic-acid-binding motifs often sit on a distinct face opposite an
-  enzyme's catalytic pocket (e.g., picornavirus 3C protease **`[KR]FRD[ILV]`**
-  RNA-binding motif opposite its `His–Glu–Cys` catalytic triad; RRM `RNP1/RNP2`;
-  basic Arg/Lys electrostatic patches).
+### Homomers, Heteromers & Viral–Host PPIs
+- **Exclude** `low_plddt_tails("A", lt=55)` + `pocket_of("t0_m1", radius=5.0)`.
+- **Attract** `conserved_patches("A", top_k=2)` or functional loops from prior
+  mutagenesis, or use `distance_band` for XL-MS / HDX restraints (`d_max: 15.0`).
+- If `why.code == "RIGID_MSA_LOCK"`, set `msa_max_seqs: 64` (or `32`).
 
-**Agent steering recipe:**
-- **Gently attract (`+2.5` to `+3.5`, `ADAPT_RELEASE=1`)** the nucleic acid
-  toward the conserved binding motif / basic patch, while **repelling (`-8.0`)**
-  the catalytic active site if `T0` docked RNA into the wrong cleft.
-
----
-
-## 5. Homomers, Heteromers & Viral–Host PPIs
-
-**Sequence, MSA & prior mutagenesis signals:**
-- **MSA evolutionary conservation:** Surface-exposed residues with high
-  conservation in the input MSA strongly enrich true biological PPI interfaces.
-- **Disordered tails:** Regions with low `T0` `pLDDT` (`< 60`) often form
-  spurious sticky contacts in unsteered predictions.
-- **Prior mutagenesis / functional biology:** E.g., viral inhibitors of host
-  enzymes (like EBV BORF2 inhibiting human APOBEC3A) bind directly over the
-  host enzyme's known catalytic active-site loops (`Loop 1/3/7`) rather than its
-  inert C-terminal backside.
-
-**Agent steering recipe:**
-1. **Repel (`-8.0`)** disordered terminal tails (`pLDDT < 60`) and `T0`'s
-   low-confidence decoy interface.
-2. **Gently attract (`+2.0` to `+3.0`, `ADAPT_RELEASE=1`)** known functional
-   loops or conserved exposed hydrophobic/aromatic patches, then confirm the top
-   clash-free basin with **3-seed self-refinement**.
+### Conformational / Hinge Switching
+- Use `conformation: {dial: 0.6, domains: ["A:1-140", "A:141-290"], latch_exclude: -8.0}`
+  (or omit `domains` for automatic Pass-0 Fiedler spectral hinge bisection).
 
 ---
 
-## 6. Anti-Leakage Audit Checklist (Mandatory for Benchmarks)
+## 3. Anti-Leakage Audit Checklist (Mandatory for Benchmarks)
 
-Before running a biology-guided steering job on any benchmark target:
 1. Verify **zero** queries, files, or citations mention the target's PDB ID or
-   blind challenge ID (e.g., CASP target ID).
+   blind challenge ID.
 2. Verify **zero** ground-truth coordinates or crystal contacts were read.
-3. Log the exact sequence-derived motif and/or pre-existing literature citation
-   used to build the bias matrix alongside the output directory.
-4. Freeze blind `M1` and `B5` selections **before** computing ground-truth
-   metrics.
+3. Record exact sequence motifs and pre-existing citations in `SteerSpec.provenance`.
+4. Freeze blind `M1` and `B5` selections (`steer_af3.py rank`) before computing
+   ground-truth metrics.

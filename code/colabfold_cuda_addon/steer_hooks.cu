@@ -1,6 +1,6 @@
 // Training-free conformational & small-molecule alt-pose steering hooks
 // + GENIE matched-popcount random-mask control + KITE per-query omitted-mass audit.
-// Compiled into colabfold-cuda via `bash build.sh af3` (see INSTALL_CUDA.md).
+// Compiled as standalone side .cu via scripts/fast_cu_relink.py (0 spills, 0 C751x).
 #include "steer_hooks.h"
 
 #include <cuda_bf16.h>
@@ -12,6 +12,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -37,6 +38,9 @@ struct SteerCfg {
   float plTemp = 1.0f;        // > 1.0 divides protein <-> ligand bias by plTemp
   float plDrop = 0.0f;        // (0, 1) patch dropout prob on protein <-> ligand
   float plDropPen = 12.0f;    // natural-log penalty for dropped patches
+  float ppDrop = 0.0f;        // (0, 1) cross-component patch dropout prob on PP trunk
+  float ppDropPen = 12.0f;    // natural-log penalty for dropped PP patches
+  std::string compSpec;       // AF3_STEER_COMP_SPEC: semicolon-separated rigid chain groups (e.g. "A,B;C,D")
   int dropPerBlock = 0;       // 0 = consistent across 24 diff blocks per seed; 1 = per-block
   int patchSize = 16;         // contiguous protein residues per dropout patch
   float plTopSuppress = 0.0f; // (0, 1) auto top-bias protein residue fraction in diff TCACHE
@@ -103,6 +107,42 @@ struct SteerCfg {
   float funnelK = 0.5f;
   float funnelTol = 5.0f;
 
+  // Pre-diffusion pair suppression & distogram branching knobs (all default OFF -> 100% bit-exact parity)
+  float pairSuppressAlpha = -999.0f; // >= -10.0: multiply decoy-patch t.pair channels by alpha in afterPass
+  int pairSuppressMinPass = 1;
+  int pairSuppressMaxPass = 100;
+  int distoBranch = 0;               // 1: Pass-2 DistogramHead auto-masking of decoy patch
+  float distoThr = 0.18f;
+  int distoTopK = 28;
+  int distoLog = 0;                  // 1: log Pass-1 vs lastPass DistogramHead decoy/alt probabilities
+  float coordLlComR = 5.2f;          // <= 0: skip COM repulsion, rely on atom-level COORD_LL
+  bool coordVdwRExplicit = false;
+  int opmMaxPass = -1;               // -1 = all passes (Wave 2 default)
+  int hingeGuard = 1;                // 0 = disable intra-domain guard in auto_hinge
+  bool chiralLoExplicit = false;
+  bool trunkMaxPassExplicit = false;
+  bool trunkBlksExplicit = false;
+  std::string ppInertResSpec;        // AF3_STEER_PP_INERT_RES (e.g. CH1/CL constant domains)
+
+  // Tier-2 Direct 2D Pair-Attention Bias (all default OFF -> 100% bit-exact parity)
+  std::string bias2dBin;             // AF3_STEER_BIAS2D_BIN: raw row-major [N, N] IEEE FP16
+  float bias2dScale = 1.0f;          // AF3_STEER_BIAS2D_SCALE
+  int bias2dPassLo = 0;              // AF3_STEER_BIAS2D_PASS (lo:hi, default 0:2)
+  int bias2dPassHi = 2;
+  int bias2dPassHiOrig = 2;
+  int bias2dDiff = 0;                // AF3_STEER_BIAS2D_DIFF (0/1, default 0)
+
+  // Adaptive Closed-Loop Release-on-Crossing / Plateau Thermostat (100% OFF unless enabled)
+  int adaptRelease = 0;              // AF3_STEER_ADAPT_RELEASE (default 0)
+  std::string adaptMode;             // AF3_STEER_ADAPT_MODE ("universal", "plateau", or threshold)
+  float adaptSeedThresh = 0.45f;     // AF3_STEER_ADAPT_SEED_THRESH (default 0.45)
+  float adaptFenceMax = 0.15f;       // AF3_STEER_ADAPT_FENCE_MAX (default 0.15)
+  int adaptMinPass = 0;              // AF3_STEER_ADAPT_MIN_PASS (default 0)
+  int adaptScout = 0;                // AF3_STEER_ADAPT_SCOUT (default 0)
+  int adaptRevertSnap = 0;           // AF3_STEER_ADAPT_REVERT_SNAP (default 0)
+  int adaptCapPairs = 0;             // AF3_STEER_ADAPT_CAP_PAIRS (0 = auto 5*min_side_tokens)
+  std::string diagJson;              // AF3_STEER_DIAG_JSON: path to emit thermostat_trace.json
+
   std::string maskResSpec;
   std::string attractResSpec;
   std::string ppResSpec;
@@ -157,6 +197,9 @@ static const SteerCfg& cfg() {
     if (const char* s = getenv("AF3_STEER_PL_DROP")) g_cfg.plDrop = (float)atof(s);
     if (const char* s = getenv("AF3_STEER_PL_DROP_PEN")) g_cfg.plDropPen = (float)atof(s);
     else if (g_cfg.repel > 0.0f) g_cfg.plDropPen = g_cfg.repel;
+    if (const char* s = getenv("AF3_STEER_PP_DROP")) g_cfg.ppDrop = (float)atof(s);
+    if (const char* s = getenv("AF3_STEER_PP_DROP_PEN")) g_cfg.ppDropPen = (float)atof(s);
+    if (const char* s = getenv("AF3_STEER_COMP_SPEC")) g_cfg.compSpec = s;
     if (const char* s = getenv("AF3_STEER_DROP_PER_BLOCK")) g_cfg.dropPerBlock = atoi(s);
     if (const char* s = getenv("AF3_STEER_PATCH_SIZE")) g_cfg.patchSize = std::max(1, atoi(s));
     if (const char* s = getenv("AF3_STEER_PL_TOP_SUPPRESS")) g_cfg.plTopSuppress = (float)atof(s);
@@ -180,7 +223,7 @@ static const SteerCfg& cfg() {
     if (const char* s = getenv("AF3_STEER_SDEDIT_STOP")) g_cfg.sdeditStop = std::max(1, atoi(s));
     if (const char* s = getenv("AF3_STEER_CHIRAL_FIX")) { g_cfg.chiralFix = atoi(s); g_cfg.chiralExplicit = true; }
     if (const char* s = getenv("AF3_STEER_CHIRAL_ETA")) g_cfg.chiralEta = (float)atof(s);
-    if (const char* s = getenv("AF3_STEER_CHIRAL_LO")) g_cfg.chiralLo = (float)atof(s);
+    if (const char* s = getenv("AF3_STEER_CHIRAL_LO")) { g_cfg.chiralLo = (float)atof(s); g_cfg.chiralLoExplicit = true; }
     if (const char* s = getenv("AF3_STEER_CHIRAL_HI")) g_cfg.chiralHi = (float)atof(s);
     if (const char* s = getenv("AF3_STEER_CHIRAL_MAXDISP")) g_cfg.chiralMaxDisp = (float)atof(s);
     if (const char* s = getenv("AF3_STEER_ATOM_TP")) g_cfg.atomTp = atoi(s);
@@ -191,10 +234,10 @@ static const SteerCfg& cfg() {
     // Wave 2 / v2-Final env vars
     if (const char* s = getenv("AF3_STEER_UNTIL_SIGMA")) { g_cfg.untilSigma = (float)atof(s); g_cfg.untilSigmaExplicit = true; }
     if (const char* s = getenv("AF3_STEER_MID_SIGMA")) g_cfg.midSigma = (float)atof(s);
-    if (const char* s = getenv("AF3_STEER_TRUNK_MAXPASS")) g_cfg.trunkMaxPass = atoi(s);
+    if (const char* s = getenv("AF3_STEER_TRUNK_MAXPASS")) { g_cfg.trunkMaxPass = atoi(s); g_cfg.trunkMaxPassExplicit = true; }
     if (const char* s = getenv("AF3_STEER_TRUNK_BLKS")) {
       int lo = 4, hi = 42;
-      if (sscanf(s, "%d:%d", &lo, &hi) == 2 && hi > lo) { g_cfg.trunkBlkLo = lo; g_cfg.trunkBlkHi = hi; }
+      if (sscanf(s, "%d:%d", &lo, &hi) == 2 && hi > lo) { g_cfg.trunkBlkLo = lo; g_cfg.trunkBlkHi = hi; g_cfg.trunkBlksExplicit = true; }
     }
     if (const char* s = getenv("AF3_STEER_SKIP_DIFF_B0")) g_cfg.skipDiffB0 = atoi(s);
     if (const char* s = getenv("AF3_STEER_SKIP_DIFF_B78")) g_cfg.skipDiffB78 = atoi(s);
@@ -206,7 +249,8 @@ static const SteerCfg& cfg() {
     if (const char* s = getenv("AF3_STEER_COORD_LL_R")) g_cfg.coordLlR = (float)atof(s);
     if (const char* s = getenv("AF3_STEER_COORD_VDW")) g_cfg.coordVdw = atoi(s);
     if (const char* s = getenv("AF3_STEER_COORD_VDW_K")) g_cfg.coordVdwK = (float)atof(s);
-    if (const char* s = getenv("AF3_STEER_COORD_VDW_R")) g_cfg.coordVdwR = (float)atof(s);
+    if (const char* s = getenv("AF3_STEER_COORD_VDW_R")) { g_cfg.coordVdwR = (float)atof(s); g_cfg.coordVdwRExplicit = true; }
+    if (const char* s = getenv("AF3_STEER_COORD_LL_COM_R")) g_cfg.coordLlComR = (float)atof(s);
     if (const char* s = getenv("AF3_STEER_COORD_EXCL")) {
       float ex = 0, ey = 0, ez = 0, er = 0;
       if (sscanf(s, "%f,%f,%f,%f", &ex, &ey, &ez, &er) == 4 && er > 0.0f) {
@@ -233,13 +277,45 @@ static const SteerCfg& cfg() {
     if (const char* s = getenv("AF3_STEER_FUNNEL_REF")) g_cfg.funnelRef = s;
     if (const char* s = getenv("AF3_STEER_FUNNEL_ANCHOR")) g_cfg.funnelAnchorSpec = s;
     if (const char* s = getenv("AF3_STEER_FUNNEL_MOBILE")) g_cfg.funnelMobileSpec = s;
+
+    // Pre-diffusion pair suppression, 2D pair bias, and adaptive thermostat env vars
+    if (const char* s = getenv("AF3_STEER_PAIR_SUPPRESS")) g_cfg.pairSuppressAlpha = (float)atof(s);
+    if (const char* s = getenv("AF3_STEER_PAIR_SUPPRESS_PASS")) {
+      int lo = 1, hi = 100;
+      if (sscanf(s, "%d:%d", &lo, &hi) == 2) { g_cfg.pairSuppressMinPass = lo; g_cfg.pairSuppressMaxPass = hi; }
+    }
+    if (const char* s = getenv("AF3_STEER_DISTO_BRANCH")) g_cfg.distoBranch = atoi(s);
+    if (const char* s = getenv("AF3_STEER_DISTO_THR")) g_cfg.distoThr = (float)atof(s);
+    if (const char* s = getenv("AF3_STEER_DISTO_TOPK")) g_cfg.distoTopK = std::max(1, atoi(s));
+    if (const char* s = getenv("AF3_STEER_DISTO_LOG")) g_cfg.distoLog = atoi(s);
+    if (const char* s = getenv("AF3_STEER_OPM_MAXPASS")) g_cfg.opmMaxPass = atoi(s);
+    if (const char* s = getenv("AF3_STEER_HINGE_GUARD")) g_cfg.hingeGuard = atoi(s);
+    if (const char* s = getenv("AF3_STEER_PP_INERT_RES")) g_cfg.ppInertResSpec = s;
+    if (const char* s = getenv("AF3_STEER_BIAS2D_BIN")) g_cfg.bias2dBin = s;
+    if (const char* s = getenv("AF3_STEER_BIAS2D_SCALE")) g_cfg.bias2dScale = (float)atof(s);
+    if (const char* s = getenv("AF3_STEER_BIAS2D_PASS")) {
+      int lo = 0, hi = 2;
+      if (sscanf(s, "%d:%d", &lo, &hi) == 2 && hi >= lo) { g_cfg.bias2dPassLo = lo; g_cfg.bias2dPassHi = hi; }
+    }
+    g_cfg.bias2dPassHiOrig = g_cfg.bias2dPassHi;
+    if (const char* s = getenv("AF3_STEER_BIAS2D_DIFF")) g_cfg.bias2dDiff = atoi(s);
+    if (const char* s = getenv("AF3_STEER_ADAPT_RELEASE")) g_cfg.adaptRelease = atoi(s);
+    if (const char* s = getenv("AF3_STEER_ADAPT_MODE")) g_cfg.adaptMode = s;
+    if (const char* s = getenv("AF3_STEER_ADAPT_SEED_THRESH")) g_cfg.adaptSeedThresh = (float)atof(s);
+    if (const char* s = getenv("AF3_STEER_ADAPT_FENCE_MAX")) g_cfg.adaptFenceMax = (float)atof(s);
+    if (const char* s = getenv("AF3_STEER_ADAPT_MIN_PASS")) g_cfg.adaptMinPass = atoi(s);
+    if (const char* s = getenv("AF3_STEER_ADAPT_SCOUT")) g_cfg.adaptScout = atoi(s);
+    if (const char* s = getenv("AF3_STEER_ADAPT_REVERT_SNAP")) g_cfg.adaptRevertSnap = atoi(s);
+    if (const char* s = getenv("AF3_STEER_ADAPT_CAP_PAIRS")) g_cfg.adaptCapPairs = std::max(0, atoi(s));
+    if (const char* s = getenv("AF3_STEER_DIAG_JSON")) g_cfg.diagJson = s;
+    if (g_cfg.chiralFix && !g_cfg.chiralLoExplicit) g_cfg.chiralLo = 0.02f;
   }
   return g_cfg;
 }
 
 static bool hasAnyPlOpTrunk(const SteerCfg& c) {
   const float t = (c.trunkPlTemp > 0.0f) ? c.trunkPlTemp : c.plTemp;
-  return (!c.maskResSpec.empty() && c.repel != 0.0f) ||
+  return ((!c.maskResSpec.empty() || c.distoBranch != 0) && c.repel != 0.0f) ||
          (!c.attractResSpec.empty() && c.attract != 0.0f) ||
          (fabsf(t - 1.0f) > 1e-5f) ||
          (c.plDrop > 0.0f) ||
@@ -248,7 +324,7 @@ static bool hasAnyPlOpTrunk(const SteerCfg& c) {
 
 static bool hasAnyPlOpDiff(const SteerCfg& c) {
   const float t = (c.diffPlTemp > 0.0f) ? c.diffPlTemp : c.plTemp;
-  return (!c.maskResSpec.empty() && c.repel != 0.0f) ||
+  return ((!c.maskResSpec.empty() || c.distoBranch != 0) && c.repel != 0.0f) ||
          (!c.attractResSpec.empty() && c.attract != 0.0f) ||
          (fabsf(t - 1.0f) > 1e-5f) ||
          (c.plDrop > 0.0f) ||
@@ -262,7 +338,10 @@ static bool hasAnyPlOp(const SteerCfg& c) {
 static bool hasAnyPpOp(const SteerCfg& c) {
   return (fabsf(c.ppTemp - 1.0f) > 1e-5f) ||
          (!c.ppResSpec.empty() && c.ppRepel != 0.0f) ||
-         (c.ppTopSuppress > 0.0f);
+         (!c.ppResSpec.empty() && !c.attractResSpec.empty() && c.attract != 0.0f && c.ligAsymSpec == "NONE") ||
+         (c.ppTopSuppress > 0.0f) ||
+         (c.ppDrop > 0.0f) ||
+         !c.ppInertResSpec.empty();
 }
 
 static bool hasAnyLlOp(const SteerCfg& c) {
@@ -297,10 +376,13 @@ struct SteerState {
   uint64_t foldSeed = 0;
   uint64_t batchSeed = 0;
   int passIdx = 0;
+  bool suppressTrunk = false;
+  bool suppressDiff = false;
   int nMasked = 0;
   int nAttract = 0;
   int nPpRes = 0;
   int nPpResB = 0;
+  int nPpInert = 0;
   int nLigand = 0;
   int nAnyLigand = 0;
   int nProt = 0;
@@ -310,12 +392,16 @@ struct SteerState {
   std::vector<int> hAsym;
   std::vector<int> hResIdx;
   std::vector<int> hResPos;     // asym * 65536 + resIdx (same-chain |pos_i - pos_j| == |res_i - res_j|)
+  std::vector<int> hCompId;     // rigid subunit component ID per token (from AF3_STEER_COMP_SPEC)
 
   uint8_t* dRole = nullptr;
   int* dResPos = nullptr;
+  int* dCompId = nullptr;
   int dRoleCap = 0;
 
   int* dPassIdx = nullptr;
+  int* dHasPpResB = nullptr;
+  int* dBias2dPassHi = nullptr;
 
   half* dCleanBiasHalf = nullptr;
   size_t dCleanBiasCap = 0;
@@ -330,6 +416,57 @@ struct SteerState {
   uint8_t* dIntraGuard = nullptr;
   size_t dIntraGuardCap = 0;
   bool hasIntraGuard = false;
+
+  // Direct 2D Pair-Attention Bias [N, N] FP16 (allocated/copied ONCE in steer_init_fold)
+  half* dPairBias2D = nullptr;
+  size_t dPairBias2DCap = 0;
+  bool hasPairBias2D = false;
+  std::vector<float> hBias2D;
+  std::vector<size_t> posIdx;
+  std::vector<float> posW;
+  double posWSum = 0.0;
+  int adaptEffCap = 0;
+  std::vector<size_t> negIdx;
+  std::vector<uint8_t> negMask;
+  bool adaptReleased = false;
+  int adaptReleasePass = -1;
+  bool adaptStopNow = false;
+  bool adaptAborted = false;
+  int adaptRevertAction = 0;
+  float adaptReleaseMSeed = 0.0f;
+  std::vector<float> adaptMSeedHist;
+  std::vector<float> adaptMSeedBarHist;
+  std::vector<float> adaptDpHist;
+  std::vector<float> adaptPrevCp;
+
+  // Lightweight host-RAM thermostat telemetry (emitted via AF3_STEER_DIAG_JSON)
+  struct DiagPassRec {
+    int pass = 0;
+    char stage = 'A';
+    int clean = 0;
+    float mwCap = 0.0f;
+    float mwRaw = 0.0f;
+    float mwBar = 0.0f;
+    float mNegMean = 0.0f;
+    float mNegMax = 0.0f;
+    float mAltMax = 0.0f;
+  };
+  struct DiagPairRec {
+    int i = 0;
+    int j = 0;
+    int asymI = 1;
+    int resI = 1;
+    int asymJ = 1;
+    int resJ = 1;
+    float p = 0.0f;
+    float b = 0.0f;
+  };
+  std::vector<DiagPassRec> diagPasses;
+  std::vector<DiagPairRec> diagKf0;
+  std::vector<DiagPairRec> diagKfPStar;
+  std::vector<DiagPairRec> diagKfRStop;
+  std::string diagStopReason;
+  bool diagWritten = false;
 
   // Rank #4A: Clean enc.tp backup for SDEdit / anneal restore
   float* dCleanTp = nullptr;
@@ -352,7 +489,7 @@ struct SteerState {
   int chiralActiveCount = 0;
   int chiralAtoms = 0;
   float lastChiralTHat = 1e9f;
-  bool chiralReflected = false;
+  uint8_t chiralReflectMask = 0;
 
   // Wave 2: Atom-level state for coord guidance, auto-sched, and funnel probe
   int atomCount = 0;
@@ -361,6 +498,10 @@ struct SteerState {
   int* dLigHeavy = nullptr;
   int* dLigHeavyAsym = nullptr;
   int nLigHeavy = 0;
+  int* dPpiMobHeavy = nullptr;
+  int nPpiMobHeavy = 0;
+  int* dPpiAncHeavy = nullptr;
+  int nPpiAncHeavy = 0;
   int* dSteeredAtoms = nullptr;
   int nSteeredAtoms = 0;
   int* dLigChainOff = nullptr;
@@ -952,18 +1093,28 @@ __global__ void __launch_bounds__(256) steerTrunkBiasK(
     const uint8_t* __restrict__ role,
     const int* __restrict__ resPos,
     const int* __restrict__ dPassIdx,
+    const int* __restrict__ dHasPpResB,
     const float* __restrict__ headScale,
     const uint8_t* __restrict__ intraGuard,
-    int heads, int n, int stride, int biasIsTrans,
+    int heads, int n, int stride, int biasIsTrans, int maxPass,
     int plActive, float repelLog2, float attractLog2, float invTemp,
     float dropProb, float dropPenLog2, int patchSize,
     int llActive, float llInvTemp, float llRepelLog2,
     int ppActive, float ppInvTemp, float ppRepelLog2,
-    int ppMinSep, int ppXor, int ppApplyGlobalTemp, int hasPpResB, int ppSameChainOnly,
-    uint32_t seedHash, uint32_t blockHash) {
+    int ppMinSep, int ppXor, int ppApplyGlobalTemp, int ppSameChainOnly,
+    const int* __restrict__ compId, int hasCompSpec, float ppDropProb, float ppDropPenLog2, int ppDropPerBlock,
+    uint32_t seedHash, uint32_t blockHash,
+    const half* __restrict__ dPairBias2D, float bias2dScale, int bias2dPassLo, int bias2dPassHi,
+    const int* __restrict__ dBias2dPassHi) {
+  const int curPass = dPassIdx ? (*dPassIdx) : 0;
+  const bool baseActive = (maxPass < 0) || (curPass <= maxPass);
+  const int effBias2dPassHi = dBias2dPassHi ? (*dBias2dPassHi) : bias2dPassHi;
+  const bool b2dActive = (dPairBias2D != nullptr) && (curPass >= bias2dPassLo) && (curPass <= effBias2dPassHi);
+  if (!baseActive && !b2dActive) return;
   const size_t total = (size_t)heads * (size_t)n * (size_t)n;
   const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= total) return;
+  const int hasPpResB = dHasPpResB ? (*dHasPpResB) : 0;
 
   const int c = (int)(idx % (size_t)n);
   const size_t tmp = idx / (size_t)n;
@@ -972,91 +1123,139 @@ __global__ void __launch_bounds__(256) steerTrunkBiasK(
 
   const int qi = biasIsTrans ? c : r;
   const int kj = biasIsTrans ? r : c;
-  const uint8_t ri = role[qi];
-  const uint8_t rj = role[kj];
-  const uint8_t riBase = ri & 3u;
-  const uint8_t rjBase = rj & 3u;
 
-  const bool iAnyLig = (ri & 16u) != 0u;
-  const bool jAnyLig = (rj & 16u) != 0u;
-  const bool iLig = (riBase == 2u);
-  const bool jLig = (rjBase == 2u);
+  if (baseActive) do {
+    const uint8_t ri = role[qi];
+    const uint8_t rj = role[kj];
+    const uint8_t riBase = ri & 3u;
+    const uint8_t rjBase = rj & 3u;
 
-  if (iAnyLig != jAnyLig) {
-    if (!plActive || (!iLig && !jLig)) return;
-    const size_t off = ((size_t)h * (size_t)n + (size_t)r) * (size_t)stride + (size_t)c;
-    float v = __half2float(bias[off]);
-    if (!isfinite(v)) return;
+    const bool iAnyLig = (ri & 16u) != 0u;
+    const bool jAnyLig = (rj & 16u) != 0u;
+    const bool iLig = (riBase == 2u);
+    const bool jLig = (rjBase == 2u);
 
-    const float effInvTemp = headScale ? headScale[h] : invTemp;
-    if (effInvTemp != 1.0f) v *= effInvTemp;
+    if (iAnyLig != jAnyLig) {
+      if (!plActive || (!iLig && !jLig)) break;
+      const size_t off = ((size_t)h * (size_t)n + (size_t)r) * (size_t)stride + (size_t)c;
+      float v = __half2float(bias[off]);
+      if (!isfinite(v)) break;
 
-    const uint8_t protRole = iLig ? rjBase : riBase;
-    if (protRole == 1u && repelLog2 != 0.0f) v -= repelLog2;
-    else if (protRole == 3u && attractLog2 != 0.0f) v += attractLog2;
+      const float effInvTemp = headScale ? headScale[h] : invTemp;
+      if (effInvTemp != 1.0f) v *= effInvTemp;
 
-    if (dropProb > 0.0f) {
-      const int protTok = iLig ? kj : qi;
-      const int patch = protTok / patchSize;
-      const uint32_t passU = dPassIdx ? (uint32_t)(*dPassIdx) : 0u;
-      const uint32_t hh = mix32(seedHash ^ (passU * 0x9e3779b1u) ^ blockHash ^
-                                ((uint32_t)h * 0x85ebca6bu) ^ ((uint32_t)patch * 0xc2b2ae35u));
-      const float u = (float)(hh >> 8) * (1.0f / 16777216.0f);
-      if (u < dropProb) v -= dropPenLog2;
+      const uint8_t protRole = iLig ? rjBase : riBase;
+      if (protRole == 1u && repelLog2 != 0.0f) v -= repelLog2;
+      else if (protRole == 3u && attractLog2 != 0.0f) v += attractLog2;
+
+      if (dropProb > 0.0f) {
+        const int protTok = iLig ? kj : qi;
+        const int patch = protTok / patchSize;
+        const uint32_t passU = (uint32_t)curPass;
+        const uint32_t hh = mix32(seedHash ^ (passU * 0x9e3779b1u) ^ blockHash ^
+                                  ((uint32_t)h * 0x85ebca6bu) ^ ((uint32_t)patch * 0xc2b2ae35u));
+        const float u = (float)(hh >> 8) * (1.0f / 16777216.0f);
+        if (u < dropProb) v -= dropPenLog2;
+      }
+
+      if (v < -kClampBiasLog2) v = -kClampBiasLog2;
+      if (v >  kClampBiasLog2) v =  kClampBiasLog2;
+      bias[off] = __float2half(v);
+      break;
     }
 
-    if (v < -kClampBiasLog2) v = -kClampBiasLog2;
-    if (v >  kClampBiasLog2) v =  kClampBiasLog2;
-    bias[off] = __float2half(v);
-    return;
-  }
-
-  if (iAnyLig) {
-    if (!llActive || (!iLig && !jLig)) return;
-    if ((resPos[qi] >> 16) == (resPos[kj] >> 16)) return;
-    const size_t off = ((size_t)h * (size_t)n + (size_t)r) * (size_t)stride + (size_t)c;
-    float v = __half2float(bias[off]);
-    if (!isfinite(v)) return;
-    if (llInvTemp != 1.0f) v *= llInvTemp;
-    if (llRepelLog2 != 0.0f) v -= llRepelLog2;
-    if (v < -kClampBiasLog2) v = -kClampBiasLog2;
-    if (v >  kClampBiasLog2) v =  kClampBiasLog2;
-    bias[off] = __float2half(v);
-    return;
-  }
-
-  if (ppActive) {
-    const bool sameChain = ((resPos[qi] >> 16) == (resPos[kj] >> 16));
-    if (ppSameChainOnly && !sameChain) return;
-    const int sep = resPos[qi] - resPos[kj];
-    const int absSep = sep < 0 ? -sep : sep;
-    if (absSep < ppMinSep) return; // keep 100% of local secondary-structure contacts untouched!
-    if (sameChain) {
-      if (intraGuard && intraGuard[(size_t)qi * (size_t)n + (size_t)kj] != 0u) return;
-      if (!intraGuard && ppMinSep >= 32 && absSep < 64 && ppApplyGlobalTemp != 0 && !hasPpResB) return;
+    if (iAnyLig) {
+      if (!llActive || (!iLig && !jLig)) break;
+      if ((resPos[qi] >> 16) == (resPos[kj] >> 16)) break;
+      const size_t off = ((size_t)h * (size_t)n + (size_t)r) * (size_t)stride + (size_t)c;
+      float v = __half2float(bias[off]);
+      if (!isfinite(v)) break;
+      if (llInvTemp != 1.0f) v *= llInvTemp;
+      if (llRepelLog2 != 0.0f) v -= llRepelLog2;
+      if (v < -kClampBiasLog2) v = -kClampBiasLog2;
+      if (v >  kClampBiasLog2) v =  kClampBiasLog2;
+      bias[off] = __float2half(v);
+      break;
     }
 
-    const bool iPp = (ri & 4u) != 0u;
-    const bool jPp = (rj & 4u) != 0u;
-    const bool hitXor = ppXor ? (iPp != jPp) : (iPp || jPp);
-    const bool hitPpRes = hasPpResB
-        ? ((iPp && ((rj & 8u) != 0u)) || (jPp && ((ri & 8u) != 0u)))
-        : hitXor;
-    const float effPpInvTemp = (!plActive && headScale) ? headScale[h] : ppInvTemp;
-    const bool doTemp = (effPpInvTemp != 1.0f) && (hasPpResB
-        ? (ppApplyGlobalTemp == 2 || (ppApplyGlobalTemp == 1 ? hitXor : hitPpRes))
-        : (ppApplyGlobalTemp != 0 || hitPpRes));
-    const bool doRepel = (ppRepelLog2 != 0.0f) && hitPpRes;
-    if (!doTemp && !doRepel) return;
+    if (ppActive) {
+      const bool sameChain = ((resPos[qi] >> 16) == (resPos[kj] >> 16));
+      const bool sameComp = compId ? (compId[qi] == compId[kj]) : sameChain;
+      if (hasCompSpec && sameComp) break; // 100% rigid-subunit protection (VH-VL, Ag1-Ag2, etc.)!
+      if (ppSameChainOnly && !sameChain) break;
+      const int sep = resPos[qi] - resPos[kj];
+      const int absSep = sep < 0 ? -sep : sep;
+      if (sameChain && absSep < ppMinSep) break; // keep 100% of local secondary-structure contacts untouched!
+      if (sameChain) {
+        if (intraGuard && intraGuard[(size_t)qi * (size_t)n + (size_t)kj] != 0u) break;
+        if (!intraGuard && ppMinSep >= 32 && absSep < 64 && ppApplyGlobalTemp != 0 && !hasPpResB) break;
+      }
 
-    const size_t off = ((size_t)h * (size_t)n + (size_t)r) * (size_t)stride + (size_t)c;
-    float v = __half2float(bias[off]);
-    if (!isfinite(v)) return;
-    if (doTemp) v *= effPpInvTemp;
-    if (doRepel) v -= ppRepelLog2;
-    if (v < -kClampBiasLog2) v = -kClampBiasLog2;
-    if (v >  kClampBiasLog2) v =  kClampBiasLog2;
-    bias[off] = __float2half(v);
+      const bool iPp = (ri & 4u) != 0u;
+      const bool jPp = (rj & 4u) != 0u;
+      const bool isAbI = (ri & (4u | 32u)) != 0u;
+      const bool isAbJ = (rj & (4u | 32u)) != 0u;
+      const bool isInertI = (ri & 32u) != 0u;
+      const bool isInertJ = (rj & 32u) != 0u;
+      const bool isAgI = ((ri & 16u) == 0u) && !isAbI;
+      const bool isAgJ = ((rj & 16u) == 0u) && !isAbJ;
+      if (isAbI && isAbJ && (isInertI || isInertJ)) break;
+      const bool hitInert = !sameChain && ((isInertI && isAgJ) || (isInertJ && isAgI));
+      const bool hitXor = ppXor ? (iPp != jPp) : (iPp || jPp);
+      const bool hitPpRes = hasPpResB
+          ? ((iPp && ((rj & 8u) != 0u)) || (jPp && ((ri & 8u) != 0u)))
+          : hitXor;
+      const float effPpInvTemp = (!plActive && headScale) ? headScale[h] : ppInvTemp;
+      const bool doTemp = !hitInert && !(isAbI && isAbJ) && (effPpInvTemp != 1.0f) && (hasPpResB
+          ? (ppApplyGlobalTemp == 2 || (ppApplyGlobalTemp == 1 ? hitXor : hitPpRes))
+          : (ppApplyGlobalTemp != 0 || hitPpRes));
+      const bool doRepel = ((ppRepelLog2 != 0.0f) && hitPpRes) || hitInert;
+      const bool doDrop = (ppDropProb > 0.0f) && !sameComp;
+      const bool doAttract = !sameComp && (attractLog2 != 0.0f) && ((iPp && rjBase == 3u) || (jPp && riBase == 3u));
+      if (!doTemp && !doRepel && !doDrop && !doAttract) break;
+
+      const size_t off = ((size_t)h * (size_t)n + (size_t)r) * (size_t)stride + (size_t)c;
+      float v = __half2float(bias[off]);
+      if (!isfinite(v)) break;
+      if (doTemp) v *= effPpInvTemp;
+      if (doRepel) v -= (hitInert ? (ppRepelLog2 > 0.0f ? ppRepelLog2 : 16.0f * kLog2E) : ppRepelLog2);
+      if (doAttract) v += attractLog2;
+      if (doDrop) {
+        const int pQ = qi / patchSize;
+        const int pK = kj / patchSize;
+        const int pLo = pQ < pK ? pQ : pK;
+        const int pHi = pQ < pK ? pK : pQ;
+        const uint32_t passU = (uint32_t)curPass;
+        const uint32_t blkMix = ppDropPerBlock ? (blockHash ^ ((uint32_t)h * 0x85ebca6bu)) : 0u;
+        const uint32_t hh = mix32(seedHash ^ (passU * 0x9e3779b1u) ^ blkMix ^
+                                  ((uint32_t)pLo * 0xc2b2ae35u) ^ ((uint32_t)pHi * 0x27d4eb2du));
+        const float u = (float)(hh >> 8) * (1.0f / 16777216.0f);
+        if (u < ppDropProb) v -= ppDropPenLog2;
+      }
+      if (v < -kClampBiasLog2) v = -kClampBiasLog2;
+      if (v >  kClampBiasLog2) v =  kClampBiasLog2;
+      bias[off] = __float2half(v);
+    }
+  } while (0);
+
+  // Tier-2 Direct 2D Pair-Attention Bias (bypasses ppMinSep=32/sameChain so cryptic lids work; hard-guards |qi-kj|<=4)
+  if (b2dActive) {
+    const int tokSep = qi - kj;
+    const int absTokSep = tokSep < 0 ? -tokSep : tokSep;
+    if (absTokSep > 4) {
+      float b2d = __half2float(dPairBias2D[(size_t)qi * (size_t)n + (size_t)kj]) * bias2dScale;
+      if (isfinite(b2d) && fabsf(b2d) > 1e-4f) {
+        b2d = fminf(fmaxf(b2d, -16.0f), 6.0f);
+        const size_t off = ((size_t)h * (size_t)n + (size_t)r) * (size_t)stride + (size_t)c;
+        float v = __half2float(bias[off]);
+        if (isfinite(v)) {
+          v += b2d * kLog2E;
+          if (v < -kClampBiasLog2) v = -kClampBiasLog2;
+          if (v >  kClampBiasLog2) v =  kClampBiasLog2;
+          bias[off] = __float2half(v);
+        }
+      }
+    }
   }
 }
 
@@ -1153,8 +1352,10 @@ __global__ void __launch_bounds__(256) steerDiffBiasK(
     int topCapMode, float topCapValLog2, float ppTopCapValLog2, float topPenLog2,
     int llActive, float llInvTemp, float llRepelLog2,
     int ppActive, float ppInvTemp, float ppRepelLog2,
-    int ppMinSep, int ppXor, int ppApplyGlobalTemp, int hasPpResB, int ppSameChainOnly,
-    uint32_t seedHash) {
+    int ppMinSep, int ppXor, int ppApplyGlobalTemp, int hasPpRes, int hasPpResB, int ppSameChainOnly,
+    const int* __restrict__ compId, int hasCompSpec,
+    uint32_t seedHash,
+    const half* __restrict__ dPairBias2D, float bias2dScale) {
   const size_t total = (size_t)heads * (size_t)n * (size_t)n;
   const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= total) return;
@@ -1164,107 +1365,140 @@ __global__ void __launch_bounds__(256) steerDiffBiasK(
   const int i = (int)(tmp % (size_t)n);
   const int h = (int)(tmp / (size_t)n);
 
-  const uint8_t ri = role[i];
-  const uint8_t rj = role[j];
-  const uint8_t riBase = ri & 3u;
-  const uint8_t rjBase = rj & 3u;
-  const bool iAnyLig = (ri & 16u) != 0u;
-  const bool jAnyLig = (rj & 16u) != 0u;
-  const bool iLig = (riBase == 2u);
-  const bool jLig = (rjBase == 2u);
+  do {
+    const uint8_t ri = role[i];
+    const uint8_t rj = role[j];
+    const uint8_t riBase = ri & 3u;
+    const uint8_t rjBase = rj & 3u;
+    const bool iAnyLig = (ri & 16u) != 0u;
+    const bool jAnyLig = (rj & 16u) != 0u;
+    const bool iLig = (riBase == 2u);
+    const bool jLig = (rjBase == 2u);
 
-  if (iAnyLig != jAnyLig) {
-    if (!plActive || (!iLig && !jLig)) return;
-    const size_t off = ((size_t)h * (size_t)n + (size_t)i) * (size_t)stride + (size_t)j;
-    float v = __half2float(bh[off]);
-    if (!isfinite(v)) return;
+    if (iAnyLig != jAnyLig) {
+      if (!plActive || (!iLig && !jLig)) break;
+      const size_t off = ((size_t)h * (size_t)n + (size_t)i) * (size_t)stride + (size_t)j;
+      float v = __half2float(bh[off]);
+      if (!isfinite(v)) break;
 
-    const float effInvTemp = headScale ? headScale[h] : invTemp;
-    if (effInvTemp != 1.0f) v *= effInvTemp;
+      const float effInvTemp = headScale ? headScale[h] : invTemp;
+      if (effInvTemp != 1.0f) v *= effInvTemp;
 
-    const int protTok = iLig ? j : i;
-    const uint8_t protRole = iLig ? rjBase : riBase;
+      const int protTok = iLig ? j : i;
+      const uint8_t protRole = iLig ? rjBase : riBase;
 
-    if (protRole == 1u && repelLog2 != 0.0f) v -= repelLog2;
-    else if (protRole == 3u && attractLog2 != 0.0f) v += attractLog2;
+      if (protRole == 1u && repelLog2 != 0.0f) v -= repelLog2;
+      else if (protRole == 3u && attractLog2 != 0.0f) v += attractLog2;
 
-    if (autoMask && (autoMask[protTok] & 1u) != 0u) {
-      if (topCapMode) {
-        if (v > topCapValLog2) v = topCapValLog2;
-      } else {
-        v -= topPenLog2;
+      if (autoMask && (autoMask[protTok] & 1u) != 0u) {
+        if (topCapMode) {
+          if (v > topCapValLog2) v = topCapValLog2;
+        } else {
+          v -= topPenLog2;
+        }
+      }
+
+      if (dropProb > 0.0f) {
+        const int patch = protTok / patchSize;
+        uint32_t salt = (uint32_t)patch * 0xc2b2ae35u;
+        if (dropPerBlock) salt ^= ((uint32_t)blockIdxDiff * 0x27d4eb2du) ^ ((uint32_t)h * 0x165667b1u);
+        const uint32_t hh = mix32(seedHash ^ salt);
+        const float u = (float)(hh >> 8) * (1.0f / 16777216.0f);
+        if (u < dropProb) v -= dropPenLog2;
+      }
+
+      if (v < -kClampBiasLog2) v = -kClampBiasLog2;
+      if (v >  kClampBiasLog2) v =  kClampBiasLog2;
+      bh[off] = __float2half(v);
+      break;
+    }
+
+    if (iAnyLig) {
+      if (!llActive || (!iLig && !jLig)) break;
+      if ((resPos[i] >> 16) == (resPos[j] >> 16)) break;
+      const size_t off = ((size_t)h * (size_t)n + (size_t)i) * (size_t)stride + (size_t)j;
+      float v = __half2float(bh[off]);
+      if (!isfinite(v)) break;
+      if (llInvTemp != 1.0f) v *= llInvTemp;
+      if (llRepelLog2 != 0.0f) v -= llRepelLog2;
+      if (v < -kClampBiasLog2) v = -kClampBiasLog2;
+      if (v >  kClampBiasLog2) v =  kClampBiasLog2;
+      bh[off] = __float2half(v);
+      break;
+    }
+
+    if (ppActive) {
+      const bool sameChain = ((resPos[i] >> 16) == (resPos[j] >> 16));
+      const bool sameComp = compId ? (compId[i] == compId[j]) : sameChain;
+      if (hasCompSpec && sameComp) break;
+      if (ppSameChainOnly && !sameChain) break;
+      const int sep = resPos[i] - resPos[j];
+      const int absSep = sep < 0 ? -sep : sep;
+      if (absSep < ppMinSep) break; // keep 100% of local secondary-structure contacts untouched!
+      if (sameChain) {
+        if (intraGuard && intraGuard[(size_t)i * (size_t)n + (size_t)j] != 0u) break;
+        if (!intraGuard && ppMinSep >= 32 && absSep < 64 && ppApplyGlobalTemp != 0 && !hasPpResB) break;
+      }
+
+      const bool iPp = (ri & 4u) != 0u;
+      const bool jPp = (rj & 4u) != 0u;
+      const bool isAbI = (ri & (4u | 32u)) != 0u;
+      const bool isAbJ = (rj & (4u | 32u)) != 0u;
+      const bool isInertI = (ri & 32u) != 0u;
+      const bool isInertJ = (rj & 32u) != 0u;
+      const bool isAgI = ((ri & 16u) == 0u) && !isAbI;
+      const bool isAgJ = ((rj & 16u) == 0u) && !isAbJ;
+      if (isAbI && isAbJ && (isInertI || isInertJ)) break;
+      const bool hitInert = !sameChain && ((isInertI && isAgJ) || (isInertJ && isAgI));
+      const bool hitXor = ppXor ? (iPp != jPp) : (iPp || jPp);
+      const bool hitPpRes = hasPpResB
+          ? ((iPp && ((rj & 8u) != 0u)) || (jPp && ((ri & 8u) != 0u)))
+          : hitXor;
+      const float effPpInvTemp = (!plActive && headScale) ? headScale[h] : ppInvTemp;
+      const bool doTemp = !hitInert && !(isAbI && isAbJ) && (effPpInvTemp != 1.0f) && (hasPpResB
+          ? (ppApplyGlobalTemp == 2 || (ppApplyGlobalTemp == 1 ? hitXor : hitPpRes))
+          : (ppApplyGlobalTemp != 0 || hitPpRes));
+      const bool doRepel = ((ppRepelLog2 != 0.0f) && hitPpRes) || hitInert;
+      const bool doPpTop = (!sameChain && !(isAbI && isAbJ) && (!hasPpRes || hitXor) && autoMask && (((autoMask[i] & 2u) != 0u) || ((autoMask[j] & 2u) != 0u)));
+      const bool doAttract = !sameComp && (attractLog2 != 0.0f) && ((iPp && rjBase == 3u) || (jPp && riBase == 3u));
+      if (!doTemp && !doRepel && !doPpTop && !doAttract) break;
+
+      const size_t off = ((size_t)h * (size_t)n + (size_t)i) * (size_t)stride + (size_t)j;
+      float v = __half2float(bh[off]);
+      if (!isfinite(v)) break;
+      if (doTemp) v *= effPpInvTemp;
+      if (doRepel) v -= (hitInert ? (ppRepelLog2 > 0.0f ? ppRepelLog2 : 16.0f * kLog2E) : ppRepelLog2);
+      if (doAttract) v += attractLog2;
+      if (doPpTop) {
+        if (topCapMode) {
+          if (v > ppTopCapValLog2) v = ppTopCapValLog2;
+        } else {
+          v -= topPenLog2;
+        }
+      }
+      if (v < -kClampBiasLog2) v = -kClampBiasLog2;
+      if (v >  kClampBiasLog2) v =  kClampBiasLog2;
+      bh[off] = __float2half(v);
+    }
+  } while (0);
+
+  if (dPairBias2D != nullptr) {
+    const int tokSep = i - j;
+    const int absTokSep = tokSep < 0 ? -tokSep : tokSep;
+    if (absTokSep > 4) {
+      float b2d = __half2float(dPairBias2D[(size_t)i * (size_t)n + (size_t)j]) * bias2dScale;
+      if (isfinite(b2d) && fabsf(b2d) > 1e-4f) {
+        b2d = fminf(fmaxf(b2d, -16.0f), 6.0f);
+        const size_t off = ((size_t)h * (size_t)n + (size_t)i) * (size_t)stride + (size_t)j;
+        float v = __half2float(bh[off]);
+        if (isfinite(v)) {
+          v += b2d * kLog2E;
+          if (v < -kClampBiasLog2) v = -kClampBiasLog2;
+          if (v >  kClampBiasLog2) v =  kClampBiasLog2;
+          bh[off] = __float2half(v);
+        }
       }
     }
-
-    if (dropProb > 0.0f) {
-      const int patch = protTok / patchSize;
-      uint32_t salt = (uint32_t)patch * 0xc2b2ae35u;
-      if (dropPerBlock) salt ^= ((uint32_t)blockIdxDiff * 0x27d4eb2du) ^ ((uint32_t)h * 0x165667b1u);
-      const uint32_t hh = mix32(seedHash ^ salt);
-      const float u = (float)(hh >> 8) * (1.0f / 16777216.0f);
-      if (u < dropProb) v -= dropPenLog2;
-    }
-
-    if (v < -kClampBiasLog2) v = -kClampBiasLog2;
-    if (v >  kClampBiasLog2) v =  kClampBiasLog2;
-    bh[off] = __float2half(v);
-    return;
-  }
-
-  if (iAnyLig) {
-    if (!llActive || (!iLig && !jLig)) return;
-    if ((resPos[i] >> 16) == (resPos[j] >> 16)) return;
-    const size_t off = ((size_t)h * (size_t)n + (size_t)i) * (size_t)stride + (size_t)j;
-    float v = __half2float(bh[off]);
-    if (!isfinite(v)) return;
-    if (llInvTemp != 1.0f) v *= llInvTemp;
-    if (llRepelLog2 != 0.0f) v -= llRepelLog2;
-    if (v < -kClampBiasLog2) v = -kClampBiasLog2;
-    if (v >  kClampBiasLog2) v =  kClampBiasLog2;
-    bh[off] = __float2half(v);
-    return;
-  }
-
-  if (ppActive) {
-    const bool sameChain = ((resPos[i] >> 16) == (resPos[j] >> 16));
-    if (ppSameChainOnly && !sameChain) return;
-    const int sep = resPos[i] - resPos[j];
-    const int absSep = sep < 0 ? -sep : sep;
-    if (absSep < ppMinSep) return; // keep 100% of local secondary-structure contacts untouched!
-    if (sameChain) {
-      if (intraGuard && intraGuard[(size_t)i * (size_t)n + (size_t)j] != 0u) return;
-      if (!intraGuard && ppMinSep >= 32 && absSep < 64 && ppApplyGlobalTemp != 0 && !hasPpResB) return;
-    }
-
-    const bool iPp = (ri & 4u) != 0u;
-    const bool jPp = (rj & 4u) != 0u;
-    const bool hitXor = ppXor ? (iPp != jPp) : (iPp || jPp);
-    const bool hitPpRes = hasPpResB
-        ? ((iPp && ((rj & 8u) != 0u)) || (jPp && ((ri & 8u) != 0u)))
-        : hitXor;
-    const float effPpInvTemp = (!plActive && headScale) ? headScale[h] : ppInvTemp;
-    const bool doTemp = (effPpInvTemp != 1.0f) && (hasPpResB
-        ? (ppApplyGlobalTemp == 2 || (ppApplyGlobalTemp == 1 ? hitXor : hitPpRes))
-        : (ppApplyGlobalTemp != 0 || hitPpRes));
-    const bool doRepel = (ppRepelLog2 != 0.0f) && hitPpRes;
-    const bool doPpTop = (!sameChain && autoMask && (((autoMask[i] & 2u) != 0u) || ((autoMask[j] & 2u) != 0u)));
-    if (!doTemp && !doRepel && !doPpTop) return;
-
-    const size_t off = ((size_t)h * (size_t)n + (size_t)i) * (size_t)stride + (size_t)j;
-    float v = __half2float(bh[off]);
-    if (!isfinite(v)) return;
-    if (doTemp) v *= effPpInvTemp;
-    if (doRepel) v -= ppRepelLog2;
-    if (doPpTop) {
-      if (topCapMode) {
-        if (v > ppTopCapValLog2) v = ppTopCapValLog2;
-      } else {
-        v -= topPenLog2;
-      }
-    }
-    if (v < -kClampBiasLog2) v = -kClampBiasLog2;
-    if (v >  kClampBiasLog2) v =  kClampBiasLog2;
-    bh[off] = __float2half(v);
   }
 }
 
@@ -1474,6 +1708,7 @@ __global__ void __launch_bounds__(32) steerChiralReflectK(
     const double err = remainder(val - ideal, 6.283185307179586);
     if (val * ideal < 0.0 && fabs(err) > 0.8) {
       const int rc = reflectCorner[c];
+      if (rc < 0) continue;
       const int pAtom = c4[rc];
       int pl[3], np = 0;
       for (int k = 0; k < 4; ++k) if (k != rc) pl[np++] = c4[k];
@@ -1498,6 +1733,16 @@ static void ensurePassIdxDev(cudaStream_t stream) {
     cudaMalloc(&g_st.dPassIdx, sizeof(int));
     int zero = 0;
     cudaMemcpyAsync(g_st.dPassIdx, &zero, sizeof(int), cudaMemcpyHostToDevice, stream);
+  }
+  if (!g_st.dHasPpResB) {
+    cudaMalloc(&g_st.dHasPpResB, sizeof(int));
+    int zero = 0;
+    cudaMemcpyAsync(g_st.dHasPpResB, &zero, sizeof(int), cudaMemcpyHostToDevice, stream);
+  }
+  if (!g_st.dBias2dPassHi) {
+    cudaMalloc(&g_st.dBias2dPassHi, sizeof(int));
+    int hi = cfg().bias2dPassHi;
+    cudaMemcpyAsync(g_st.dBias2dPassHi, &hi, sizeof(int), cudaMemcpyHostToDevice, stream);
   }
 }
 
@@ -1755,6 +2000,35 @@ __device__ __forceinline__ void storePairElem<__nv_bfloat16>(void* p, size_t idx
 template <>
 __device__ __forceinline__ void storePairElem<half>(void* p, size_t idx, float v) {
   reinterpret_cast<half*>(p)[idx] = __float2half(v);
+}
+
+template <class PT>
+__global__ void __launch_bounds__(256) steerSuppressDecoyPairK(
+    void* __restrict__ pair,
+    const uint8_t* __restrict__ role,
+    const int* __restrict__ resPos,
+    int n, int C, float alpha, int hasPpResB) {
+  const size_t total = (size_t)n * (size_t)n * (size_t)C;
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  const size_t ij = idx / (size_t)C;
+  const int i = (int)(ij / (size_t)n);
+  const int j = (int)(ij % (size_t)n);
+  const uint8_t ri = role[i], rj = role[j];
+  const bool iLig = ((ri & 3u) == 2u), jLig = ((rj & 3u) == 2u);
+  const bool iMaskedProt = ((ri & 3u) == 1u), jMaskedProt = ((rj & 3u) == 1u);
+  const bool sameChain = ((resPos[i] >> 16) == (resPos[j] >> 16));
+  const bool iPp = ((ri & 4u) != 0u), jPp = ((rj & 4u) != 0u);
+  const bool iPpB = ((ri & 8u) != 0u), jPpB = ((rj & 8u) != 0u);
+  const bool isAbI = ((ri & (4u | 32u)) != 0u), isAbJ = ((rj & (4u | 32u)) != 0u);
+  const bool isInertI = ((ri & 32u) != 0u), isInertJ = ((rj & 32u) != 0u);
+  const bool isAgI = ((ri & 16u) == 0u) && !isAbI, isAgJ = ((rj & 16u) == 0u) && !isAbJ;
+  const bool hitInert = !sameChain && ((isInertI && isAgJ) || (isInertJ && isAgI));
+  const bool hit = ((iLig && jMaskedProt) || (jLig && iMaskedProt)) ||
+                   (!sameChain && hasPpResB && ((iPp && jPpB) || (jPp && iPpB))) ||
+                   hitInert;
+  if (!hit) return;
+  storePairElem<PT>(pair, idx, loadPairElem<PT>(pair, idx) * alpha);
 }
 
 template <class PT>
@@ -2022,20 +2296,27 @@ extern "C" {
 int steer_sp_rand_seed(void) { return cfg().spRandSeed; }
 int steer_sp_audit_enabled(void) { return cfg().spAudit; }
 
+void steer_set_trunk_suppress(int on) { g_st.suppressTrunk = (on != 0); }
+void steer_set_diff_suppress(int on) { g_st.suppressDiff = (on != 0); }
+
 int steer_trunk_enabled(void) {
+  if (g_st.suppressTrunk) return 0;
   const auto& c = cfg();
   const bool plOn = ((c.where & 1) != 0 && hasAnyPlOpTrunk(c));
   const bool llOn = ((c.where & 1) != 0 && hasAnyLlOp(c));
   const bool ppOn = ((effectivePpWhere(c) & 1) != 0 && hasAnyPpOp(c));
-  return (plOn || llOn || ppOn) ? 1 : 0;
+  const bool b2dOn = (!c.bias2dBin.empty() && (c.where == 0 || (c.where & 1) != 0));
+  return (plOn || llOn || ppOn || b2dOn) ? 1 : 0;
 }
 
 int steer_diff_enabled(void) {
+  if (g_st.suppressDiff) return 0;
   const auto& c = cfg();
   const bool plOn = ((c.where & 2) != 0 && hasAnyPlOpDiff(c));
   const bool llOn = ((c.where & 2) != 0 && hasAnyLlOp(c));
   const bool ppOn = ((effectivePpWhere(c) & 2) != 0 && hasAnyPpOp(c));
-  return (plOn || llOn || ppOn) ? 1 : 0;
+  const bool b2dDiffOn = (!c.bias2dBin.empty() && c.bias2dDiff != 0);
+  return (plOn || llOn || ppOn || b2dDiffOn) ? 1 : 0;
 }
 
 int steer_diff_anneal_step(void) {
@@ -2085,11 +2366,13 @@ int steer_auto_hinge_enabled(void) {
 }
 
 int steer_opm_damping_enabled(void) {
+  if (g_st.suppressTrunk) return 0;
   const auto& c = cfg();
   return (c.opmGamma < 0.9999f) ? 1 : 0;
 }
 
 int steer_trimul_damping_enabled(void) {
+  if (g_st.suppressTrunk) return 0;
   const auto& c = cfg();
   return (c.trimulGamma < 0.9999f) ? 1 : 0;
 }
@@ -2123,7 +2406,8 @@ static bool steerAnyActive(void) {
   return steer_trunk_enabled() || steer_diff_enabled() || c.chiralFix != 0 ||
          c.coordLl != 0 || c.coordVdw != 0 || c.coordExclOn ||
          c.autoHinge != 0 || c.confNeutral != 0 || c.sdeditSigma > 0.0f ||
-         c.funnelSigma > 0.0f || c.opmGamma < 0.9999f || c.trimulGamma < 0.9999f;
+         c.funnelSigma > 0.0f || c.opmGamma < 0.9999f || c.trimulGamma < 0.9999f ||
+         c.pairSuppressAlpha >= -10.0f || c.distoBranch != 0 || !c.ppInertResSpec.empty();
 }
 
 void steer_apply_env_veto(void) {
@@ -2155,6 +2439,9 @@ void steer_apply_model_preset(const char* family, int recycles) {
     setenv("AF3_ROWCOL8", "0", 1);
     setenv("AF3_ROWCOL1", "0", 1);
     if (strstr(family, "protenix") && !getenv("AF3_ATOM_LATE_SIGMA")) setenv("AF3_ATOM_LATE_SIGMA", "1.0", 1);
+  } else if (strstr(family, "opendde") || strstr(family, "mol1") || strstr(family, "mol-1")) {
+    setenv("AF3_ROWCOL8", "0", 1);
+    setenv("AF3_ROWCOL1", "0", 1);
   }
 }
 
@@ -2221,8 +2508,9 @@ void steer_init_fold(int n, const int* asymId, const int* isLigand, const int* r
   g_st.chiralActiveCount = 0;
   g_st.chiralAtoms = 0;
   g_st.lastChiralTHat = 1e9f;
-  g_st.chiralReflected = false;
+  g_st.chiralReflectMask = 0;
   g_st.hasIntraGuard = false;
+  g_st.hasPairBias2D = false;
   g_st.nChains = 0;
   g_st.trunkCalls = 0;
   g_st.diffPrepCalls = 0;
@@ -2235,26 +2523,46 @@ void steer_init_fold(int n, const int* asymId, const int* isLigand, const int* r
   g_st.opmDampCalls = 0;
   g_st.triMulDampCalls = 0;
   g_st.autoHingeDone = false;
+  g_st.suppressTrunk = false;
+  g_st.suppressDiff = false;
 
-  if (c.spRandSeed != 0 || steer_trunk_enabled() || steer_trimul_damping_enabled() || steer_opm_damping_enabled()) ensurePassIdxDev(stream);
+  if (c.spRandSeed != 0 || steer_trunk_enabled() || steer_trimul_damping_enabled() || steer_opm_damping_enabled() ||
+      c.distoBranch != 0 || c.pairSuppressAlpha >= -10.0f) ensurePassIdxDev(stream);
   if (c.spAudit > 0) ensureAuditDev(stream);
   if (c.headCap > 0.0f) ensureHeadScaleDev(2048); // pre-allocate outside CUDA graph capture!
 
   if (!steer_trunk_enabled() && !steer_diff_enabled() && !steer_conf_neutral_enabled() &&
       !steer_atom_tp_enabled() && !steer_auto_hinge_enabled() && !steer_opm_damping_enabled() &&
       !steer_trimul_damping_enabled() && !steer_coord_enabled() && !steer_auto_sched_enabled() &&
-      steer_funnel_sigma() <= 0.0f) return;
+      steer_funnel_sigma() <= 0.0f && c.distoBranch == 0 && c.distoLog == 0 &&
+      c.pairSuppressAlpha < -10.0f) return;
 
   const auto maskRanges = parseResSpec(c.maskResSpec);
   const auto attractRanges = parseResSpec(c.attractResSpec);
   const auto ppRanges = parseResSpec(c.ppResSpec);
   const auto ppRangesB = parseResSpec(c.ppResBSpec);
+  const auto ppInertRanges = parseResSpec(c.ppInertResSpec);
   const auto ligAsyms = parseAsymSet(c.ligAsymSpec);
+  g_st.nPpInert = 0;
 
   g_st.hRole.assign(n, 0);
   g_st.hAsym.assign(n, 1);
   g_st.hResIdx.assign(n, 0);
   g_st.hResPos.assign(n, 0);
+  g_st.hCompId.assign(n, 0);
+  std::vector<std::pair<int, int>> asymToComp;
+  if (!c.compSpec.empty()) {
+    int compIdx = 1;
+    size_t pos = 0;
+    while (pos < c.compSpec.size()) {
+      size_t semi = c.compSpec.find(';', pos);
+      if (semi == std::string::npos) semi = c.compSpec.size();
+      auto grp = parseAsymSet(c.compSpec.substr(pos, semi - pos));
+      for (int a : grp) asymToComp.push_back({a, compIdx});
+      if (!grp.empty()) ++compIdx;
+      pos = semi + 1;
+    }
+  }
   g_st.nMasked = 0;
   g_st.nAttract = 0;
   g_st.nPpRes = 0;
@@ -2273,6 +2581,9 @@ void steer_init_fold(int n, const int* asymId, const int* isLigand, const int* r
     g_st.hAsym[i] = asy;
     g_st.hResIdx[i] = res;
     g_st.hResPos[i] = asy * 65536 + resClamped;
+    int cid = 1000 + asy;
+    for (const auto& kv : asymToComp) { if (kv.first == asy) { cid = kv.second; break; } }
+    g_st.hCompId[i] = cid;
     if (lig) {
       ++g_st.nAnyLigand;
       const bool steered = c.ligAsymSpec.empty() || matchAsymSet(ligAsyms, asy);
@@ -2296,6 +2607,10 @@ void steer_init_fold(int n, const int* asymId, const int* isLigand, const int* r
         rcode |= 8u;
         ++g_st.nPpResB;
       }
+      if (!ppInertRanges.empty() && matchRanges(ppInertRanges, asy, res)) {
+        rcode |= 32u;
+        ++g_st.nPpInert;
+      }
       g_st.hRole[i] = rcode;
     }
   }
@@ -2304,12 +2619,125 @@ void steer_init_fold(int n, const int* asymId, const int* isLigand, const int* r
   if (n > g_st.dRoleCap) {
     if (g_st.dRole) cudaFree(g_st.dRole);
     if (g_st.dResPos) cudaFree(g_st.dResPos);
+    if (g_st.dCompId) cudaFree(g_st.dCompId);
     cudaMalloc(&g_st.dRole, (size_t)n * sizeof(uint8_t));
     cudaMalloc(&g_st.dResPos, (size_t)n * sizeof(int));
+    cudaMalloc(&g_st.dCompId, (size_t)n * sizeof(int));
     g_st.dRoleCap = n;
   }
   cudaMemcpyAsync(g_st.dRole, g_st.hRole.data(), (size_t)n * sizeof(uint8_t), cudaMemcpyHostToDevice, stream);
   cudaMemcpyAsync(g_st.dResPos, g_st.hResPos.data(), (size_t)n * sizeof(int), cudaMemcpyHostToDevice, stream);
+  cudaMemcpyAsync(g_st.dCompId, g_st.hCompId.data(), (size_t)n * sizeof(int), cudaMemcpyHostToDevice, stream);
+  if (g_st.dHasPpResB) {
+    int hFlag = (g_st.nPpResB > 0) ? 1 : 0;
+    cudaMemcpyAsync(g_st.dHasPpResB, &hFlag, sizeof(int), cudaMemcpyHostToDevice, stream);
+  }
+
+  // Direct 2D Pair-Attention Bias: load & cudaMemcpy ONCE outside CUDA graph capture
+  g_st.posIdx.clear();
+  g_st.posW.clear();
+  g_st.posWSum = 0.0;
+  g_st.adaptEffCap = 0;
+  g_st.hBias2D.clear();
+  g_st.negIdx.clear();
+  g_st.negMask.clear();
+  g_st.adaptReleased = false;
+  g_st.adaptReleasePass = -1;
+  g_st.adaptStopNow = false;
+  g_st.adaptAborted = false;
+  g_st.adaptRevertAction = 0;
+  g_st.adaptReleaseMSeed = 0.0f;
+  g_st.adaptMSeedHist.clear();
+  g_st.adaptMSeedBarHist.clear();
+  g_st.adaptDpHist.clear();
+  g_st.adaptPrevCp.clear();
+  g_st.diagPasses.clear();
+  g_st.diagKf0.clear();
+  g_st.diagKfPStar.clear();
+  g_st.diagKfRStop.clear();
+  g_st.diagStopReason.clear();
+  g_st.diagWritten = false;
+  g_cfg.bias2dPassHi = c.bias2dPassHiOrig;
+  if (g_st.dBias2dPassHi) {
+    int hi = g_cfg.bias2dPassHi;
+    cudaMemcpyAsync(g_st.dBias2dPassHi, &hi, sizeof(int), cudaMemcpyHostToDevice, stream);
+  }
+  if (!c.bias2dBin.empty() && n > 0) {
+    const size_t nElems = (size_t)n * (size_t)n;
+    const size_t expBytes = nElems * sizeof(half);
+    std::ifstream bf(c.bias2dBin, std::ios::binary | std::ios::ate);
+    if (!bf) {
+      fprintf(stderr, "[STEER_BIAS2D] WARN: cannot open %s — ignoring\n", c.bias2dBin.c_str());
+    } else {
+      const std::streamoff sz = bf.tellg();
+      if (sz < 0 || (size_t)sz != expBytes) {
+        fprintf(stderr, "[STEER_BIAS2D] WARN: size mismatch for %s (got %lld bytes, expected %zu for n=%d) — ignoring\n",
+                c.bias2dBin.c_str(), (long long)sz, expBytes, n);
+      } else {
+        bf.seekg(0, std::ios::beg);
+        std::vector<half> hBias2D(nElems);
+        if (bf.read(reinterpret_cast<char*>(hBias2D.data()), (std::streamsize)expBytes)) {
+          if (nElems > g_st.dPairBias2DCap) {
+            if (g_st.dPairBias2D) cudaFree(g_st.dPairBias2D);
+            cudaMalloc(&g_st.dPairBias2D, expBytes);
+            g_st.dPairBias2DCap = nElems;
+          }
+          cudaMemcpy(g_st.dPairBias2D, hBias2D.data(), expBytes, cudaMemcpyHostToDevice);
+          g_st.hasPairBias2D = true;
+          const bool needDiag = !c.diagJson.empty();
+          if (needDiag) {
+            g_st.hBias2D.resize(nElems);
+            for (size_t e = 0; e < nElems; ++e) g_st.hBias2D[e] = __half2float(hBias2D[e]);
+          }
+          if (c.adaptRelease || c.adaptScout || needDiag) {
+            const bool isUniv = (c.adaptMode == "universal" || c.adaptMode.empty());
+            const float posThr = isUniv ? 0.0f : ((c.adaptMode == "plateau") ? 0.3f : 0.5f);
+            if (c.adaptScout) g_st.negMask.assign(nElems, 0u);
+            std::map<int, std::set<int>> compActiveToks;
+            for (int i = 0; i < n; ++i) {
+              const size_t rowOff = (size_t)i * (size_t)n;
+              for (int j = i + 1; j < n; ++j) {
+                const float v = __half2float(hBias2D[rowOff + (size_t)j]);
+                if (v > posThr && (!isUniv || (j - i) > 4)) {
+                  g_st.posIdx.push_back(rowOff + (size_t)j);
+                  if (isUniv) {
+                    g_st.posW.push_back(v);
+                    g_st.posWSum += (double)v;
+                  }
+                  const int ci = (i < (int)g_st.hCompId.size()) ? g_st.hCompId[i] : g_st.hAsym[i];
+                  const int cj = (j < (int)g_st.hCompId.size()) ? g_st.hCompId[j] : g_st.hAsym[j];
+                  compActiveToks[ci].insert(i);
+                  compActiveToks[cj].insert(j);
+                } else if (v < -0.5f) {
+                  g_st.negIdx.push_back(rowOff + (size_t)j);
+                  if (c.adaptScout) g_st.negMask[rowOff + (size_t)j] = 1u;
+                }
+              }
+            }
+            if (c.adaptCapPairs > 0) {
+              g_st.adaptEffCap = c.adaptCapPairs;
+            } else if (!g_st.posIdx.empty()) {
+              std::vector<int> cCounts;
+              for (const auto& kv : compActiveToks) cCounts.push_back((int)kv.second.size());
+              std::sort(cCounts.begin(), cCounts.end(), std::greater<int>());
+              int nMinor = 0;
+              if (cCounts.size() >= 2) {
+                for (size_t ci = 1; ci < cCounts.size(); ++ci) nMinor += cCounts[ci];
+              } else if (!cCounts.empty()) {
+                nMinor = std::max(1, cCounts[0] / 2);
+              }
+              g_st.adaptEffCap = std::max(16, 5 * nMinor);
+            }
+          }
+          fprintf(stderr, "[STEER_BIAS2D] loaded %s (%zu bytes, n=%d, scale=%.3f, pass=%d:%d, diff=%d, adapt=%d mode=%s scout=%d pos=%zu cap=%d wsum=%.2f neg=%zu)\n",
+                  c.bias2dBin.c_str(), expBytes, n, c.bias2dScale, c.bias2dPassLo, c.bias2dPassHi, c.bias2dDiff,
+                  c.adaptRelease, c.adaptMode.c_str(), c.adaptScout, g_st.posIdx.size(), g_st.adaptEffCap, g_st.posWSum, g_st.negIdx.size());
+        } else {
+          fprintf(stderr, "[STEER_BIAS2D] WARN: read failed for %s — ignoring\n", c.bias2dBin.c_str());
+        }
+      }
+    }
+  }
 
   fprintf(stderr,
           "[STEER_INIT] n=%d prot=%d lig=%d/%d masked=%d attract=%d ppRes=%d ppResB=%d where=%d ppWhere=%d repel=%.2f plTemp=%.2f(T=%.2f,D=%.2f) llTemp=%.2f llRepel=%.2f ppTemp=%.2f ppRepel=%.2f ppMinSep=%d ppXor=%d drop=%.2f top=%.2f maxStep=%d untilSig=%.2f autoSched=%d(tol=%.2f,min=%.2f) sdedit=%.2f/%d chiral=%d(eta=%.2f) atomTp=%d confNeut=%d(a=%.2f) headCap=%.2f coord=(ll:%d,vdw:%d,excl:%d) autoHinge=%d(opm=%.2f,tri=%.2f) funnel=%.2f seed=%llu\n",
@@ -2388,6 +2816,11 @@ void steer_init_chiral(int tokens, int dense, const float* refPos, const float* 
       if (deg != 3 && deg != 4) continue;
       const int ac = group[i];
       const int elc = refElement[ac];
+      // Exclude transition metals (Z >= 21, e.g. Fe in SF4) and centers bonded to transition metals
+      if (elc >= 21) continue;
+      bool hasMetalNb = false;
+      for (const auto& p : adj[i]) if (refElement[group[p.second]] >= 21) { hasMetalNb = true; break; }
+      if (hasMetalNb) continue;
       // Exclude P/S with >= 2 oxygens (achiral phosphate/sulfone/sulfonamide)
       if (elc == 15 || elc == 16) {
         int nO = 0;
@@ -2409,7 +2842,8 @@ void steer_init_chiral(int tokens, int dense, const float* refPos, const float* 
       }
       if (hasDupTerm) continue;
 
-      bool addedForCenter = false;
+      struct LocalQ { int q0, q1, q2, q3; float ideal; int rc; };
+      std::vector<LocalQ> centerQs;
       for (int a = 0; a < deg; ++a) {
         for (int b = a + 1; b < deg; ++b) {
           for (int d = b + 1; d < deg; ++d) {
@@ -2425,22 +2859,31 @@ void steer_init_chiral(int tokens, int dense, const float* refPos, const float* 
             }
             const double ideal = improperDihedralHost(b0, b1, b2);
             if (std::fabs(std::sin(ideal)) > 0.25) {
-              centers.push_back(q0);
-              centers.push_back(q1);
-              centers.push_back(q2);
-              centers.push_back(q3);
-              angles.push_back((float)ideal);
               int rc = 0; // default: reflect center q0 across {q1,q2,q3}
               if (adj[adj[i][a].second].size() == 1) rc = 1;
               else if (adj[adj[i][b].second].size() == 1) rc = 2;
               else if (adj[adj[i][d].second].size() == 1) rc = 3;
-              reflectCorners.push_back(rc);
-              addedForCenter = true;
+              centerQs.push_back({q0, q1, q2, q3, (float)ideal, rc});
             }
           }
         }
       }
-      if (addedForCenter) ++nTetraCenters;
+      if (!centerQs.empty()) {
+        int bestIdx = -1;
+        for (int qi = 0; qi < (int)centerQs.size(); ++qi) {
+          if (centerQs[qi].rc > 0) { bestIdx = qi; break; }
+        }
+        if (bestIdx < 0 && deg == 3) bestIdx = 0;
+        for (int qi = 0; qi < (int)centerQs.size(); ++qi) {
+          centers.push_back(centerQs[qi].q0);
+          centers.push_back(centerQs[qi].q1);
+          centers.push_back(centerQs[qi].q2);
+          centers.push_back(centerQs[qi].q3);
+          angles.push_back(centerQs[qi].ideal);
+          reflectCorners.push_back(qi == bestIdx ? centerQs[qi].rc : -1);
+        }
+        ++nTetraCenters;
+      }
     }
   }
 
@@ -2492,22 +2935,25 @@ void steer_apply_chiral_proj(const float* dIn, float* dOut, float tHat, size_t a
   }
   const auto& c = cfg();
   if (!c.chiralFix || !dIn || !dOut || g_st.chiralActiveCount <= 0 || atoms != (size_t)g_st.chiralAtoms) return;
-  if (tHat > g_st.lastChiralTHat + 1.0f) g_st.chiralReflected = false;
-  const bool cross4A = (g_st.lastChiralTHat > 4.0f && tHat <= 4.0f && !g_st.chiralReflected);
+  if (tHat > g_st.lastChiralTHat + 1.0f) g_st.chiralReflectMask = 0;
+  const bool cross4A  = (g_st.lastChiralTHat > 4.0f && tHat <= 4.0f && (g_st.chiralReflectMask & 1u) == 0u);
+  const bool cross12A = (g_st.lastChiralTHat > 1.2f && tHat <= 1.2f && (g_st.chiralReflectMask & 2u) == 0u);
   g_st.lastChiralTHat = tHat;
-  if (cross4A && g_st.chiralCount > 0 && g_st.dChiralReflectCorner) {
+  const float* projIn = dIn;
+  if ((cross4A || cross12A) && g_st.chiralCount > 0 && g_st.dChiralReflectCorner) {
     steerChiralReflectK<<<(unsigned)ns, 32, 0, stream>>>(
         dOut, g_st.dChiralCenters, g_st.dChiralAngles, g_st.dChiralReflectCorner,
         g_st.chiralCount, atoms, ns);
-    g_st.chiralReflected = true;
+    if (cross4A) g_st.chiralReflectMask |= 1u;
+    if (cross12A) g_st.chiralReflectMask |= 2u;
+    projIn = dOut;
     ++g_st.chiralCalls;
-    return;
   }
   if (tHat < c.chiralLo || tHat > c.chiralHi) return;
   const size_t threads = (size_t)g_st.chiralActiveCount * (size_t)ns * 4u;
   const unsigned grid = (unsigned)((threads + 127u) / 128u);
   steerChiralProjK<<<grid, 128, 0, stream>>>(
-      dIn, dOut, g_st.dChiralCenters, g_st.dChiralAngles, g_st.dChiralOffsets,
+      projIn, dOut, g_st.dChiralCenters, g_st.dChiralAngles, g_st.dChiralOffsets,
       g_st.dChiralEntries, g_st.dChiralActive, g_st.chiralActiveCount, atoms, ns,
       c.chiralEta, c.chiralMaxDisp);
   ++g_st.chiralCalls;
@@ -2558,6 +3004,30 @@ void steer_apply_atom_tp(float* tp, int n, int Cp, cudaStream_t stream) {
 void steer_set_recycle(int passIdx, int /*totalPasses*/, uint64_t seed, cudaStream_t stream) {
   g_st.passIdx = passIdx;
   g_st.foldSeed = seed;
+  if (passIdx == 0) {
+    const auto& c = cfg();
+    g_cfg.bias2dPassHi = c.bias2dPassHiOrig;
+    g_st.adaptReleased = false;
+    g_st.adaptReleasePass = -1;
+    g_st.adaptStopNow = false;
+    g_st.adaptAborted = false;
+    g_st.adaptRevertAction = 0;
+    g_st.adaptReleaseMSeed = 0.0f;
+    g_st.adaptMSeedHist.clear();
+    g_st.adaptMSeedBarHist.clear();
+    g_st.adaptDpHist.clear();
+    g_st.adaptPrevCp.clear();
+    g_st.diagPasses.clear();
+    g_st.diagKf0.clear();
+    g_st.diagKfPStar.clear();
+    g_st.diagKfRStop.clear();
+    g_st.diagStopReason.clear();
+    g_st.diagWritten = false;
+    if (g_st.dBias2dPassHi) {
+      int hi = g_cfg.bias2dPassHi;
+      cudaMemcpyAsync(g_st.dBias2dPassHi, &hi, sizeof(int), cudaMemcpyHostToDevice, stream);
+    }
+  }
   if (g_st.dPassIdx) {
     cudaMemcpyAsync(g_st.dPassIdx, &passIdx, sizeof(int), cudaMemcpyHostToDevice, stream);
   }
@@ -2566,7 +3036,7 @@ void steer_set_recycle(int passIdx, int /*totalPasses*/, uint64_t seed, cudaStre
 void steer_set_batch_seed(uint64_t seed) {
   g_st.batchSeed = seed;
   g_st.lastChiralTHat = 1e9f;
-  g_st.chiralReflected = false;
+  g_st.chiralReflectMask = 0;
 }
 
 void steer_randomize_sp_masks(uint32_t* spBuf, int n, int heads, int itemKind,
@@ -2608,20 +3078,23 @@ void steer_trunk_triattn_bias(half* bias, int heads, int n, int stride, bool bia
   const auto& c = cfg();
   if (!steer_trunk_enabled() || !bias || !g_st.dRole || !g_st.dResPos || n != g_st.n) return;
   if (c.cleanConf && pre && strncmp(pre, "confidence.", 11) == 0) return;
-  if (c.trunkMaxPass >= 0 && g_st.passIdx > c.trunkMaxPass) return;
+  const int effMaxPass = c.trunkMaxPass;
+  const int effBlkLo = c.trunkBlkLo;
+  const int effBlkHi = c.trunkBlkHi;
   if (pre) {
     const char* bp = strstr(pre, "pairformerBlocks.");
     int blkIdx = -1;
     if (bp) blkIdx = atoi(bp + 17);
     else if ((bp = strstr(pre, "blocks."))) blkIdx = atoi(bp + 7);
-    if (blkIdx >= 0 && (blkIdx < c.trunkBlkLo || blkIdx >= c.trunkBlkHi)) return;
+    if (blkIdx >= 0 && (blkIdx < effBlkLo || blkIdx >= effBlkHi)) return;
   }
 
   const bool plActive = ((c.where & 1) != 0 && hasAnyPlOpTrunk(c) && g_st.nLigand > 0);
   const bool llActive = ((c.where & 1) != 0 && hasAnyLlOp(c) && g_st.nLigand > 0 && g_st.nAnyLigand > 1);
   const bool ppActive = ((effectivePpWhere(c) & 1) != 0 && hasAnyPpOp(c) && g_st.nProt > 0 &&
-                         (g_st.nLigand == 0 || fabsf(c.ppTemp - 1.0f) > 1e-5f || (!c.ppResSpec.empty() && c.ppRepel != 0.0f)));
-  if (!plActive && !llActive && !ppActive) return;
+                         (g_st.nLigand == 0 || fabsf(c.ppTemp - 1.0f) > 1e-5f || (!c.ppResSpec.empty() && c.ppRepel != 0.0f) || c.ppDrop > 0.0f || g_st.nPpInert > 0 || g_st.nAttract > 0));
+  const bool bias2dActive = (g_st.hasPairBias2D && g_st.dPairBias2D != nullptr && (c.where == 0 || (c.where & 1) != 0));
+  if (!plActive && !llActive && !ppActive && !bias2dActive) return;
 
   const size_t total = (size_t)heads * (size_t)n * (size_t)n;
   const unsigned grid = (unsigned)((total + 255u) / 256u);
@@ -2631,7 +3104,7 @@ void steer_trunk_triattn_bias(half* bias, int heads, int n, int stride, bool bia
   const float ppInvTemp = (fabsf(c.ppTemp - 1.0f) > 1e-5f && c.ppTemp > 0.0f) ? (1.0f / c.ppTemp) : 1.0f;
   const int effPpXor = g_st.autoHingeDone ? 1 : c.ppXor;
   const int ppApplyGlobalTemp = g_st.autoHingeDone ? 0 : (c.ppResSpec.empty() ? 1 : c.ppGlobalTemp);
-  const int hasPpResB = c.ppResBSpec.empty() ? 0 : 1;
+  const int hasPpResB = (!c.ppResBSpec.empty() || g_st.nPpResB > 0) ? 1 : 0;
   const uint32_t seedHash = (uint32_t)(g_st.foldSeed ^ (g_st.foldSeed >> 32) ^ 0x517cc1b7u);
   const uint32_t blockHash = fnv1a32(pre) ^ (tr ? 0xa5a55a5au : 0u);
 
@@ -2651,15 +3124,18 @@ void steer_trunk_triattn_bias(half* bias, int heads, int n, int stride, bool bia
   }
 
   steerTrunkBiasK<<<grid, 256, 0, stream>>>(
-      bias, g_st.dRole, g_st.dResPos, g_st.dPassIdx, headScaleDev,
+      bias, g_st.dRole, g_st.dResPos, g_st.dPassIdx, g_st.dHasPpResB, headScaleDev,
       g_st.hasIntraGuard ? g_st.dIntraGuard : nullptr,
-      heads, n, stride, biasIsTrans ? 1 : 0,
+      heads, n, stride, biasIsTrans ? 1 : 0, effMaxPass,
       plActive ? 1 : 0, c.repel * kLog2E, c.attract * kLog2E, invTemp,
       c.plDrop, c.plDropPen * kLog2E, c.patchSize,
       llActive ? 1 : 0, llInvTemp, c.llRepel * kLog2E,
       ppActive ? 1 : 0, ppInvTemp, c.ppRepel * kLog2E,
-      c.ppMinSep, effPpXor, ppApplyGlobalTemp, hasPpResB, c.ppSameChainOnly,
-      seedHash, blockHash);
+      c.ppMinSep, effPpXor, ppApplyGlobalTemp, c.ppSameChainOnly,
+      g_st.dCompId, c.compSpec.empty() ? 0 : 1, c.ppDrop, c.ppDropPen * kLog2E, c.dropPerBlock,
+      seedHash, blockHash,
+      bias2dActive ? g_st.dPairBias2D : nullptr, c.bias2dScale, c.bias2dPassLo, c.bias2dPassHi,
+      g_st.dBias2dPassHi);
   ++g_st.trunkCalls;
 }
 
@@ -2672,8 +3148,9 @@ void steer_prepare_diffusion_bias(half* const* biasHalf, int nblocks, int heads,
   const bool llActive = ((c.where & 2) != 0 && hasAnyLlOp(c) && g_st.nLigand > 0 && g_st.nAnyLigand > 1);
   const bool ppActive = ((effectivePpWhere(c) & 2) != 0 && hasAnyPpOp(c) && g_st.nProt > 0 &&
                          (g_st.nLigand == 0 || fabsf(c.ppTemp - 1.0f) > 1e-5f ||
-                          (!c.ppResSpec.empty() && c.ppRepel != 0.0f) || c.ppTopSuppress > 0.0f));
-  if (!plActive && !llActive && !ppActive) return;
+                          (!c.ppResSpec.empty() && c.ppRepel != 0.0f) || c.ppTopSuppress > 0.0f || g_st.nAttract > 0));
+  const bool bias2dDiffActive = (g_st.hasPairBias2D && g_st.dPairBias2D != nullptr && c.bias2dDiff != 0);
+  if (!plActive && !llActive && !ppActive && !bias2dDiffActive) return;
 
   const size_t blkElems = (size_t)heads * (size_t)n * (size_t)stride;
   const size_t totElems = (size_t)nblocks * blkElems;
@@ -2695,7 +3172,7 @@ void steer_prepare_diffusion_bias(half* const* biasHalf, int nblocks, int heads,
 
   const int effPpXor = g_st.autoHingeDone ? 1 : c.ppXor;
   const int ppApplyGlobalTemp = g_st.autoHingeDone ? 0 : (c.ppResSpec.empty() ? 1 : c.ppGlobalTemp);
-  const int hasPpResB = c.ppResBSpec.empty() ? 0 : 1;
+  const int hasPpResB = (!c.ppResBSpec.empty() || g_st.nPpResB > 0) ? 1 : 0;
 
   // ToMA-Inverse crossChainMax24K Focal-Anchor Suppression (PL + cross-chain PP)
   float topCapValLog2 = 0.0f;
@@ -2813,8 +3290,10 @@ void steer_prepare_diffusion_bias(half* const* biasHalf, int nblocks, int heads,
         c.plTopCap, topCapValLog2, ppTopCapValLog2, c.plTopPen * kLog2E,
         llActive ? 1 : 0, llInvTemp, c.llRepel * kLog2E,
         ppActive ? 1 : 0, ppInvTemp, c.ppRepel * kLog2E,
-        c.ppMinSep, effPpXor, ppApplyGlobalTemp, hasPpResB, c.ppSameChainOnly,
-        seedHash);
+        c.ppMinSep, effPpXor, ppApplyGlobalTemp, (g_st.nPpRes > 0 ? 1 : 0), hasPpResB, c.ppSameChainOnly,
+        g_st.dCompId, c.compSpec.empty() ? 0 : 1,
+        seedHash,
+        bias2dDiffActive ? g_st.dPairBias2D : nullptr, c.bias2dScale);
   }
   ++g_st.diffPrepCalls;
 }
@@ -2882,6 +3361,12 @@ void steer_finish_fold(cudaStream_t stream) {
               quantilePct(0.50), quantilePct(0.95), quantilePct(0.99),
               (double)maxEps, f30, f50, f90, meanR0, meanR123);
     }
+  }
+  if (g_st.dPairBias2D) {
+    cudaFree(g_st.dPairBias2D);
+    g_st.dPairBias2D = nullptr;
+    g_st.dPairBias2DCap = 0;
+    g_st.hasPairBias2D = false;
   }
   if (g_st.trunkCalls || g_st.diffPrepCalls || g_st.diffRestoreCalls || g_st.randCalls ||
       g_st.chiralCalls || g_st.atomTpCalls || g_st.coordCalls || g_st.funnelCalls ||
@@ -3008,6 +3493,45 @@ void steer_init_atoms(int tokens, int dense, const float* predMask, const int* r
   g_st.nSteeredAtoms = (int)steeredAtoms.size();
   g_st.nLigChains = (int)ligByAsym.size();
 
+  // Cross-chain PPI / Ab-Ag heavy atoms for COORD_VDW when nLigHeavy == 0 && nChains >= 2
+  std::vector<int> ppiMobHeavy, ppiAncHeavy;
+  if (g_st.nLigHeavy == 0 && g_st.nChains >= 2) {
+    std::set<int> mobAsyms;
+    if (g_st.nPpRes > 0 || g_st.nPpInert > 0) {
+      for (int t = 0; t < tokens; ++t) {
+        const uint8_t role = (t < (int)g_st.hRole.size()) ? g_st.hRole[t] : 0;
+        if ((role & (4u | 32u)) != 0u) mobAsyms.insert(asymId ? asymId[t] : 1);
+      }
+    } else {
+      std::map<int, int> polyCnt;
+      for (int t = 0; t < tokens; ++t) {
+        if (!(isLigand && isLigand[t] != 0)) polyCnt[asymId ? asymId[t] : 1]++;
+      }
+      int bestA = -1, bestC = 1000000000;
+      for (const auto& kv : polyCnt) {
+        if (kv.second < bestC) { bestC = kv.second; bestA = kv.first; }
+      }
+      if (bestA >= 0) mobAsyms.insert(bestA);
+    }
+    for (int t = 0; t < tokens; ++t) {
+      const int asy = asymId ? asymId[t] : 1;
+      const uint8_t role = (t < (int)g_st.hRole.size()) ? g_st.hRole[t] : 0;
+      const bool inMob = (g_st.nPpRes > 0 || g_st.nPpInert > 0) ? ((role & (4u | 32u)) != 0u) : (mobAsyms.count(asy) > 0);
+      const bool inAnc = (mobAsyms.count(asy) == 0);
+      if (!inMob && !inAnc) continue;
+      for (int s = 0; s < dense; ++s) {
+        const int a = t * dense + s;
+        if (predMask[a] < 0.5f || refElement[a] <= 1) continue;
+        if (inMob) ppiMobHeavy.push_back(a);
+        else if (inAnc) ppiAncHeavy.push_back(a);
+      }
+    }
+  }
+  uploadIntVec(g_st.dPpiMobHeavy, ppiMobHeavy);
+  uploadIntVec(g_st.dPpiAncHeavy, ppiAncHeavy);
+  g_st.nPpiMobHeavy = (int)ppiMobHeavy.size();
+  g_st.nPpiAncHeavy = (int)ppiAncHeavy.size();
+
   // Optional reference PDB/mmCIF for Kabsch frame (used by COORD_EXCL and FUNNEL)
   const std::string refPath = !c.funnelRef.empty() ? c.funnelRef : c.coordExclRef;
   if (!refPath.empty()) {
@@ -3131,10 +3655,11 @@ void steer_apply_coord_guidance(const float* dIn, float* dOut, float tHat, size_
 
   const bool doLl = (c.coordLl != 0 && g_st.nLigChains >= 2 && g_st.nLigHeavy > 0 && tHat >= 1.0f && tHat <= 30.0f);
   const bool doVdw = (c.coordVdw != 0 && g_st.nLigHeavy > 0 && g_st.nProtHeavy > 0 && tHat >= 0.05f && tHat <= 3.0f);
+  const bool doPpiVdw = (c.coordVdw != 0 && g_st.nLigHeavy == 0 && g_st.nPpiMobHeavy > 0 && g_st.nPpiAncHeavy > 0 && tHat >= 0.03f && tHat <= 3.0f);
   const bool doExcl = (c.coordExclOn && tHat >= 2.0f && tHat <= 25.0f && !g_st.hSteeredHost.empty());
-  if (!doLl && !doVdw && !doExcl) return;
+  if (!doLl && !doVdw && !doPpiVdw && !doExcl) return;
 
-  if (doLl || doVdw) {
+  if (doLl || doVdw || doPpiVdw) {
     if (all3 > g_st.dForceScratchCap) {
       if (g_st.dForceScratch) cudaFree(g_st.dForceScratch);
       cudaMalloc(&g_st.dForceScratch, all3 * sizeof(float));
@@ -3147,16 +3672,24 @@ void steer_apply_coord_guidance(const float* dIn, float* dOut, float tHat, size_
       steerCoordLlK<<<(unsigned)((total + 255u) / 256u), 256, 0, stream>>>(
           dOut, g_st.dForceScratch, g_st.dLigHeavy, g_st.dLigHeavyAsym,
           g_st.nLigHeavy, atoms, ns, c.coordLlK, c.coordLlR);
-      const float rCom = 5.2f;
-      steerCoordLlComK<<<(unsigned)ns, 128, 0, stream>>>(
-          dOut, g_st.dForceScratch, g_st.dLigChainOff, g_st.dLigChainAtoms,
-          g_st.nLigChains, atoms, ns, c.coordLlK, rCom);
+      if (c.coordLlComR > 0.0f) {
+        steerCoordLlComK<<<(unsigned)ns, 128, 0, stream>>>(
+            dOut, g_st.dForceScratch, g_st.dLigChainOff, g_st.dLigChainAtoms,
+            g_st.nLigChains, atoms, ns, c.coordLlK, c.coordLlComR);
+      }
     }
     if (doVdw) {
       const size_t total = (size_t)ns * (size_t)g_st.nLigHeavy;
       steerCoordVdwK<<<(unsigned)((total + 255u) / 256u), 256, 0, stream>>>(
           dOut, g_st.dForceScratch, g_st.dLigHeavy, g_st.nLigHeavy,
           g_st.dProtHeavy, g_st.nProtHeavy, atoms, ns, c.coordVdwK, c.coordVdwR);
+    }
+    if (doPpiVdw) {
+      const float rPpiVdw = c.coordVdwRExplicit ? c.coordVdwR : 2.15f;
+      const size_t total = (size_t)ns * (size_t)g_st.nPpiMobHeavy;
+      steerCoordVdwK<<<(unsigned)((total + 255u) / 256u), 256, 0, stream>>>(
+          dOut, g_st.dForceScratch, g_st.dPpiMobHeavy, g_st.nPpiMobHeavy,
+          g_st.dPpiAncHeavy, g_st.nPpiAncHeavy, atoms, ns, c.coordVdwK, rPpiVdw);
     }
     const float maxDisp = doLl ? std::min(1.5f, std::max(0.35f, 0.25f * tHat)) : 0.35f;
     const size_t totAtoms = atoms * (size_t)ns;
@@ -3310,35 +3843,39 @@ void steer_auto_hinge_from_contacts(const float* contacts, int n, cudaStream_t s
   g_st.autoHingeDone = true;
   cudaMemcpyAsync(g_st.dRole, g_st.hRole.data(), (size_t)n * sizeof(uint8_t), cudaMemcpyHostToDevice, stream);
 
-  // Upload intra-domain guard: protects same-chain D_i == D_j with |res_i - res_j| < 64 (DIAG=2) or cp0 > 0.20
-  const size_t n2 = (size_t)n * (size_t)n;
-  std::vector<uint8_t> hGuard(n2, 0);
-  for (int u = 0; u < m; ++u) {
-    const int ti = protToks[u];
-    const bool di = (g_st.hRole[ti] & 4u) != 0u;
-    for (int v = u + 1; v < m; ++v) {
-      const int tj = protToks[v];
-      if (g_st.hAsym[ti] != g_st.hAsym[tj]) continue;
-      const bool dj = (g_st.hRole[tj] & 4u) != 0u;
-      if (di != dj) continue;
-      const float cp = 0.5f * (contacts[(size_t)ti * (size_t)n + (size_t)tj] +
-                               contacts[(size_t)tj * (size_t)n + (size_t)ti]);
-      if (std::abs(g_st.hResIdx[ti] - g_st.hResIdx[tj]) < 64 || cp > 0.20f) {
-        hGuard[(size_t)ti * (size_t)n + (size_t)tj] = 1u;
-        hGuard[(size_t)tj * (size_t)n + (size_t)ti] = 1u;
+  if (c.hingeGuard == 0) {
+    g_st.hasIntraGuard = false;
+  } else {
+    // Upload intra-domain guard: protects same-chain D_i == D_j with |res_i - res_j| < 64 (DIAG=2) or cp0 > 0.20
+    const size_t n2 = (size_t)n * (size_t)n;
+    std::vector<uint8_t> hGuard(n2, 0);
+    for (int u = 0; u < m; ++u) {
+      const int ti = protToks[u];
+      const bool di = (g_st.hRole[ti] & 4u) != 0u;
+      for (int v = u + 1; v < m; ++v) {
+        const int tj = protToks[v];
+        if (g_st.hAsym[ti] != g_st.hAsym[tj]) continue;
+        const bool dj = (g_st.hRole[tj] & 4u) != 0u;
+        if (di != dj) continue;
+        const float cp = 0.5f * (contacts[(size_t)ti * (size_t)n + (size_t)tj] +
+                                 contacts[(size_t)tj * (size_t)n + (size_t)ti]);
+        if (std::abs(g_st.hResIdx[ti] - g_st.hResIdx[tj]) < 64 || cp > 0.20f) {
+          hGuard[(size_t)ti * (size_t)n + (size_t)tj] = 1u;
+          hGuard[(size_t)tj * (size_t)n + (size_t)ti] = 1u;
+        }
       }
     }
+    if (n2 > g_st.dIntraGuardCap) {
+      if (g_st.dIntraGuard) cudaFree(g_st.dIntraGuard);
+      cudaMalloc(&g_st.dIntraGuard, n2 * sizeof(uint8_t));
+      g_st.dIntraGuardCap = n2;
+    }
+    cudaMemcpyAsync(g_st.dIntraGuard, hGuard.data(), n2 * sizeof(uint8_t), cudaMemcpyHostToDevice, stream);
+    g_st.hasIntraGuard = true;
   }
-  if (n2 > g_st.dIntraGuardCap) {
-    if (g_st.dIntraGuard) cudaFree(g_st.dIntraGuard);
-    cudaMalloc(&g_st.dIntraGuard, n2 * sizeof(uint8_t));
-    g_st.dIntraGuardCap = n2;
-  }
-  cudaMemcpyAsync(g_st.dIntraGuard, hGuard.data(), n2 * sizeof(uint8_t), cudaMemcpyHostToDevice, stream);
-  g_st.hasIntraGuard = true;
 
-  fprintf(stderr, "[STEER_AUTO_HINGE] nProt=%d D1=%d(res %d..%d) D2=%d fiedler_cut=%.4f opmGamma=%.2f(sep>=%d,pass<=%d) triMulGamma=%.2f(pass<=%d)\n",
-          m, nD1, d1MinRes, d1MaxRes, m - nD1, cut, c.opmGamma, c.opmMinSep, c.trunkMaxPass, c.trimulGamma, c.trimulMaxPass);
+  fprintf(stderr, "[STEER_AUTO_HINGE] nProt=%d D1=%d(res %d..%d) D2=%d fiedler_cut=%.4f opmGamma=%.2f(sep>=%d,pass<=%d) triMulGamma=%.2f(pass<=%d) guard=%d\n",
+          m, nD1, d1MinRes, d1MaxRes, m - nD1, cut, c.opmGamma, c.opmMinSep, c.opmMaxPass, c.trimulGamma, c.trimulMaxPass, c.hingeGuard);
 }
 
 static void launchPairDamp(void* pair, const void* zPre, int n, int C, int pairDtype,
@@ -3366,8 +3903,205 @@ void steer_apply_opm_damp(void* pair, const void* zPre, int n, int C, int pairDt
   const auto& c = cfg();
   if (!steer_opm_damping_enabled() || !pair || !zPre || !g_st.dRole || !g_st.dResPos || n != g_st.n) return;
   const int reqCross = (c.autoHinge != 0 || !c.ppResSpec.empty()) ? 1 : 0;
-  launchPairDamp(pair, zPre, n, C, pairDtype, c.opmGamma, c.opmMinSep, c.trunkMaxPass, reqCross, c.ppSameChainOnly, stream);
+  launchPairDamp(pair, zPre, n, C, pairDtype, c.opmGamma, c.opmMinSep, c.opmMaxPass, reqCross, c.ppSameChainOnly, stream);
   ++g_st.opmDampCalls;
+}
+
+int steer_disto_branch_enabled(void) {
+  return cfg().distoBranch != 0 ? 1 : 0;
+}
+
+int steer_disto_log_enabled(void) {
+  return cfg().distoLog != 0 ? 1 : 0;
+}
+
+int steer_pair_suppress_enabled(int pass, int lastPass) {
+  if (g_st.suppressTrunk) return 0;
+  const auto& c = cfg();
+  if (c.pairSuppressAlpha < -10.0f) return 0;
+  const int hi = std::min(c.pairSuppressMaxPass, lastPass);
+  return (pass >= c.pairSuppressMinPass && pass <= hi) ? 1 : 0;
+}
+
+void steer_disto_branch_from_contacts(const float* contacts, int n, int pass, cudaStream_t stream) {
+  const auto& c = cfg();
+  if (!c.distoBranch || !contacts || n != g_st.n || !g_st.dRole) return;
+  int autoMasked = 0;
+  float maxCp = 0.0f;
+  if (g_st.nLigand > 0 && g_st.nMasked == 0) {
+    std::vector<std::pair<float, int>> scores;
+    for (int j = 0; j < n; ++j) {
+      if ((g_st.hRole[j] & 16u) != 0u) continue;
+      float mx = 0.0f;
+      for (int i = 0; i < n; ++i) {
+        if ((g_st.hRole[i] & 3u) != 2u) continue;
+        float v = 0.5f * (contacts[(size_t)i * (size_t)n + (size_t)j] + contacts[(size_t)j * (size_t)n + (size_t)i]);
+        if (v > mx) mx = v;
+      }
+      if (mx > maxCp) maxCp = mx;
+      scores.push_back({mx, j});
+    }
+    std::sort(scores.begin(), scores.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (const auto& sc : scores) {
+      if (sc.first >= c.distoThr && autoMasked < c.distoTopK) {
+        g_st.hRole[sc.second] = (uint8_t)((g_st.hRole[sc.second] & ~3u) | 1u);
+        ++autoMasked;
+      }
+    }
+    if (autoMasked == 0 && maxCp >= 0.08f) {
+      for (int k = 0; k < std::min(16, (int)scores.size()); ++k) {
+        if (scores[k].first >= 0.05f) {
+          g_st.hRole[scores[k].second] = (uint8_t)((g_st.hRole[scores[k].second] & ~3u) | 1u);
+          ++autoMasked;
+        }
+      }
+    }
+    if (autoMasked > 0) {
+      g_st.nMasked = autoMasked;
+      cudaMemcpyAsync(g_st.dRole, g_st.hRole.data(), (size_t)n * sizeof(uint8_t), cudaMemcpyHostToDevice, stream);
+    }
+  } else if (g_st.nLigand == 0 && g_st.nPpRes > 0 && g_st.nPpResB == 0) {
+    std::vector<std::pair<float, int>> scores;
+    for (int j = 0; j < n; ++j) {
+      if ((g_st.hRole[j] & (16u | 4u | 32u)) != 0u) continue;
+      float mx = 0.0f;
+      for (int i = 0; i < n; ++i) {
+        if ((g_st.hRole[i] & 4u) == 0u || g_st.hAsym[i] == g_st.hAsym[j]) continue;
+        float v = 0.5f * (contacts[(size_t)i * (size_t)n + (size_t)j] + contacts[(size_t)j * (size_t)n + (size_t)i]);
+        if (v > mx) mx = v;
+      }
+      if (mx > maxCp) maxCp = mx;
+      scores.push_back({mx, j});
+    }
+    std::sort(scores.begin(), scores.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (const auto& sc : scores) {
+      if (sc.first >= c.distoThr && autoMasked < c.distoTopK) {
+        g_st.hRole[sc.second] |= 8u;
+        ++autoMasked;
+      }
+    }
+    if (autoMasked == 0 && maxCp >= 0.08f) {
+      for (int k = 0; k < std::min(16, (int)scores.size()); ++k) {
+        if (scores[k].first >= 0.05f) {
+          g_st.hRole[scores[k].second] |= 8u;
+          ++autoMasked;
+        }
+      }
+    }
+    if (autoMasked > 0) {
+      g_st.nPpResB = autoMasked;
+      cudaMemcpyAsync(g_st.dRole, g_st.hRole.data(), (size_t)n * sizeof(uint8_t), cudaMemcpyHostToDevice, stream);
+      if (g_st.dHasPpResB) {
+        int one = 1;
+        cudaMemcpyAsync(g_st.dHasPpResB, &one, sizeof(int), cudaMemcpyHostToDevice, stream);
+      }
+    }
+  }
+  fprintf(stderr, "[STEER_DISTO_BRANCH] pass=%d autoMasked=%d maxCp=%.3f\n", pass, autoMasked, maxCp);
+}
+
+void steer_disto_log_from_contacts(const float* contacts, int n, int pass, int lastPass) {
+  if (!cfg().distoLog || !contacts || n != g_st.n) return;
+  float decoyMax = 0.0f, altMax = 0.0f;
+  double decoySum = 0.0;
+  int decoyCnt = 0;
+  const bool plMode = (g_st.nLigand > 0);
+  for (int i = 0; i < n; ++i) {
+    const uint8_t ri = g_st.hRole[i];
+    if (plMode) {
+      if ((ri & 3u) != 2u) continue;
+      for (int j = 0; j < n; ++j) {
+        const uint8_t rj = g_st.hRole[j];
+        if ((rj & 16u) != 0u) continue;
+        float v = 0.5f * (contacts[(size_t)i * (size_t)n + (size_t)j] + contacts[(size_t)j * (size_t)n + (size_t)i]);
+        if ((rj & 3u) == 1u) {
+          if (v > decoyMax) decoyMax = v;
+          decoySum += v; ++decoyCnt;
+        } else {
+          if (v > altMax) altMax = v;
+        }
+      }
+    } else if (g_st.nPpRes > 0) {
+      if ((ri & 4u) == 0u) continue;
+      for (int j = 0; j < n; ++j) {
+        const uint8_t rj = g_st.hRole[j];
+        if ((rj & (16u | 4u | 32u)) != 0u || g_st.hAsym[i] == g_st.hAsym[j]) continue;
+        float v = 0.5f * (contacts[(size_t)i * (size_t)n + (size_t)j] + contacts[(size_t)j * (size_t)n + (size_t)i]);
+        if ((rj & 8u) != 0u) {
+          if (v > decoyMax) decoyMax = v;
+          decoySum += v; ++decoyCnt;
+        } else {
+          if (v > altMax) altMax = v;
+        }
+      }
+    }
+  }
+  const float decoyMean = (decoyCnt > 0) ? (float)(decoySum / (double)decoyCnt) : 0.0f;
+  fprintf(stderr, "[STEER_DISTO] pass=%d/%d decoyMax=%.3f decoyMean=%.3f altMax=%.3f\n",
+          pass, lastPass, decoyMax, decoyMean, altMax);
+}
+
+void steer_apply_pair_suppress(void* pair, int n, int C, int pairDtype, int pass, int lastPass,
+                               cudaStream_t stream) {
+  const auto& c = cfg();
+  if (!steer_pair_suppress_enabled(pass, lastPass) || !pair || !g_st.dRole || !g_st.dResPos || n != g_st.n || C <= 0) return;
+  const int hasPpResB = (g_st.nPpResB > 0) ? 1 : 0;
+  if (g_st.nMasked == 0 && !hasPpResB && g_st.nPpInert == 0) return;
+  const size_t total = (size_t)n * (size_t)n * (size_t)C;
+  const unsigned grid = (unsigned)((total + 255u) / 256u);
+  if (pairDtype == 0) {
+    steerSuppressDecoyPairK<float><<<grid, 256, 0, stream>>>(pair, g_st.dRole, g_st.dResPos, n, C, c.pairSuppressAlpha, hasPpResB);
+  } else if (pairDtype == 1) {
+    steerSuppressDecoyPairK<__nv_bfloat16><<<grid, 256, 0, stream>>>(pair, g_st.dRole, g_st.dResPos, n, C, c.pairSuppressAlpha, hasPpResB);
+  } else {
+    steerSuppressDecoyPairK<half><<<grid, 256, 0, stream>>>(pair, g_st.dRole, g_st.dResPos, n, C, c.pairSuppressAlpha, hasPpResB);
+  }
+}
+
+void steer_reinit_after_swap_batch(int nD, int dense, const int* asymId, const int* isLigand,
+                                   const int* residueIndex, const float* refPos, const float* refMask,
+                                   const float* predMask, const int* refElement, const int* refSpaceUid,
+                                   const int* atomNameChars, cudaStream_t stream) {
+  if (!steerAnyActive() || nD <= 0) return;
+  // Save residue-level roles (including any DISTO_BRANCH auto-masked bits) keyed by (asym, resIdx)
+  std::map<std::pair<int, int>, uint8_t> savedRole;
+  for (int i = 0; i < g_st.n && i < (int)g_st.hRole.size(); ++i) {
+    savedRole[{g_st.hAsym[i], g_st.hResIdx[i]}] = g_st.hRole[i];
+  }
+  const uint64_t seed = g_st.foldSeed;
+  steer_init_fold(nD, asymId, isLigand, residueIndex, seed, stream);
+  if (g_st.dRole && !savedRole.empty()) {
+    int nMasked = 0, nPpResB = 0;
+    for (int i = 0; i < nD; ++i) {
+      auto it = savedRole.find({g_st.hAsym[i], g_st.hResIdx[i]});
+      if (it != savedRole.end()) {
+        uint8_t sr = it->second;
+        if ((sr & 3u) == 1u && (g_st.hRole[i] & 16u) == 0u) {
+          g_st.hRole[i] = (uint8_t)((g_st.hRole[i] & ~3u) | 1u);
+          ++nMasked;
+        }
+        if ((sr & 8u) != 0u) {
+          g_st.hRole[i] |= 8u;
+          ++nPpResB;
+        }
+      }
+    }
+    if (nMasked > g_st.nMasked) g_st.nMasked = nMasked;
+    if (nPpResB > g_st.nPpResB) g_st.nPpResB = nPpResB;
+    cudaMemcpyAsync(g_st.dRole, g_st.hRole.data(), (size_t)nD * sizeof(uint8_t), cudaMemcpyHostToDevice, stream);
+    if (g_st.dHasPpResB && g_st.nPpResB > 0) {
+      int one = 1;
+      cudaMemcpyAsync(g_st.dHasPpResB, &one, sizeof(int), cudaMemcpyHostToDevice, stream);
+    }
+  }
+  if (cfg().chiralFix && refPos && refMask && refElement && refSpaceUid) {
+    steer_init_chiral(nD, dense, refPos, refMask, refElement, refSpaceUid, isLigand, stream);
+  }
+  if (predMask && refElement) {
+    steer_init_atoms(nD, dense, predMask, refElement, atomNameChars, asymId, isLigand, residueIndex, stream);
+  }
+  fprintf(stderr, "[STEER_SWAP_BATCH] reinit nD=%d dense=%d nMasked=%d nPpResB=%d nLigHeavy=%d\n",
+          nD, dense, g_st.nMasked, g_st.nPpResB, g_st.nLigHeavy);
 }
 
 void steer_apply_trimul_damp(void* pair, const void* zPre, int n, int C, int pairDtype,
@@ -3476,6 +4210,520 @@ void steer_apply_funnel_probe(const float* dIn, float* dOut, float tHat, size_t 
   }
   cudaMemcpyAsync(dOut, host.data(), all3 * sizeof(float), cudaMemcpyHostToDevice, stream);
   ++g_st.funnelCalls;
+}
+
+static std::string diagAsymName(int asym) {
+  int n = std::max(1, asym);
+  std::string out;
+  while (n > 0) {
+    int rem = (n - 1) % 26;
+    n = (n - 1) / 26;
+    out.push_back((char)('A' + rem));
+  }
+  std::reverse(out.begin(), out.end());
+  return out;
+}
+
+static void scanCrossCompDiag(const float* contacts, int n,
+                              std::vector<SteerState::DiagPairRec>& outTop8,
+                              float& outAltMax) {
+  outTop8.clear();
+  outAltMax = 0.0f;
+  const size_t totalElems = (size_t)n * (size_t)n;
+  const bool hasComp = (g_st.hCompId.size() >= (size_t)n);
+  const bool hasAsym = (g_st.hAsym.size() >= (size_t)n);
+  const bool hasRes  = (g_st.hResIdx.size() >= (size_t)n);
+  const bool hasBias = (g_st.hBias2D.size() == totalElems);
+  const int kTop = 8;
+  outTop8.reserve(kTop + 1);
+  for (int i = 0; i < n; ++i) {
+    const size_t rowOff = (size_t)i * (size_t)n;
+    const int ci = hasComp ? g_st.hCompId[i] : (hasAsym ? g_st.hAsym[i] : 0);
+    for (int j = i + 5; j < n; ++j) {
+      const int cj = hasComp ? g_st.hCompId[j] : (hasAsym ? g_st.hAsym[j] : 0);
+      if (hasComp && ci == cj) continue;
+      const size_t idx = rowOff + (size_t)j;
+      const float p = contacts[idx];
+      const float b = hasBias ? g_st.hBias2D[idx] : 0.0f;
+      if (b <= 0.0f && b >= -0.5f && p > outAltMax) outAltMax = p;
+      if ((int)outTop8.size() < kTop || p > outTop8.back().p) {
+        SteerState::DiagPairRec rec;
+        rec.i = i;
+        rec.j = j;
+        rec.asymI = hasAsym ? g_st.hAsym[i] : 1;
+        rec.resI  = hasRes  ? g_st.hResIdx[i] : (i + 1);
+        rec.asymJ = hasAsym ? g_st.hAsym[j] : 1;
+        rec.resJ  = hasRes  ? g_st.hResIdx[j] : (j + 1);
+        rec.p = p;
+        rec.b = b;
+        outTop8.push_back(rec);
+        std::sort(outTop8.begin(), outTop8.end(),
+                  [](const SteerState::DiagPairRec& a, const SteerState::DiagPairRec& b) { return a.p > b.p; });
+        if ((int)outTop8.size() > kTop) outTop8.pop_back();
+      }
+    }
+  }
+}
+
+static void writeDiagPairArray(FILE* f, const std::vector<SteerState::DiagPairRec>& arr) {
+  fprintf(f, "[");
+  for (size_t k = 0; k < arr.size(); ++k) {
+    const auto& r = arr[k];
+    if (k > 0) fprintf(f, ",");
+    fprintf(f, "{\"i\":%d,\"j\":%d,\"chain_i\":\"%s\",\"res_i\":%d,\"chain_j\":\"%s\",\"res_j\":%d,\"p\":%.4f,\"b\":%.3f}",
+            r.i, r.j, diagAsymName(r.asymI).c_str(), r.resI,
+            diagAsymName(r.asymJ).c_str(), r.resJ, r.p, r.b);
+  }
+  fprintf(f, "]");
+}
+
+static void writeThermostatDiagJson(int rStop, const char* stopReason) {
+  const auto& c = cfg();
+  if (c.diagJson.empty() || g_st.diagWritten) return;
+  FILE* f = fopen(c.diagJson.c_str(), "w");
+  if (!f) {
+    fprintf(stderr, "[steer-diag] WARN: cannot open %s for writing\n", c.diagJson.c_str());
+    return;
+  }
+  const int clean = (g_st.adaptReleasePass >= 0 && rStop > g_st.adaptReleasePass)
+                        ? (rStop - g_st.adaptReleasePass)
+                        : 0;
+  fprintf(f, "{\"stop_reason\":\"%s\",", stopReason ? stopReason : "CAP");
+  if (g_st.adaptReleasePass >= 0) fprintf(f, "\"p_star\":%d,", g_st.adaptReleasePass);
+  else fprintf(f, "\"p_star\":null,");
+  fprintf(f, "\"r_stop\":%d,\"clean_passes\":%d,", rStop, clean);
+  if (g_st.adaptReleasePass >= 0) fprintf(f, "\"release_mw\":%.4f,", g_st.adaptReleaseMSeed);
+  else fprintf(f, "\"release_mw\":null,");
+  fprintf(f, "\"cap_pairs\":%d,\"n_pos\":%zu,\"n_neg\":%zu,\"reverted_to_peak\":%s,\"passes\":[",
+          g_st.adaptEffCap, g_st.posIdx.size(), g_st.negIdx.size(),
+          (c.adaptRevertSnap && stopReason && std::strcmp(stopReason, "SNAPBACK") == 0) ? "true" : "false");
+  for (size_t k = 0; k < g_st.diagPasses.size(); ++k) {
+    const auto& p = g_st.diagPasses[k];
+    if (k > 0) fprintf(f, ",");
+    fprintf(f, "{\"pass\":%d,\"stage\":\"%c\",\"clean\":%d,\"mw_cap\":%.4f,\"mw_raw\":%.4f,\"mw_bar\":%.4f,\"m_neg_mean\":%.4f,\"m_neg_max\":%.4f,\"m_alt_max\":%.4f}",
+            p.pass, p.stage, p.clean, p.mwCap, p.mwRaw, p.mwBar, p.mNegMean, p.mNegMax, p.mAltMax);
+  }
+  fprintf(f, "],\"keyframes\":{\"0\":");
+  writeDiagPairArray(f, g_st.diagKf0);
+  if (!g_st.diagKfPStar.empty()) {
+    fprintf(f, ",\"p_star\":");
+    writeDiagPairArray(f, g_st.diagKfPStar);
+  }
+  if (!g_st.diagKfRStop.empty()) {
+    fprintf(f, ",\"r_stop\":");
+    writeDiagPairArray(f, g_st.diagKfRStop);
+  }
+  fprintf(f, "}}\n");
+  fclose(f);
+  g_st.diagWritten = true;
+}
+
+int steer_adaptive_release_enabled(int pass) {
+  const auto& c = cfg();
+  if (c.adaptScout) {
+    return (pass >= 2) ? 1 : 0;
+  }
+  if (!g_st.hasPairBias2D) return 0;
+  if (!c.adaptRelease) {
+    return !c.diagJson.empty() ? 1 : 0;
+  }
+  if (c.adaptMode == "plateau" || c.adaptMode == "universal") {
+    return (pass >= 0) ? 1 : 0;
+  }
+  if (g_st.adaptReleased) return 0;
+  if (pass < c.bias2dPassLo || pass > g_cfg.bias2dPassHi) return 0;
+  return 1;
+}
+
+int steer_adaptive_should_stop(void) {
+  return g_st.adaptStopNow ? 1 : 0;
+}
+
+int steer_adaptive_aborted(void) {
+  return g_st.adaptAborted ? 1 : 0;
+}
+
+int steer_adaptive_revert_action(void) {
+  const int a = g_st.adaptRevertAction;
+  g_st.adaptRevertAction = 0;
+  return a;
+}
+
+float steer_adaptive_peak_m_seed(void) {
+  return g_st.adaptReleaseMSeed;
+}
+
+void steer_adaptive_release_check(const float* contacts, int n, int pass, int lastPass,
+                                  cudaStream_t stream) {
+  const auto& c = cfg();
+  if (!contacts || n <= 0 || (g_st.n > 0 && n != g_st.n)) return;
+  const size_t totalElems = (size_t)n * (size_t)n;
+
+  // Mode 1: Adaptive Repelled Scout (AF3_STEER_ADAPT_SCOUT=1)
+  if (c.adaptScout) {
+    if (pass < 2) return;
+    float maxNovel = 0.0f;
+    const bool useNegMask = (g_st.hasPairBias2D && !g_st.negIdx.empty() && g_st.negMask.size() == totalElems);
+    const bool hasRole = (g_st.hRole.size() >= (size_t)n);
+    const bool hasAsym = (g_st.hAsym.size() >= (size_t)n);
+    const bool isLigMode = (g_st.nLigand > 0);
+    const bool isPpMode  = (!isLigMode && g_st.nPpRes > 0);
+    for (int i = 0; i < n; ++i) {
+      const size_t rowOff = (size_t)i * (size_t)n;
+      const uint8_t ri = hasRole ? g_st.hRole[i] : 0u;
+      const int ai = hasAsym ? g_st.hAsym[i] : 0;
+      for (int j = i + 5; j < n; ++j) {
+        const size_t idx = rowOff + (size_t)j;
+        const uint8_t rj = hasRole ? g_st.hRole[j] : 0u;
+        const int aj = hasAsym ? g_st.hAsym[j] : 0;
+        // Restrict strictly to cross-interface pairs (avoid intra-protein folding contacts!)
+        if (isLigMode) {
+          const bool iLig = ((ri & 3u) == 2u);
+          const bool jLig = ((rj & 3u) == 2u);
+          const bool iProt = ((ri & 16u) == 0u);
+          const bool jProt = ((rj & 16u) == 0u);
+          if (!((iLig && jProt) || (jLig && iProt))) continue;
+          if (!useNegMask && g_st.nMasked > 0) {
+            if ((iLig && (rj & 3u) == 1u) || (jLig && (ri & 3u) == 1u)) continue;
+          }
+        } else if (isPpMode) {
+          if (hasAsym && ai == aj) continue;
+          const bool iFoc = ((ri & 4u) != 0u);
+          const bool jFoc = ((rj & 4u) != 0u);
+          if (iFoc == jFoc) continue;
+          if ((ri & 16u) != 0u || (rj & 16u) != 0u) continue;
+          if (!useNegMask && g_st.nPpResB > 0) {
+            if ((iFoc && (rj & 8u) != 0u) || (jFoc && (ri & 8u) != 0u)) continue;
+          }
+        } else {
+          if (hasAsym && ai == aj) continue;
+        }
+        if (useNegMask && g_st.negMask[idx]) continue;
+        const float v = contacts[idx];
+        if (v > maxNovel) maxNovel = v;
+      }
+    }
+    fprintf(stderr, "[steer-scout] pass=%d/%d max_novel=%.3f (neg=%zu)\n",
+            pass, lastPass, maxNovel, g_st.negIdx.size());
+    if (maxNovel >= 0.15f) {
+      g_st.adaptStopNow = true;
+      fprintf(stderr, "[steer-scout] EARLY_PEAK pass=%d max_novel=%.3f\n", pass, maxNovel);
+    }
+    return;
+  }
+
+  if (!g_st.hasPairBias2D) return;
+  const bool emitDiag = !c.diagJson.empty();
+  double sumDecoy = 0.0;
+  float maxDecoy = 0.0f;
+  for (size_t idx : g_st.negIdx) {
+    if (idx < totalElems) {
+      const float v = contacts[idx];
+      sumDecoy += (double)v;
+      if (v > maxDecoy) maxDecoy = v;
+    }
+  }
+  const float mDecoy = !g_st.negIdx.empty() ? (float)(sumDecoy / (double)g_st.negIdx.size()) : 0.0f;
+
+  // Sustained exclusion telemetry-only mode (AF3_STEER_ADAPT_RELEASE=0 + AF3_STEER_DIAG_JSON)
+  if (!c.adaptRelease) {
+    if (emitDiag) {
+      std::vector<SteerState::DiagPairRec> top8;
+      float mAltMax = 0.0f;
+      scanCrossCompDiag(contacts, n, top8, mAltMax);
+      SteerState::DiagPassRec dp;
+      dp.pass = pass;
+      dp.stage = 'A';
+      dp.clean = 0;
+      dp.mwCap = 1.0f;
+      dp.mwRaw = 1.0f;
+      dp.mwBar = 1.0f;
+      dp.mNegMean = mDecoy;
+      dp.mNegMax = maxDecoy;
+      dp.mAltMax = mAltMax;
+      g_st.diagPasses.push_back(dp);
+      if (pass == 0) g_st.diagKf0 = top8;
+      if (pass >= lastPass) {
+        g_st.diagKfRStop = top8;
+        writeThermostatDiagJson(pass, "SUSTAINED");
+      }
+    }
+    return;
+  }
+
+  double sumSeed = 0.0;
+  for (size_t idx : g_st.posIdx) {
+    if (idx < totalElems) sumSeed += contacts[idx];
+  }
+  const float mSeed = !g_st.posIdx.empty() ? (float)(sumSeed / (double)g_st.posIdx.size()) : 1.0f;
+
+  // Mode 2a: Universal Capacity-Normalized Exhaustive-Partition Thermostat
+  if (c.adaptMode == "universal") {
+    double wSeed = 0.0;
+    const size_t nPos = g_st.posIdx.size();
+    for (size_t k = 0; k < nPos; ++k) {
+      const size_t idx = g_st.posIdx[k];
+      if (idx < totalElems) wSeed += (double)g_st.posW[k] * (double)contacts[idx];
+    }
+    const float mwRaw = (g_st.posWSum > 0.0) ? (float)(wSeed / g_st.posWSum) : 1.0f;
+    float mw = mwRaw;
+    if (g_st.adaptEffCap > 0 && (int)nPos > g_st.adaptEffCap) {
+      std::vector<std::pair<float, float>> wpPairs;
+      wpPairs.reserve(nPos);
+      for (size_t k = 0; k < nPos; ++k) {
+        const size_t idx = g_st.posIdx[k];
+        const float p = (idx < totalElems) ? contacts[idx] : 0.0f;
+        const float w = g_st.posW[k];
+        wpPairs.push_back({w * p, w});
+      }
+      const int capK = g_st.adaptEffCap;
+      std::nth_element(wpPairs.begin(), wpPairs.begin() + capK, wpPairs.end(),
+                       [](const std::pair<float, float>& a, const std::pair<float, float>& b) {
+                         return a.first > b.first;
+                       });
+      double topWP = 0.0, topW = 0.0;
+      for (int k = 0; k < capK; ++k) {
+        topWP += (double)wpPairs[k].first;
+        topW += (double)wpPairs[k].second;
+      }
+      mw = (topW > 1e-8) ? (float)(topWP / topW) : 0.0f;
+    }
+
+    if ((int)g_st.adaptMSeedHist.size() <= pass) {
+      g_st.adaptMSeedHist.resize((size_t)pass + 1, mw);
+    }
+    g_st.adaptMSeedHist[pass] = mw;
+    const float mw0 = g_st.adaptMSeedHist[0];
+    const float dmw = mw - mw0;
+    const int mStart = std::max(0, pass - 2);
+    float mwBar = 0.0f;
+    for (int k = mStart; k <= pass; ++k) mwBar += g_st.adaptMSeedHist[k];
+    mwBar /= (float)(pass - mStart + 1);
+    const float dmwBar = mwBar - mw0;
+    if ((int)g_st.adaptMSeedBarHist.size() <= pass) {
+      g_st.adaptMSeedBarHist.resize((size_t)pass + 1, mwBar);
+    }
+    g_st.adaptMSeedBarHist[pass] = mwBar;
+
+    std::vector<SteerState::DiagPairRec> top8;
+    float mAltMax = 0.0f;
+    if (emitDiag) {
+      scanCrossCompDiag(contacts, n, top8, mAltMax);
+      SteerState::DiagPassRec dp;
+      dp.pass = pass;
+      dp.stage = g_st.adaptReleased ? 'B' : 'A';
+      dp.clean = (g_st.adaptReleased && g_st.adaptReleasePass >= 0) ? (pass - g_st.adaptReleasePass) : 0;
+      dp.mwCap = mw;
+      dp.mwRaw = mwRaw;
+      dp.mwBar = mwBar;
+      dp.mNegMean = mDecoy;
+      dp.mNegMax = maxDecoy;
+      dp.mAltMax = mAltMax;
+      g_st.diagPasses.push_back(dp);
+      if (pass == 0) g_st.diagKf0 = top8;
+    }
+
+    const char* stopCode = nullptr;
+    if (!g_st.adaptReleased) {
+      const float gBar = (pass >= 3) ? (g_st.adaptMSeedHist[pass] - g_st.adaptMSeedHist[pass - 3]) / 3.0f : 9.99f;
+      if (pass >= 3) {
+        fprintf(stderr, "[steer-adaptive] pass=%d/%d stage=A mw=%.3f mw_raw=%.3f mw0=%.3f dmw=%.3f mw_bar=%.3f dmw_bar=%.3f g_bar=%.4f (%zu pairs cap=%d)\n",
+                pass, lastPass, mw, mwRaw, mw0, dmw, mwBar, dmwBar, gBar, g_st.posIdx.size(), g_st.adaptEffCap);
+      } else {
+        fprintf(stderr, "[steer-adaptive] pass=%d/%d stage=A mw=%.3f mw_raw=%.3f mw0=%.3f dmw=%.3f mw_bar=%.3f dmw_bar=%.3f g_bar=NA (%zu pairs cap=%d)\n",
+                pass, lastPass, mw, mwRaw, mw0, dmw, mwBar, dmwBar, g_st.posIdx.size(), g_st.adaptEffCap);
+      }
+      const bool earlyRel = (pass >= 3 && pass < 10 && gBar <= 0.015f && mw >= 0.12f && (dmw >= 0.05f || mw >= 0.20f));
+      const bool exhSplit = ((pass >= 10 && gBar <= 0.005f) || pass == 12);
+      if (earlyRel) {
+        g_cfg.bias2dPassHi = pass;
+        g_st.adaptReleased = true;
+        g_st.adaptReleasePass = pass;
+        g_st.adaptReleaseMSeed = mw;
+        if (emitDiag) g_st.diagKfPStar = top8;
+        if (c.adaptRevertSnap) g_st.adaptRevertAction = 1;
+        if (g_st.dBias2dPassHi) {
+          int hi = pass;
+          cudaMemcpyAsync(g_st.dBias2dPassHi, &hi, sizeof(int), cudaMemcpyHostToDevice, stream);
+        }
+        fprintf(stderr, "[steer-adaptive] RELEASED_PLATEAU pass=%d mw=%.3f dmw=%.3f g_bar=%.4f reason=early\n",
+                pass, mw, dmw, gBar);
+      } else if (exhSplit) {
+        if (mwBar < 0.12f && dmwBar <= 0.015f) {
+          g_st.adaptStopNow = true;
+          g_st.adaptAborted = true;
+          stopCode = "ABORT_NOISE";
+          fprintf(stderr, "[steer-adaptive] ABORT_NOISE pass=%d mw=%.3f dmw_bar=%.4f g_bar=%.4f\n",
+                  pass, mw, dmwBar, gBar);
+        } else {
+          g_cfg.bias2dPassHi = pass;
+          g_st.adaptReleased = true;
+          g_st.adaptReleasePass = pass;
+          g_st.adaptReleaseMSeed = mw;
+          if (emitDiag) g_st.diagKfPStar = top8;
+          if (c.adaptRevertSnap) g_st.adaptRevertAction = 1;
+          if (g_st.dBias2dPassHi) {
+            int hi = pass;
+            cudaMemcpyAsync(g_st.dBias2dPassHi, &hi, sizeof(int), cudaMemcpyHostToDevice, stream);
+          }
+          fprintf(stderr, "[steer-adaptive] RELEASED_PLATEAU pass=%d mw=%.3f dmw_bar=%.4f g_bar=%.4f reason=split\n",
+                  pass, mw, dmwBar, gBar);
+        }
+      }
+    } else {
+      const int cleanCnt = pass - g_st.adaptReleasePass;
+      fprintf(stderr, "[steer-adaptive] pass=%d/%d stage=B clean=%d mw=%.3f mw_bar=%.3f peak=%.3f\n",
+              pass, lastPass, cleanCnt, mw, mwBar, g_st.adaptReleaseMSeed);
+      if (cleanCnt >= 4 && (mwBar < 0.5f * g_st.adaptReleaseMSeed || mwBar < 0.05f)) {
+        g_st.adaptStopNow = true;
+        if (c.adaptRevertSnap) g_st.adaptRevertAction = 2;
+        else g_st.adaptAborted = true;
+        stopCode = "SNAPBACK";
+        fprintf(stderr, "[steer-adaptive] SNAPBACK pass=%d mw_bar=%.3f peak=%.3f revert=%d\n",
+                pass, mwBar, g_st.adaptReleaseMSeed, c.adaptRevertSnap);
+      } else if (cleanCnt >= 6) {
+        const float dmBar = (pass >= 3) ? fabsf(mwBar - g_st.adaptMSeedBarHist[pass - 3]) : 9.99f;
+        if (dmBar < 0.015f || cleanCnt >= 12) {
+          g_st.adaptStopNow = true;
+          stopCode = "CONVERGED_PLATEAU";
+          fprintf(stderr, "[steer-adaptive] CONVERGED_PLATEAU pass=%d clean=%d mw_bar=%.3f dm_bar=%.4f\n",
+                  pass, cleanCnt, mwBar, dmBar);
+        }
+      }
+    }
+    if (emitDiag && (stopCode != nullptr || pass >= lastPass)) {
+      g_st.diagKfRStop = top8;
+      writeThermostatDiagJson(pass, stopCode ? stopCode : "CAP");
+    }
+    return;
+  }
+
+  // Mode 2: Two-Stage Rolling-Average Plateau Thermostat
+  if (c.adaptMode == "plateau") {
+    if ((int)g_st.adaptMSeedHist.size() <= pass) {
+      g_st.adaptMSeedHist.resize((size_t)pass + 1, mSeed);
+    }
+    g_st.adaptMSeedHist[pass] = mSeed;
+
+    if (!g_st.adaptReleased) {
+      const float gBar = (pass >= 3) ? (g_st.adaptMSeedHist[pass] - g_st.adaptMSeedHist[pass - 3]) / 3.0f : 9.99f;
+      if (pass >= 3) {
+        fprintf(stderr, "[steer-adaptive] pass=%d/%d stage=A m_seed=%.3f (%zu pairs) m_decoy=%.3f (%zu pairs) g_bar=%.4f\n",
+                pass, lastPass, mSeed, g_st.posIdx.size(), mDecoy, g_st.negIdx.size(), gBar);
+      } else {
+        fprintf(stderr, "[steer-adaptive] pass=%d/%d stage=A m_seed=%.3f (%zu pairs) m_decoy=%.3f (%zu pairs) g_bar=NA\n",
+                pass, lastPass, mSeed, g_st.posIdx.size(), mDecoy, g_st.negIdx.size());
+      }
+      const bool abortHit = c.adaptRevertSnap
+          ? (pass >= 10 && mSeed < 0.015f && gBar <= 0.002f)
+          : (pass >= 4 && mSeed < 0.05f && gBar <= 0.01f);
+      if (abortHit) {
+        g_st.adaptStopNow = true;
+        g_st.adaptAborted = true;
+        fprintf(stderr, "[steer-adaptive] ABORT_NOISE pass=%d m_seed=%.3f g_bar=%.4f\n",
+                pass, mSeed, gBar);
+      } else if (pass >= 3 && gBar <= 0.015f && mSeed >= 0.12f) {
+        g_cfg.bias2dPassHi = pass;
+        g_st.adaptReleased = true;
+        g_st.adaptReleasePass = pass;
+        g_st.adaptReleaseMSeed = mSeed;
+        if (c.adaptRevertSnap) g_st.adaptRevertAction = 1;
+        if (g_st.dBias2dPassHi) {
+          int hi = pass;
+          cudaMemcpyAsync(g_st.dBias2dPassHi, &hi, sizeof(int), cudaMemcpyHostToDevice, stream);
+        }
+        fprintf(stderr, "[steer-adaptive] RELEASED_PLATEAU pass=%d m_seed=%.3f g_bar=%.4f\n",
+                pass, mSeed, gBar);
+        fprintf(stderr, "[steer-adaptive] RELEASED at pass=%d -> clean passes %d..%d!\n",
+                pass, pass + 1, lastPass);
+      }
+    } else {
+      double dpSum = 0.0;
+      size_t dpCnt = 0;
+      if (g_st.adaptPrevCp.size() == totalElems) {
+        for (int i = 0; i < n; ++i) {
+          const size_t rowOff = (size_t)i * (size_t)n;
+          for (int j = i + 5; j < n; ++j) {
+            const size_t idx = rowOff + (size_t)j;
+            const float curV = contacts[idx];
+            const float prevV = g_st.adaptPrevCp[idx];
+            if (curV > 0.05f || prevV > 0.05f) {
+              dpSum += (double)fabsf(curV - prevV);
+              ++dpCnt;
+            }
+          }
+        }
+      }
+      const float dp = (dpCnt > 0) ? (float)(dpSum / (double)dpCnt) : 0.0f;
+      g_st.adaptDpHist.push_back(dp);
+      const size_t dLen = g_st.adaptDpHist.size();
+      const size_t dStart = (dLen >= 3) ? (dLen - 3) : 0;
+      float dpBar = 0.0f;
+      for (size_t k = dStart; k < dLen; ++k) dpBar += g_st.adaptDpHist[k];
+      dpBar /= (float)(dLen - dStart);
+
+      const int mStart = std::max(0, pass - 2);
+      float mSeedBar = 0.0f;
+      for (int k = mStart; k <= pass; ++k) mSeedBar += g_st.adaptMSeedHist[k];
+      mSeedBar /= (float)(pass - mStart + 1);
+      if ((int)g_st.adaptMSeedBarHist.size() <= pass) {
+        g_st.adaptMSeedBarHist.resize((size_t)pass + 1, mSeedBar);
+      }
+      g_st.adaptMSeedBarHist[pass] = mSeedBar;
+
+      const int cleanCnt = pass - g_st.adaptReleasePass;
+      fprintf(stderr, "[steer-adaptive] pass=%d/%d stage=B clean=%d m_seed=%.3f m_seed_bar=%.3f dp=%.4f dp_bar=%.4f\n",
+              pass, lastPass, cleanCnt, mSeed, mSeedBar, dp, dpBar);
+      if (c.adaptRevertSnap) {
+        if (cleanCnt >= 4 && (mSeedBar < 0.5f * g_st.adaptReleaseMSeed || mSeedBar < 0.05f)) {
+          g_st.adaptStopNow = true;
+          if (c.adaptRevertSnap) g_st.adaptRevertAction = 2;
+          else g_st.adaptAborted = true;
+          fprintf(stderr, "[steer-adaptive] SNAPBACK pass=%d m_seed_bar=%.3f peak=%.3f revert=%d\n",
+                  pass, mSeedBar, g_st.adaptReleaseMSeed, c.adaptRevertSnap);
+        } else if (cleanCnt >= 6) {
+          const float dmBar = (pass >= 3) ? fabsf(mSeedBar - g_st.adaptMSeedBarHist[pass - 3]) : 9.99f;
+          if (dmBar < 0.015f || cleanCnt >= 12) {
+            g_st.adaptStopNow = true;
+            fprintf(stderr, "[steer-adaptive] CONVERGED_PLATEAU pass=%d clean=%d dp_bar=%.4f m_seed_bar=%.3f dm_bar=%.4f\n",
+                    pass, cleanCnt, dpBar, mSeedBar, dmBar);
+          }
+        }
+      } else if (cleanCnt >= 4) {
+        if (dpBar < 0.015f) {
+          g_st.adaptStopNow = true;
+          fprintf(stderr, "[steer-adaptive] CONVERGED_PLATEAU pass=%d clean=%d dp_bar=%.4f m_seed_bar=%.3f\n",
+                  pass, cleanCnt, dpBar, mSeedBar);
+        } else if (mSeedBar < 0.05f) {
+          g_st.adaptStopNow = true;
+          fprintf(stderr, "[steer-adaptive] SNAPBACK pass=%d m_seed_bar=%.3f\n", pass, mSeedBar);
+        }
+      }
+    }
+
+    if (g_st.adaptPrevCp.size() != totalElems) g_st.adaptPrevCp.resize(totalElems);
+    std::memcpy(g_st.adaptPrevCp.data(), contacts, totalElems * sizeof(float));
+    return;
+  }
+
+  // Mode 3: Legacy threshold-crossing mode (Arms G & H)
+  fprintf(stderr, "[steer-adaptive] pass=%d/%d m_seed=%.3f (%zu pairs) m_decoy=%.3f (%zu pairs)\n",
+          pass, lastPass, mSeed, g_st.posIdx.size(), mDecoy, g_st.negIdx.size());
+  if (pass >= c.adaptMinPass && !g_st.adaptReleased) {
+    const bool seedOk = g_st.posIdx.empty() || (mSeed >= c.adaptSeedThresh);
+    const bool fenceOk = g_st.negIdx.empty() || (mDecoy <= c.adaptFenceMax);
+    if (seedOk && fenceOk) {
+      g_cfg.bias2dPassHi = pass;
+      g_st.adaptReleased = true;
+      g_st.adaptReleasePass = pass;
+      if (g_st.dBias2dPassHi) {
+        int hi = pass;
+        cudaMemcpyAsync(g_st.dBias2dPassHi, &hi, sizeof(int), cudaMemcpyHostToDevice, stream);
+      }
+      fprintf(stderr, "[steer-adaptive] RELEASED at pass=%d -> clean passes %d..%d!\n",
+              pass, pass + 1, lastPass);
+    }
+  }
 }
 
 } // extern "C"

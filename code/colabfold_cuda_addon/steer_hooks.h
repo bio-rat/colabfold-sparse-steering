@@ -14,6 +14,8 @@ int steer_sp_rand_seed(void);
 int steer_sp_audit_enabled(void);
 int steer_trunk_enabled(void);
 int steer_diff_enabled(void);
+void steer_set_trunk_suppress(int on);
+void steer_set_diff_suppress(int on);
 int steer_diff_anneal_step(void);
 int steer_wants_per_seed_batch(void);
 
@@ -101,4 +103,26 @@ float steer_funnel_sigma(void);
 void steer_apply_funnel_probe(const float* dIn, float* dOut, float tHat, size_t atoms, int ns,
                               const int* motifSlots, const float* motifXyz, int motifCount,
                               cudaStream_t stream);
+
+// 5. Pre-Diffusion t.pair Decoy-Patch Suppression & DistogramHead Auto-Branch
+int steer_disto_branch_enabled(void);
+int steer_disto_log_enabled(void);
+int steer_pair_suppress_enabled(int pass, int lastPass);
+void steer_disto_branch_from_contacts(const float* contacts, int n, int pass, cudaStream_t stream);
+void steer_disto_log_from_contacts(const float* contacts, int n, int pass, int lastPass);
+void steer_apply_pair_suppress(void* pair, int n, int C, int pairDtype, int pass, int lastPass,
+                               cudaStream_t stream);
+void steer_reinit_after_swap_batch(int nD, int dense, const int* asymId, const int* isLigand,
+                                   const int* residueIndex, const float* refPos, const float* refMask,
+                                   const float* predMask, const int* refElement, const int* refSpaceUid,
+                                   const int* atomNameChars, cudaStream_t stream);
+
+// 6. Adaptive Closed-Loop Release-on-Crossing / Plateau Thermostat (default OFF -> 100% bit-exact parity)
+int steer_adaptive_release_enabled(int pass);
+void steer_adaptive_release_check(const float* contacts, int n, int pass, int lastPass,
+                                  cudaStream_t stream);
+int steer_adaptive_should_stop(void);
+int steer_adaptive_aborted(void);
+int steer_adaptive_revert_action(void);
+float steer_adaptive_peak_m_seed(void);
 }

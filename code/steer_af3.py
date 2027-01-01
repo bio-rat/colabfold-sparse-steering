@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""Portable Plug-and-Play Steer v2-Final Wrapper & Clash-Aware Focal-pAE Medoid Ranker.
+"""Unified AF3-Class Attention Steering CLI (`autosteer` + legacy flag mode).
 
-Drop-in CLI wrapper for AF3-class co-folding engines (OpenBind-0, Boltz-2,
-RoseTTAFold3, Chai-1, Protenix-2, IntelliFold-v2):
-  - Automatic pre-flight topology routing & cofactor protection (zero user labels required)
-  - Hard anti-compound veto & cross-model auto-presets
-  - 6 standard modes: --steer=auto|conformation|pocket|coupled|multiligand|interface
-  - Smooth strength scaling: --dial 0..1 (default 0.5; dial=0 -> bit-exact stock)
-  - Adaptive multi-round blocking: --rounds auto|1|2|3
-  - Orthogonal modifiers: --focus-res, --exclude-res, --flip, --loop, --oligomer,
-    --nucleic, --msa full|shallow
-  - Unified Clash-Aware Focal-pAE 3.0 A Medoid Clusterer -> clusters.json &
-    steer_summary.json (M1 + B5, zero ground-truth leakage)
+Subcommands (recommended for AI-agent closed-loop & blind automatic steering):
+  - `steer_af3.py auto --job job.json --out out_dir [--spec base.yaml]`
+      Blind automatic basin peeling (`auto_peel`), or guided peeling when `--spec` is supplied.
+  - `steer_af3.py init --job job.json --out out_dir [--seeds 42,43,44]`
+      Run unsteered T0 baseline, initialize persisted `session_state.json`, emit `steer_diagnostics.json`.
+  - `steer_af3.py step --out out_dir --spec spec.yaml [--use-cumulative-excl]`
+      Compile biological priors / exclusions / hypothesis branches and run one steering round.
+  - `steer_af3.py refine --out out_dir --basins H2_loopB [--seeds 61,62,63]`
+      Multi-seed gentle (+3.0) unbiased self-refinement on selected clash-free basins.
+  - `steer_af3.py rank --out out_dir`
+      Run universal clash-free trunk-consensus + EVT parsimony + Rg-scaled B5 ranker.
+
+Legacy flag mode (`steer_af3.py --job ... --out ... --steer auto --dial 0.5`) remains
+fully backwards-compatible.
 """
 import argparse
 import json
@@ -815,7 +818,180 @@ def run_cf_arm(
     return cifs, dt
 
 
+SUBCOMMANDS = ("auto", "init", "step", "refine", "rank")
+
+
+def _run_subcommand(argv: List[str]) -> None:
+    code_dir = str(Path(__file__).resolve().parent)
+    if code_dir not in sys.path:
+        sys.path.insert(0, code_dir)
+    from autosteer import SteerSession, auto_peel, guided_peel  # type: ignore
+
+    ap = argparse.ArgumentParser(
+        prog="steer_af3.py",
+        description="Unified AF3-class attention steering engine (blind auto-peel & closed-loop agent CLI).",
+    )
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def _add_engine_opts(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--model", default="auto", choices=("auto",) + SUPPORTED_MODELS, help="Target AF3-class model")
+        p.add_argument("--bundle", default="", help="Weight bundle directory (default: $CF_AF3_BUNDLE or ~/.cache/localfold/af3am-<model>)")
+        p.add_argument("--binary", default="", help="AF3 engine binary path (default: $CF_AF3_BIN or PATH lookup)")
+        p.add_argument("--steps", type=int, default=200, help="Diffusion steps (default: 200)")
+        p.add_argument("--no-fp8", action="store_true", help="Disable FP8 kernels")
+        p.add_argument("--lig-chains", default="", help="Explicit comma-separated ligand chain IDs")
+
+    # 1. auto
+    p_auto = sub.add_parser("auto", help="Run blind automatic basin peeling (or guided peeling with --spec)")
+    p_auto.add_argument("--job", required=True, help="Input AF3-format job JSON")
+    p_auto.add_argument("--out", required=True, help="Output session directory")
+    p_auto.add_argument("--spec", default="", help="Optional YAML/JSON biological prior spec for guided_peel")
+    p_auto.add_argument("--max-rounds", type=int, default=12, help="Maximum peeling rounds (default: 12)")
+    p_auto.add_argument("--t0-seeds", default="42,43,44", help="Unsteered baseline seeds (default: 42,43,44)")
+    p_auto.add_argument("--samples", type=int, default=5, help="Diffusion samples per refine/T0 seed (default: 5)")
+    p_auto.add_argument("--no-strong-lock", action="store_true", help="Disable early stopping on high-confidence basin lock")
+    p_auto.add_argument("--max-wall-sec", type=float, default=0.0, help="Optional wall-clock budget in seconds")
+    p_auto.add_argument("--dry-run", action="store_true", help="Print resolved session & routing metadata without folding")
+    _add_engine_opts(p_auto)
+
+    # 2. init
+    p_init = sub.add_parser("init", help="Initialize session by running unsteered T0 baseline and emitting steer_diagnostics.json")
+    p_init.add_argument("--job", required=True, help="Input AF3-format job JSON")
+    p_init.add_argument("--out", required=True, help="Output session directory")
+    p_init.add_argument("--seeds", default="42,43,44", help="T0 seeds (default: 42,43,44)")
+    p_init.add_argument("--samples", type=int, default=5, help="Diffusion samples per seed (default: 5)")
+    p_init.add_argument("--recycles", type=int, default=0, help="Trunk recycles (0 = model default)")
+    p_init.add_argument("--dry-run", action="store_true", help="Print resolved topology and T0 command plan")
+    _add_engine_opts(p_init)
+
+    # 3. step
+    p_step = sub.add_parser("step", help="Compile a SteerSpec YAML/JSON and run one steering round (supports hypothesis branching)")
+    p_step.add_argument("--out", required=True, help="Initialized session directory")
+    p_step.add_argument("--spec", required=True, help="Path to SteerSpec YAML or JSON file")
+    p_step.add_argument("--use-cumulative-excl", action="store_true", help="Layer spec exclusions onto session cumulative exclusion mask")
+    p_step.add_argument("--strict-overmask", action="store_true", help="Raise error instead of auto-clipping when masked surface > 35%%")
+    p_step.add_argument("--dry-run", action="store_true", help="Compile spec and print branch summary without running GPU folds")
+
+    # 4. refine
+    p_ref = sub.add_parser("refine", help="Run multi-seed gentle (+3.0) unbiased self-refinement on selected basins")
+    p_ref.add_argument("--out", required=True, help="Initialized session directory")
+    p_ref.add_argument("--basins", required=True, help="Comma-separated basin IDs (e.g. H2_loopB,H1_zn_site)")
+    p_ref.add_argument("--seeds", default="61,62,63", help="Fresh refinement seeds (default: 61,62,63)")
+    p_ref.add_argument("--samples", type=int, default=5, help="Diffusion samples per seed (default: 5)")
+    p_ref.add_argument("--peak", type=float, default=3.0, help="Gaussian seed peak (clamped <= 3.5, default: 3.0)")
+    p_ref.add_argument("--recycles", type=int, default=32, help="Max adaptive thermostat recycles (default: 32)")
+
+    # 5. rank
+    p_rank = sub.add_parser("rank", help="Run universal ranker and write clusters.json + steer_summary.json")
+    p_rank.add_argument("--out", required=True, help="Initialized session directory")
+
+    args = ap.parse_args(argv)
+
+    if args.cmd in ("auto", "init"):
+        explicit_ligs = [c.strip() for c in args.lig_chains.split(",") if c.strip()] if args.lig_chains else None
+        sess = SteerSession(
+            job_path=args.job,
+            out_dir=args.out,
+            model=args.model,
+            binary=args.binary,
+            bundle=args.bundle,
+            steps=args.steps,
+            no_fp8=args.no_fp8,
+            explicit_lig_chains=explicit_ligs,
+        )
+        if args.dry_run:
+            print(json.dumps({
+                "cmd": args.cmd,
+                "target": sess.tname,
+                "model": sess.model,
+                "binary": sess.binary,
+                "bundle": sess.bundle,
+                "mode": sess.mode,
+                "focal": sess.onto["focal_chains"],
+                "partner": sess.onto["partner_chains"],
+                "cofactors_protected": [c["id"] for c in sess.onto["cofactors"]],
+                "spec": getattr(args, "spec", ""),
+            }, indent=2))
+            return
+
+        if args.cmd == "init":
+            seeds = parse_seeds(args.seeds)
+            diag = sess.init_t0(
+                seeds=seeds,
+                samples=args.samples,
+                recycles=(args.recycles if args.recycles > 0 else None),
+            )
+            print(json.dumps(diag, indent=2))
+            return
+
+        # args.cmd == "auto"
+        t0_seeds = parse_seeds(args.t0_seeds)
+        if args.spec:
+            summary = guided_peel(
+                sess,
+                base_spec=args.spec,
+                max_rounds=args.max_rounds,
+                t0_seeds=t0_seeds,
+                t0_samples=args.samples,
+            )
+        else:
+            summary = auto_peel(
+                sess,
+                max_rounds=args.max_rounds,
+                t0_seeds=t0_seeds,
+                t0_samples=args.samples,
+                refine_samples=args.samples,
+                strong_lock=not args.no_strong_lock,
+                max_wall_sec=args.max_wall_sec,
+            )
+        m1 = summary.get("M1")
+        if m1:
+            print(
+                f"[steer_af3 auto] DONE {sess.tname} -> M1={Path(m1['cif']).name} "
+                f"(S={m1['s_m1']:.3f}, ipTM={m1['iptm_focal']:.3f}, pAE={m1['pae_min_focal']:.2f})",
+                flush=True,
+            )
+        return
+
+    sess = SteerSession.load(args.out)
+    if args.cmd == "step":
+        res = sess.step_round(
+            args.spec,
+            use_cumulative_excl=args.use_cumulative_excl,
+            strict_overmask=args.strict_overmask,
+            dry_run=args.dry_run,
+        )
+        print(json.dumps(res, indent=2))
+    elif args.cmd == "refine":
+        basins = [b.strip() for b in args.basins.split(",") if b.strip()]
+        seeds = parse_seeds(args.seeds)
+        diag = sess.self_refine(
+            basins=basins,
+            seeds=seeds,
+            samples=args.samples,
+            peak=args.peak,
+            recycles=args.recycles,
+        )
+        print(json.dumps(diag, indent=2))
+    elif args.cmd == "rank":
+        summary = sess.rank_and_finalize()
+        print(json.dumps({
+            "target": summary["target"],
+            "M1": summary["M1"],
+            "B5_count": len(summary["B5"]),
+            "clusters": len(summary["clusters"]),
+            "delta_evt": summary["delta_evt"],
+        }, indent=2))
+
+
 def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] in SUBCOMMANDS:
+        _run_subcommand(sys.argv[1:])
+        return
+    _legacy_main()
+
+
+def _legacy_main() -> None:
     ap = argparse.ArgumentParser(
         description="Steer v2-Final Portable Plug-and-Play Runner & Clash-Aware Focal-pAE Medoid Ranker"
     )

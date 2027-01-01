@@ -19,9 +19,11 @@ Run `python3 pytorch_steer.py --self-test` for fast CPU verification.
 from __future__ import annotations
 
 import argparse
+import json
 import math
-from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 
@@ -492,6 +494,272 @@ def focal_pae_medoid_cluster(
     return {"M1": m1["id"], "B5": b5, "clusters": cluster_objs}
 
 
+class AdaptivePlateauThermostat:
+    """Two-stage rolling-average Pairformer plateau thermostat with `mw_cap` top-capacity
+    normalization and `thermostat_trace.json` diagnostic emitter.
+
+    Matches the CUDA `steer_adaptive_release_check` universal thermostat bit-for-bit:
+      - Stage A (Biased Lock-In): tracks capacity-normalized contact score `mw_cap`
+        over the Top-`C_cap` weighted positive pairs (`C_cap = max(16, ceil(5*n_minor))`),
+        preventing disjunctive dilution on coarse regional priors while reducing identically
+        to exact weighted mean `mw` whenever `len(pos_pairs) <= C_cap`.
+      - Releases bias at rolling plateau (`RELEASED_PLATEAU`) or aborts early on noise
+        (`ABORT_NOISE`).
+      - Stage B (Unmasked Relaxation): monitors post-release stability (`CONVERGED_PLATEAU`)
+        or detects collapse (`SNAPBACK`, never reverting biased trunk when `revert_snap=False`).
+      - Captures per-pass `[mw_cap, mw_raw, mw_bar, m_neg_mean, m_neg_max, m_alt_max]` and
+        Top-8 cross-component pairs at keyframes `r in {0, p_star, r_stop}` into
+        `thermostat_trace.json`.
+    """
+
+    def __init__(
+        self,
+        bias_2d: torch.Tensor,
+        comp_ids: Optional[Sequence[int]] = None,
+        chain_names: Optional[Sequence[str]] = None,
+        res_indices: Optional[Sequence[int]] = None,
+        cap_pairs: int = 0,
+        revert_snap: bool = False,
+        diag_json: Optional[Union[str, Path]] = None,
+    ) -> None:
+        self.bias_2d = bias_2d.detach().to(torch.float32).cpu()
+        self.n = int(self.bias_2d.shape[0])
+        self.comp_ids = list(comp_ids) if comp_ids is not None else [0] * self.n
+        self.chain_names = list(chain_names) if chain_names is not None else ["A"] * self.n
+        self.res_indices = list(res_indices) if res_indices is not None else list(range(1, self.n + 1))
+        self.revert_snap = bool(revert_snap)
+        self.diag_json = Path(diag_json) if diag_json else None
+
+        # Extract upper-triangular positive (|i-j|>4) and negative (<-0.5) pairs
+        iu, ju = torch.triu_indices(self.n, self.n, offset=1)
+        vals = self.bias_2d[iu, ju]
+        sep_ok = (ju - iu) > 4
+        pos_sel = (vals > 0.0) & sep_ok
+        neg_sel = vals < -0.5
+
+        self.pos_i = iu[pos_sel]
+        self.pos_j = ju[pos_sel]
+        self.pos_w = vals[pos_sel]
+        self.pos_w_sum = float(self.pos_w.sum().item()) if self.pos_w.numel() > 0 else 0.0
+
+        self.neg_i = iu[neg_sel]
+        self.neg_j = ju[neg_sel]
+        self.neg_set = set(zip(self.neg_i.tolist(), self.neg_j.tolist()))
+
+        # Capacity normalization C_cap = max(16, ceil(5 * n_minor)) unless overridden
+        if cap_pairs > 0:
+            self.cap_pairs = int(cap_pairs)
+        elif self.pos_w.numel() > 0:
+            by_comp: Dict[int, set] = {}
+            for ii, jj in zip(self.pos_i.tolist(), self.pos_j.tolist()):
+                by_comp.setdefault(int(self.comp_ids[ii]), set()).add(ii)
+                by_comp.setdefault(int(self.comp_ids[jj]), set()).add(jj)
+            counts = sorted((len(s) for s in by_comp.values()), reverse=True)
+            n_minor = sum(counts[1:]) if len(counts) >= 2 else max(1, counts[0] // 2)
+            self.cap_pairs = max(16, int(math.ceil(5.0 * n_minor)))
+        else:
+            self.cap_pairs = 0
+
+        self.reset()
+
+    def reset(self) -> None:
+        self.released: bool = False
+        self.p_star: Optional[int] = None
+        self.r_stop: int = 0
+        self.stop_now: bool = False
+        self.aborted: bool = False
+        self.stop_reason: str = "RUNNING"
+        self.release_mw: float = 0.0
+        self.mw_hist: List[float] = []
+        self.mw_bar_hist: List[float] = []
+        self.passes: List[Dict[str, Any]] = []
+        self.keyframes: Dict[str, List[Dict[str, Any]]] = {}
+
+    def _compute_mw(self, contacts: torch.Tensor) -> Tuple[float, float]:
+        if self.pos_w.numel() == 0 or self.pos_w_sum <= 0.0:
+            return 1.0, 1.0
+        p_pos = contacts[self.pos_i, self.pos_j].to(torch.float32)
+        wp = self.pos_w * p_pos
+        mw_raw = float(wp.sum().item() / self.pos_w_sum)
+        if self.cap_pairs > 0 and int(self.pos_w.numel()) > self.cap_pairs:
+            top_idx = torch.topk(wp, k=self.cap_pairs).indices
+            denom = float(self.pos_w[top_idx].sum().item())
+            mw_cap = float(wp[top_idx].sum().item() / denom) if denom > 1e-8 else 0.0
+        else:
+            mw_cap = mw_raw
+        return mw_cap, mw_raw
+
+    def _cross_comp_top_pairs(self, contacts: torch.Tensor, top_k: int = 8) -> Tuple[List[Dict[str, Any]], float]:
+        """Return (Top-K cross-component pairs, m_alt_max over non-pos non-neg cross pairs)."""
+        c_cpu = contacts.detach().to(torch.float32).cpu()
+        iu, ju = torch.triu_indices(self.n, self.n, offset=5)
+        comp_t = torch.tensor(self.comp_ids, dtype=torch.long)
+        if comp_t.unique().numel() >= 2:
+            cross = comp_t[iu] != comp_t[ju]
+        else:
+            cross = torch.ones_like(iu, dtype=torch.bool)
+        ci = iu[cross]
+        cj = ju[cross]
+        if ci.numel() == 0:
+            return [], 0.0
+        cp = c_cpu[ci, cj]
+        cb = self.bias_2d[ci, cj]
+        alt_mask = (cb <= 0.0) & (cb >= -0.5)
+        m_alt_max = float(cp[alt_mask].max().item()) if alt_mask.any() else 0.0
+
+        k = min(top_k, int(cp.numel()))
+        top_vals, top_idx = torch.topk(cp, k=k)
+        out: List[Dict[str, Any]] = []
+        for rank_i in range(k):
+            idx = int(top_idx[rank_i].item())
+            ii = int(ci[idx].item())
+            jj = int(cj[idx].item())
+            out.append({
+                "i": ii,
+                "j": jj,
+                "chain_i": self.chain_names[ii],
+                "res_i": int(self.res_indices[ii]),
+                "chain_j": self.chain_names[jj],
+                "res_j": int(self.res_indices[jj]),
+                "p": round(float(top_vals[rank_i].item()), 4),
+                "b": round(float(cb[idx].item()), 3),
+            })
+        return out, m_alt_max
+
+    def step(self, contacts: torch.Tensor, pass_idx: int, last_pass: int = 31) -> Dict[str, Any]:
+        """Update thermostat at Pairformer recycle `pass_idx` given [N, N] contact probabilities."""
+        c_cpu = contacts.detach().to(torch.float32).cpu()
+        mw_cap, mw_raw = self._compute_mw(c_cpu)
+
+        if self.neg_i.numel() > 0:
+            p_neg = c_cpu[self.neg_i, self.neg_j]
+            m_neg_mean = float(p_neg.mean().item())
+            m_neg_max = float(p_neg.max().item())
+        else:
+            m_neg_mean = 0.0
+            m_neg_max = 0.0
+
+        top_pairs, m_alt_max = self._cross_comp_top_pairs(c_cpu, top_k=8)
+
+        while len(self.mw_hist) <= pass_idx:
+            self.mw_hist.append(mw_cap)
+        self.mw_hist[pass_idx] = mw_cap
+        mw0 = self.mw_hist[0]
+        dmw = mw_cap - mw0
+
+        m_start = max(0, pass_idx - 2)
+        mw_bar = sum(self.mw_hist[m_start : pass_idx + 1]) / float(pass_idx - m_start + 1)
+        dmw_bar = mw_bar - mw0
+        while len(self.mw_bar_hist) <= pass_idx:
+            self.mw_bar_hist.append(mw_bar)
+        self.mw_bar_hist[pass_idx] = mw_bar
+
+        stage = "B" if self.released else "A"
+        clean_cnt = (pass_idx - self.p_star) if (self.released and self.p_star is not None) else 0
+        self.r_stop = pass_idx
+
+        rec = {
+            "pass": int(pass_idx),
+            "stage": stage,
+            "clean": int(clean_cnt),
+            "mw_cap": round(mw_cap, 4),
+            "mw_raw": round(mw_raw, 4),
+            "mw_bar": round(mw_bar, 4),
+            "m_neg_mean": round(m_neg_mean, 4),
+            "m_neg_max": round(m_neg_max, 4),
+            "m_alt_max": round(m_alt_max, 4),
+        }
+        self.passes.append(rec)
+
+        if pass_idx == 0:
+            self.keyframes["0"] = top_pairs
+
+        event = "CONTINUE"
+        if not self.released:
+            g_bar = (self.mw_hist[pass_idx] - self.mw_hist[pass_idx - 3]) / 3.0 if pass_idx >= 3 else 9.99
+            early_rel = (
+                pass_idx >= 3
+                and pass_idx < 10
+                and g_bar <= 0.015
+                and mw_cap >= 0.12
+                and (dmw >= 0.05 or mw_cap >= 0.20)
+            )
+            exh_split = (pass_idx >= 10 and g_bar <= 0.005) or pass_idx == 12
+            if early_rel:
+                self.released = True
+                self.p_star = pass_idx
+                self.release_mw = mw_cap
+                self.keyframes["p_star"] = top_pairs
+                event = "RELEASED_PLATEAU"
+            elif exh_split:
+                if mw_bar < 0.12 and dmw_bar <= 0.015:
+                    self.stop_now = True
+                    self.aborted = True
+                    self.stop_reason = "ABORT_NOISE"
+                    self.keyframes["r_stop"] = top_pairs
+                    event = "ABORT_NOISE"
+                else:
+                    self.released = True
+                    self.p_star = pass_idx
+                    self.release_mw = mw_cap
+                    self.keyframes["p_star"] = top_pairs
+                    event = "RELEASED_PLATEAU"
+        else:
+            if clean_cnt >= 4 and (mw_bar < 0.5 * self.release_mw or mw_bar < 0.05):
+                self.stop_now = True
+                self.aborted = not self.revert_snap
+                self.stop_reason = "SNAPBACK"
+                self.keyframes["r_stop"] = top_pairs
+                event = "SNAPBACK"
+            elif clean_cnt >= 6:
+                dm_bar = abs(mw_bar - self.mw_bar_hist[pass_idx - 3]) if pass_idx >= 3 else 9.99
+                if dm_bar < 0.015 or clean_cnt >= 12:
+                    self.stop_now = True
+                    self.stop_reason = "CONVERGED_PLATEAU"
+                    self.keyframes["r_stop"] = top_pairs
+                    event = "CONVERGED_PLATEAU"
+
+        if not self.stop_now and pass_idx >= last_pass:
+            self.stop_now = True
+            self.stop_reason = "CAP"
+            self.keyframes["r_stop"] = top_pairs
+            event = "CAP"
+
+        if self.stop_now and self.diag_json is not None:
+            self.emit_trace(self.diag_json)
+
+        return {
+            **rec,
+            "event": event,
+            "bias_active": not self.released,
+            "stop_now": self.stop_now,
+            "aborted": self.aborted,
+            "stop_reason": self.stop_reason,
+        }
+
+    def trace_dict(self) -> Dict[str, Any]:
+        clean = (self.r_stop - self.p_star) if (self.p_star is not None and self.r_stop > self.p_star) else 0
+        return {
+            "stop_reason": self.stop_reason,
+            "p_star": self.p_star,
+            "r_stop": self.r_stop,
+            "clean_passes": clean,
+            "release_mw": round(self.release_mw, 4) if self.p_star is not None else None,
+            "cap_pairs": self.cap_pairs,
+            "n_pos": int(self.pos_w.numel()),
+            "n_neg": int(self.neg_i.numel()),
+            "reverted_to_peak": bool(self.revert_snap and self.stop_reason == "SNAPBACK"),
+            "passes": self.passes,
+            "keyframes": self.keyframes,
+        }
+
+    def emit_trace(self, path: Union[str, Path]) -> Path:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(self.trace_dict(), indent=2))
+        return p
+
+
 def run_self_test() -> None:
     torch.manual_seed(0)
 
@@ -567,7 +835,32 @@ def run_self_test() -> None:
     res = focal_pae_medoid_cluster(recs, rmsd_thresh=3.0)
     assert res["M1"] == "poseA_1", f"expected poseA_1 as M1, got {res['M1']}"
     assert "poseA_1" in res["B5"] and "poseB_1" in res["B5"], f"B5 must cover distinct clusters: {res['B5']}"
-    print("[pytorch_steer --self-test] ALL 6 CHECKS PASSED (bit-exact dial=0, head-cap, Fiedler, vdW/LL, chiral, M1/B5).")
+
+    # 7. AdaptivePlateauThermostat: mw_cap anti-dilution + CONVERGED_PLATEAU + SNAPBACK trace
+    N_th = 105  # 24 CDR tokens (comp 1) + 81 Domain-II tokens (comp 0)
+    comp_ids = [1] * 24 + [0] * 81
+    chains = ["H"] * 24 + ["A"] * 81
+    res_idx = list(range(1, 25)) + list(range(1, 82))
+    bias_coarse = torch.zeros((N_th, N_th), dtype=torch.float32)
+    bias_coarse[:24, 24:] = 3.0
+    bias_coarse[24:, :24] = 3.0
+    th = AdaptivePlateauThermostat(bias_coarse, comp_ids=comp_ids, chain_names=chains, res_indices=res_idx)
+    assert th.cap_pairs == 120, f"expected C_cap=5*24=120, got {th.cap_pairs}"
+    cp = torch.zeros((N_th, N_th), dtype=torch.float32)
+    # 40 crisp physical contacts at P=0.90 (naive mw = 36/1944 = 0.0185 -> false ABORT; mw_cap = 36/120 = 0.30 -> LOCK!)
+    for k in range(40):
+        i_c, j_c = k % 20, 24 + k
+        cp[i_c, j_c] = cp[j_c, i_c] = 0.90
+    for p in range(16):
+        out = th.step(cp, p, last_pass=31)
+        if out["stop_now"]:
+            break
+    tr = th.trace_dict()
+    assert tr["stop_reason"] == "CONVERGED_PLATEAU", f"coarse prior with 40 crisp contacts must converge, got {tr}"
+    assert tr["passes"][0]["mw_cap"] >= 0.29 and tr["passes"][0]["mw_raw"] < 0.03
+    assert "0" in tr["keyframes"] and "p_star" in tr["keyframes"] and "r_stop" in tr["keyframes"]
+
+    print("[pytorch_steer --self-test] ALL 7 CHECKS PASSED (bit-exact dial=0, head-cap, Fiedler, vdW/LL, chiral, M1/B5, AdaptivePlateauThermostat mw_cap).")
 
 
 if __name__ == "__main__":
