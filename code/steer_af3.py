@@ -32,6 +32,7 @@ import numpy as np
 
 SUPPORTED_MODELS = (
     "openbind0",
+    "af3",
     "openfold3",
     "boltz2",
     "protenix2",
@@ -43,6 +44,7 @@ SUPPORTED_MODELS = (
 
 DEFAULT_RECYCLES = {
     "openbind0": 10,
+    "af3": 10,
     "openfold3": 10,
     "boltz2": 10,
     "protenix2": 10,
@@ -888,6 +890,7 @@ def _run_subcommand(argv: List[str]) -> None:
         p.add_argument("--steps", type=int, default=200, help="Diffusion steps (default: 200)")
         p.add_argument("--no-fp8", action="store_true", help="Disable FP8 kernels")
         p.add_argument("--lig-chains", default="", help="Explicit comma-separated ligand chain IDs")
+        p.add_argument("--focal-chains", default="", help="Explicit comma-separated focal polymer/ligand chain IDs")
 
     # 1. auto
     p_auto = sub.add_parser("auto", help="Run blind automatic basin peeling (or guided peeling with --spec)")
@@ -945,6 +948,12 @@ def _run_subcommand(argv: List[str]) -> None:
         action="append",
         default=[],
         help="Optional warmup-only exclusion selector expression (auto-zeroed in >=12 clean tail; repeatable)",
+    )
+    p_ref.add_argument(
+        "--latch-exclude",
+        action="append",
+        default=[],
+        help="Optional warmup-only intramolecular/inter-domain latch exclusion 'ChainA:s-e,ChainB:s-e' (zeroed in >=12 clean tail; repeatable)",
     )
     p_ref.add_argument(
         "--dial",
@@ -1193,6 +1202,7 @@ def _run_subcommand(argv: List[str]) -> None:
 
     if args.cmd in ("auto", "init"):
         explicit_ligs = [c.strip() for c in args.lig_chains.split(",") if c.strip()] if args.lig_chains else None
+        explicit_focals = [c.strip() for c in args.focal_chains.split(",") if c.strip()] if args.focal_chains else None
         sess = SteerSession(
             job_path=args.job,
             out_dir=args.out,
@@ -1202,6 +1212,7 @@ def _run_subcommand(argv: List[str]) -> None:
             steps=args.steps,
             no_fp8=args.no_fp8,
             explicit_lig_chains=explicit_ligs,
+            explicit_focal_chains=explicit_focals,
         )
         if args.dry_run:
             print(json.dumps({
@@ -1278,6 +1289,7 @@ def _run_subcommand(argv: List[str]) -> None:
             release_mode=args.release_mode,
             hold_passes=args.hold_passes,
             exclude=args.exclude or None,
+            latch_exclude=args.latch_exclude or None,
             dial=args.dial,
         )
         print(json.dumps(diag, indent=2))

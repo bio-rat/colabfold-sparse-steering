@@ -40,8 +40,16 @@ focal chains are isolated separately).
   CDR × domain priors auto-select `warmup_hold` (`>= 18` clean tail recycles).
 
 ### `membrane_complex`
-- **Permanent exclusion:** `exclude: [{select: 'tm_belt("A", core_only=True)'}]`
-  blocks lipid-facing TM cores while leaving juxtamembrane loop rims open.
+- **$\alpha$-helical & $\beta$-barrel detection:** `probe-bio` detects both
+  hydrophobic transmembrane $\alpha$-helices and outer-membrane amphipathic
+  $\beta$-barrels (3D cylindrical inside-out hydropathy, UniProt `Transmembrane`
+  strands, and sequence dyads).
+- **Soluble-on-membrane vs. membrane–membrane lateral packing:** When a soluble
+  partner docks against a membrane protein, pin `exclude: [{select: 'tm_belt("A",
+  core_only=True)'}]` to block lipid-facing TM cores while leaving loop rims
+  open. When **both** focal and partner roles are membrane proteins, `probe-bio`
+  emits `TM_LATERAL_PACKING_ADVISORY` (`permanent: false`) so physiological
+  intramembrane `TM–TM` anchors are preserved.
 - **Strategy:** Branch extracellular vs. intracellular faces cleanly, or target
   specific named loops (`loop("A", "ICL3")`, `loop("A", "ECL2")`):
   ```yaml
@@ -74,14 +82,22 @@ focal chains are isolated separately).
 - **Strategy:** Attract basic / RRM / sequence motifs at `peak: 2.8` while
   excluding disordered tails or mis-docked catalytic pockets.
 
-### `multimer`
-- **Role-assembled SASA:** Multi-subunit partner assemblies accurately bury
-  internal subunit cores (`rel_sasa < 0.15`) while preserving exposed quaternary
-  grooves (`rel_sasa >= 0.20`).
-- **Regime routing:** If `probe-bio` diagnoses Regime I (multi-basin `T0`
-  dispersion), run `expand-t0` + `adjudicate` before any steering. For low-MSA
-  orphan homomers/heteromers, run `scan-basins --surface-scan pca_octants`
-  (symmetric `C2` + antiparallel patches) and check `cross-model` consensus.
+### `multimer` & Autoinhibited Multi-Domain Complexes
+- **Role-assembled SASA & disconnected multi-partner components:** Obligate
+  partner cores are buried (`rel_sasa < 0.15`) while disconnected partner
+  subunits in `>= 3`-chain complexes receive distinct rigid-component IDs so
+  `between: ["A:...", "B:..."]` priors and `seed_cif` refinements act across all
+  interfaces; `steer_diagnostics.json` reports `pair_iptm` and `mst_min_iptm`
+  bottlenecks.
+- **Intramolecular autoinhibition latch release:** Release closed-state internal
+  domain latches on warmup passes via `exclude: [{between: ["B:1-76",
+  "B:141-328"], weight: -10.0}]` in `steer-hypotheses` or `--latch-exclude
+  "B:1-76,B:141-328"` on `refine` (auto-zeroed during the `>= 12` clean tail
+  recycles).
+- **PTM & cross-model alignment:** Native polymer PTMs (`SEP`, `TPO`, `PTR`,
+  etc.) automatically expand to per-atom tokens on `openbind0`/`af3`/
+  `protenix2`/`rosettafold3` and collapse to 1 token per residue on `boltz2`,
+  with automatic PAE grid matching in `score-physics` and `adjudicate`.
 
 ### `conformation`
 - **Hinge & latch switch:** Run `steer-conformation --dial 0.6` with explicit

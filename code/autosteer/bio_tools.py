@@ -352,8 +352,10 @@ def detect_tm_and_named_loops(
 
     return {
         "is_membrane": bool(tm_helices),
+        "is_beta_barrel": False,
         "n_tm": len(tm_helices),
         "tm_helices": tm_helices,
+        "barrel_strands": [],
         "signal_peptide": sig_pep,
         "tm_full": sorted(set(tm_full)),
         "tm_core": sorted(set(tm_core)),
@@ -361,6 +363,181 @@ def detect_tm_and_named_loops(
         "extra_all": sorted(set(extra_all)),
         "intra_all": sorted(set(intra_all)),
     }
+
+
+def detect_beta_barrel_membrane(
+    seq: str,
+    chain_atoms: Optional[Sequence[Dict[str, Any]]] = None,
+    uniprot_features: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Detect outer-membrane transmembrane beta-barrel topology (OMPs / VDAC / Tom40 / porins).
+
+    Uses three complementary general signals (zero target-specific rules):
+      1. Online UniProt mapped `Transmembrane` annotations (`Beta stranded` or >= 8 short TM strands).
+      2. 3D `T0` cylindrical beta-barrel geometry + inside-out amphipathic hydropathy
+         (>= 8 extended beta-strands around a central pore axis where lipid-facing outward CB-CA
+         vectors are significantly more hydrophobic than pore-facing inward residues:
+         `kd_out - kd_in >= 0.60` and `kd_out >= 0.25`, cleanly rejecting soluble beta-barrels
+         like GFP/lipocalins whose exterior is hydrophilic).
+      3. Sequence-only amphipathic beta-dyad repeat fallback (>= 11 alternating hydrophobic/polar
+         10-aa beta-strand windows without long hydrophobic alpha-helices).
+    """
+    seq_u = (seq or "").strip().upper()
+    L = len(seq_u)
+    empty = {"is_beta_barrel": False, "barrel_strands": [], "barrel_core": [], "source": "none"}
+    if L < 140:
+        return empty
+
+    # 1. Online UniProt feature check
+    if uniprot_features:
+        tm_strands: List[Tuple[int, int]] = []
+        has_beta_kw = False
+        for mf in uniprot_features:
+            ftype = str(mf.get("feature_type", "") or "").lower()
+            desc = str(mf.get("description", "") or "").lower()
+            if "transmembrane" in ftype:
+                tres = sorted(int(r) for r in (mf.get("target_residues") or []) if 1 <= int(r) <= L)
+                if tres:
+                    tm_strands.append((tres[0], tres[-1]))
+                if "beta" in desc or "strand" in desc:
+                    has_beta_kw = True
+        short_strands = [(a, b) for a, b in tm_strands if 6 <= (b - a + 1) <= 18]
+        if (has_beta_kw and len(tm_strands) >= 6) or len(short_strands) >= 8:
+            core: List[int] = []
+            for a, b in (short_strands if len(short_strands) >= 6 else tm_strands):
+                lo, hi = (a + 1, b - 1) if (b - a + 1) >= 7 else (a, b)
+                core.extend(range(lo, hi + 1))
+            return {
+                "is_beta_barrel": True,
+                "barrel_strands": tm_strands,
+                "barrel_core": sorted(set(core)),
+                "source": "uniprot_tm_beta",
+            }
+
+    # 2. 3D T0 cylindrical inside-out amphipathic beta-barrel check
+    if chain_atoms:
+        ca_by_r: Dict[int, np.ndarray] = {}
+        cb_by_r: Dict[int, np.ndarray] = {}
+        pld_by_r: Dict[int, float] = {}
+        for a in chain_atoms:
+            r = int(a.get("seq", 0))
+            if not (1 <= r <= L):
+                continue
+            an = a.get("name", "")
+            if an == "CA":
+                ca_by_r[r] = np.asarray(a["xyz"], dtype=np.float64)
+                pld_by_r[r] = float(a.get("b", 80.0))
+            elif an == "CB":
+                cb_by_r[r] = np.asarray(a["xyz"], dtype=np.float64)
+
+        folded_rs = [r for r in sorted(ca_by_r) if pld_by_r.get(r, 80.0) >= 55.0]
+        if len(folded_rs) >= 120:
+            # Extended beta-strand residues: d(CA_{i-1}, CA_{i+1}) in [5.95, 7.55] A (alpha-helix is ~5.1-5.5 A)
+            ext_mask = np.zeros(L + 1, dtype=bool)
+            for r in range(2, L):
+                if (r - 1) in ca_by_r and (r + 1) in ca_by_r and pld_by_r.get(r, 80.0) >= 55.0:
+                    d2_step = float(np.linalg.norm(ca_by_r[r + 1] - ca_by_r[r - 1]))
+                    if 5.95 <= d2_step <= 7.55:
+                        ext_mask[r] = True
+
+            strands: List[Tuple[int, int]] = []
+            s0 = -1
+            for r in range(1, L + 1):
+                if ext_mask[r] and s0 < 0:
+                    s0 = r
+                elif not ext_mask[r] and s0 > 0:
+                    if r - s0 >= 6:
+                        strands.append((max(1, s0 - 1), min(L, r)))
+                    s0 = -1
+            if s0 > 0 and (L + 1 - s0) >= 6:
+                strands.append((max(1, s0 - 1), L))
+
+            if len(strands) >= 8:
+                strand_rs = [r for a, b in strands for r in range(a, b + 1) if r in ca_by_r]
+                pts = np.stack([ca_by_r[r] for r in strand_rs], axis=0)
+                center = pts.mean(axis=0)
+                # Estimate barrel pore axis: average unit strand direction vector (aligned consistently)
+                s_dirs: List[np.ndarray] = []
+                for a, b in strands:
+                    if a in ca_by_r and b in ca_by_r:
+                        v = ca_by_r[b] - ca_by_r[a]
+                        nv = float(np.linalg.norm(v))
+                        if nv > 3.0:
+                            v = v / nv
+                            if s_dirs and float(np.dot(v, s_dirs[0])) < 0.0:
+                                v = -v
+                            s_dirs.append(v)
+                if len(s_dirs) >= 8:
+                    axis = np.mean(np.stack(s_dirs, axis=0), axis=0)
+                    na = float(np.linalg.norm(axis))
+                    if na > 1e-6:
+                        axis = axis / na
+                        rel = pts - center[None, :]
+                        radial_vecs = rel - (rel @ axis)[:, None] * axis[None, :]
+                        radii = np.linalg.norm(radial_vecs, axis=1)
+                        med_r = float(np.median(radii))
+                        iqr_r = float(np.quantile(radii, 0.75) - np.quantile(radii, 0.25))
+                        if 8.5 <= med_r <= 24.0 and iqr_r <= 0.55 * med_r:
+                            kd_out: List[float] = []
+                            kd_in: List[float] = []
+                            out_core: List[int] = []
+                            for idx_r, r in enumerate(strand_rs):
+                                if r not in cb_by_r or radii[idx_r] < 3.0:
+                                    continue
+                                r_hat = radial_vecs[idx_r] / radii[idx_r]
+                                sc_vec = cb_by_r[r] - ca_by_r[r]
+                                ns = float(np.linalg.norm(sc_vec))
+                                if ns < 0.5:
+                                    continue
+                                cos_out = float(np.dot(sc_vec / ns, r_hat))
+                                kd_v = KD_HYDROPATHY.get(seq_u[r - 1], 0.0)
+                                if cos_out >= 0.25:
+                                    kd_out.append(kd_v)
+                                    out_core.append(r)
+                                elif cos_out <= -0.25:
+                                    kd_in.append(kd_v)
+                            if len(kd_out) >= 15 and len(kd_in) >= 12:
+                                m_out = float(np.mean(kd_out))
+                                m_in = float(np.mean(kd_in))
+                                if (m_out - m_in) >= 0.60 and m_out >= 0.25:
+                                    return {
+                                        "is_beta_barrel": True,
+                                        "barrel_strands": strands,
+                                        "barrel_core": sorted(set(out_core)),
+                                        "kd_out": round(m_out, 3),
+                                        "kd_in": round(m_in, 3),
+                                        "source": "t0_cylindrical_inside_out_beta_barrel",
+                                    }
+            # Folded 3D T0 coordinates were available and did NOT satisfy inside-out membrane beta-barrel geometry
+            return empty
+
+    # 3. Sequence-only amphipathic alternating beta-dyad fallback (ONLY when T0 3D coords are absent)
+    if not chain_atoms and not detect_tm_and_named_loops(seq_u)["tm_helices"] and 160 <= L <= 950:
+        hyd_set = set("VILMFYWA")
+        pol_set = set("STNQDEKRHG")
+        dyad_windows: List[Tuple[int, int]] = []
+        r_cursor = 0
+        while r_cursor <= L - 10:
+            win = seq_u[r_cursor : r_cursor + 10]
+            even_h = sum(1 for c in win[0::2] if c in hyd_set)
+            odd_p = sum(1 for c in win[1::2] if c in pol_set)
+            odd_h = sum(1 for c in win[1::2] if c in hyd_set)
+            even_p = sum(1 for c in win[0::2] if c in pol_set)
+            best_alt = max(even_h + odd_p, odd_h + even_p)
+            if best_alt >= 9 and win.count("P") <= 1:
+                dyad_windows.append((r_cursor + 1, r_cursor + 10))
+                r_cursor += 12
+            else:
+                r_cursor += 1
+        if len(dyad_windows) >= 11:
+            return {
+                "is_beta_barrel": True,
+                "barrel_strands": dyad_windows,
+                "barrel_core": [],
+                "source": "seq_amphipathic_beta_dyads",
+            }
+
+    return empty
 
 
 def detect_propeptide(
@@ -998,6 +1175,11 @@ def audit_t0_biophysics(
     pro_toks: Set[int] = set()
     prec_toks: Set[int] = set()
 
+    focal_set = set(onto.get("focal_chains") or [])
+    partner_set = set(onto.get("partner_chains") or [])
+    focal_has_mem = False
+    partner_has_mem = False
+
     for cid, feat in (chain_features or {}).items():
         if not isinstance(feat, dict):
             continue
@@ -1008,6 +1190,16 @@ def audit_t0_biophysics(
                     fw_toks.update(ch_res_to_toks.get((cid, int(r)), ()))
 
         tm = feat.get("tm") if isinstance(feat.get("tm"), dict) else feat
+        is_mem_c = bool(
+            tm.get("is_membrane", False)
+            or tm.get("is_beta_barrel", False)
+            or bool(tm.get("tm_core"))
+        )
+        if is_mem_c:
+            if cid in focal_set:
+                focal_has_mem = True
+            if cid in partner_set:
+                partner_has_mem = True
         for r in tm.get("tm_core", []) or []:
             tm_toks.update(ch_res_to_toks.get((cid, int(r)), ()))
 
@@ -1021,6 +1213,8 @@ def audit_t0_biophysics(
             pro_toks.update(ch_res_to_toks.get((cid, int(r)), ()))
         for r in sig_list + pro_list:
             prec_toks.update(ch_res_to_toks.get((cid, int(r)), ()))
+
+    both_membrane = bool(focal_has_mem and partner_has_mem)
 
     n_pairs = len(pairs)
     n_fw = sum(1 for i, j in pairs if i in fw_toks or j in fw_toks)
@@ -1042,9 +1236,15 @@ def audit_t0_biophysics(
             f"FRAMEWORK_CONTACT: {fw_frac:.1%} of T0 interface contacts touch Ig framework (>25%)"
         )
     if tm_frac > 0.15:
-        conflicts.append(
-            f"TM_CORE_CONTACT: {tm_frac:.1%} of T0 interface contacts touch transmembrane core (>15%)"
-        )
+        if both_membrane:
+            advisories.append(
+                f"TM_LATERAL_PACKING_ADVISORY: {tm_frac:.1%} of T0 contacts involve TM/membrane spans, "
+                f"but BOTH focal and partner roles are membrane proteins (lateral intramembrane packing may be physiological)"
+            )
+        else:
+            conflicts.append(
+                f"TM_CORE_CONTACT: {tm_frac:.1%} of T0 interface contacts touch transmembrane core (>15%)"
+            )
     if sig_frac > 0.10:
         conflicts.append(
             f"PRECURSOR_CONTACT: {sig_frac:.1%} of T0 interface contacts touch cleaved signal peptide (>10%)"
@@ -1150,12 +1350,23 @@ def classify_regime(
     best_pae_f = _rec_pae_f(best_rec)
     best_clash_free = _rec_clash_free(best_rec)
 
+    # Multi-subunit (>=3 polymer chains) Maximum Spanning Tree bottleneck check:
+    # prevents declaring SOLVED or REGIME_I_STOCHASTIC when an entire subunit is detached (e.g. ipTM_AB = 0.12 while ipTM_BC = 0.88)
+    n_polymers = len(onto.get("polymers") or [])
+    mst_vals = [float(r["mst_min_iptm"]) for r in best_pool if r.get("mst_min_iptm") is not None]
+    best_mst_min_iptm: Optional[float] = max(mst_vals) if mst_vals else None
+    has_detached_subunit = bool(
+        n_polymers >= 3 and best_mst_min_iptm is not None and best_mst_min_iptm < 0.40
+    )
+
     recommended_params: Dict[str, Any] = {}
     if (
         best_iptm_f >= 0.80
         and best_pae_f <= 3.0
         and best_clash_free
         and not has_conflict
+        and not has_detached_subunit
+        and (best_mst_min_iptm is None or best_mst_min_iptm >= 0.65)
         and top_basin_occupancy >= 0.65
     ):
         regime = "SOLVED"
@@ -1172,6 +1383,14 @@ def classify_regime(
             f"Orphan MSA (<=5 seqs) with weak T0 interface (ipTM_f={best_iptm_f:.3f} < 0.45); "
             f"use PCA octant surface scan + cross-model evaluation."
         )
+    elif has_detached_subunit:
+        regime = "REGIME_II_ATTRACTION_TRAP"
+        recommended_tool = "steer_hypotheses"
+        bpair = best_rec.get("mst_bottleneck_pair") or "multi-chain"
+        rationale = (
+            f"Multi-subunit interface bottleneck ({bpair} mst_min_iptm={best_mst_min_iptm:.3f} < 0.40 "
+            f"despite focal ipTM_f={best_iptm_f:.3f}); release autoinhibitory/trap latches via steer_hypotheses."
+        )
     elif has_conflict or (
         n_macro_basins == 1 and (best_iptm_f < 0.75 or top_basin_occupancy >= 0.80)
     ):
@@ -1181,7 +1400,7 @@ def classify_regime(
             f"Collapsed or biophysically conflicted T0 basin (basins={n_macro_basins}, "
             f"occ={top_basin_occupancy:.2f}, ipTM_f={best_iptm_f:.3f}, conflict={has_conflict})."
         )
-    elif n_macro_basins >= 2 and dispersion_rmsd >= r_macro and not has_conflict:
+    elif n_macro_basins >= 2 and dispersion_rmsd >= r_macro and not has_conflict and best_iptm_f >= 0.35:
         regime = "REGIME_I_STOCHASTIC"
         recommended_tool = "expand_t0"
         rationale = (
@@ -1192,11 +1411,11 @@ def classify_regime(
         regime = "REGIME_II_ATTRACTION_TRAP"
         recommended_tool = "scan_basins"
         rationale = (
-            f"Compact T0 dispersion (median RMSD={dispersion_rmsd:.2f} A < r_macro={r_macro:.2f} A, "
+            f"Weak or compact T0 interface (median RMSD={dispersion_rmsd:.2f} A, "
             f"ipTM_f={best_iptm_f:.3f}); probe alternative surface basins."
         )
 
-    return {
+    out_reg = {
         "regime": regime,
         "recommended_tool": recommended_tool,
         "recommended_params": recommended_params,
@@ -1212,6 +1431,9 @@ def classify_regime(
         "any_orphan_msa": any_orphan,
         "rationale": rationale,
     }
+    if best_mst_min_iptm is not None:
+        out_reg["best_mst_min_iptm"] = round(best_mst_min_iptm, 4)
+    return out_reg
 
 
 # ---------------------------------------------------------------------------
@@ -1488,17 +1710,41 @@ def _build_suggestions(
             "reason": "Exclude Ig V-domain framework from antigen contacts",
         })
 
+    focal_set_s = set(focal_chains)
+    partner_set_s = set(partner_chains)
+    focal_mem = any(
+        bool((chain_features.get(c, {}).get("tm") or {}).get("is_membrane"))
+        for c in focal_set_s
+    )
+    partner_mem = any(
+        bool((chain_features.get(c, {}).get("tm") or {}).get("is_membrane"))
+        for c in partner_set_s
+    )
+    both_roles_membrane = bool(focal_mem and partner_mem)
+
     for cid, feat in chain_features.items():
         tm = feat.get("tm") or {}
         if tm.get("tm_core"):
             sel = compress_residue_list([(cid, r) for r in tm["tm_core"]], gap_merge=1)
-            exclusions.append({
-                "select": sel,
-                "weight": -10.0,
-                "sustained": True,
-                "permanent": True,
-                "reason": f"Exclude trimmed transmembrane core of chain {cid} (rims left open)",
-            })
+            if both_roles_membrane and cid in focal_set_s:
+                advisory_exclusions.append({
+                    "select": sel,
+                    "weight": -8.0,
+                    "sustained": False,
+                    "permanent": False,
+                    "reason": (
+                        f"Focal transmembrane span of chain {cid} in a membrane-membrane complex "
+                        f"(advisory only; lateral intramembrane packing against partner membrane wall is often physiological)"
+                    ),
+                })
+            else:
+                exclusions.append({
+                    "select": sel,
+                    "weight": -10.0,
+                    "sustained": True,
+                    "permanent": True,
+                    "reason": f"Exclude trimmed transmembrane core of chain {cid} (rims left open)",
+                })
         sig = feat.get("signal_peptide") or []
         if sig:
             exclusions.append({
@@ -1680,6 +1926,7 @@ def probe_biology(
 
     online_annotations: Optional[Dict[str, Any]] = None
     uniprot_propeptides: Dict[str, List[int]] = {}
+    uniprot_by_chain: Dict[str, List[Dict[str, Any]]] = {}
     if online:
         online_annotations = _fetch_online_sequence_annotations(
             onto,
@@ -1690,11 +1937,17 @@ def probe_biology(
             job_path=job_p,
         )
         for mf in (online_annotations.get("mapped_features") or []):
+            ch_m = str(mf.get("chain", ""))
+            if ch_m:
+                uniprot_by_chain.setdefault(ch_m, []).append(mf)
             if str(mf.get("feature_type", "")).lower() == "propeptide":
-                ch_m = str(mf.get("chain", ""))
                 t_res = [int(r) for r in (mf.get("target_residues") or [])]
                 if ch_m and t_res:
                     uniprot_propeptides.setdefault(ch_m, []).extend(t_res)
+
+    atoms_by_chain_t0: Dict[str, List[Dict[str, Any]]] = {}
+    for a in t0_atoms:
+        atoms_by_chain_t0.setdefault(a["chain"], []).append(a)
 
     chain_features: Dict[str, Dict[str, Any]] = {}
     for p in onto.get("polymers", []):
@@ -1703,6 +1956,18 @@ def probe_biology(
         if p.get("kind") == "protein":
             ig = detect_ig_cdrs_and_framework(seq)
             tm = detect_tm_and_named_loops(seq)
+            bb_info = detect_beta_barrel_membrane(
+                seq,
+                chain_atoms=atoms_by_chain_t0.get(cid) if has_t0 else None,
+                uniprot_features=uniprot_by_chain.get(cid),
+            )
+            if bb_info.get("is_beta_barrel"):
+                tm["is_beta_barrel"] = True
+                tm["is_membrane"] = True
+                tm["barrel_strands"] = bb_info.get("barrel_strands", [])
+                tm["barrel_source"] = bb_info.get("source", "")
+                if not tm.get("tm_core") and bb_info.get("barrel_core"):
+                    tm["barrel_exterior_res"] = bb_info["barrel_core"]
             sig_raw = list(tm["signal_peptide"] if tm["signal_peptide"] else detect_signal_peptide_span(seq))
             pld = chain_plddt.get(cid)
             sig = list(sig_raw)

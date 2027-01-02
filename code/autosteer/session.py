@@ -48,6 +48,7 @@ from .ranker import UniversalRanker, is_clash_free, score_model_record
 
 SUPPORTED_MODELS = (
     "openbind0",
+    "af3",
     "openfold3",
     "boltz2",
     "protenix2",
@@ -59,6 +60,7 @@ SUPPORTED_MODELS = (
 
 DEFAULT_RECYCLES = {
     "openbind0": 10,
+    "af3": 10,
     "openfold3": 10,
     "boltz2": 10,
     "protenix2": 10,
@@ -153,6 +155,7 @@ class SteerSession:
         steps: int = 200,
         no_fp8: bool = False,
         explicit_lig_chains: Optional[List[str]] = None,
+        explicit_focal_chains: Optional[List[str]] = None,
         runner: Optional[RunnerFn] = None,
     ) -> None:
         self.job_path = Path(job_path).expanduser().resolve()
@@ -164,9 +167,15 @@ class SteerSession:
         self.steps = int(steps)
         self.no_fp8 = bool(no_fp8)
         self.explicit_lig_chains = explicit_lig_chains
+        self.explicit_focal_chains = explicit_focal_chains
         self.runner = runner
 
-        self.onto = parse_job_ontology(self.job_path, explicit_lig_chains=explicit_lig_chains)
+        self.onto = parse_job_ontology(
+            self.job_path,
+            explicit_lig_chains=explicit_lig_chains,
+            explicit_focal_chains=explicit_focal_chains,
+            model=self.model,
+        )
         self.mode, self.auto_oligomer = route_topology(self.onto)
         self.tname = self.onto["name"]
 
@@ -215,6 +224,7 @@ class SteerSession:
             "steps": self.steps,
             "no_fp8": self.no_fp8,
             "explicit_lig_chains": self.explicit_lig_chains,
+            "explicit_focal_chains": self.explicit_focal_chains,
             "mode": self.mode,
             "initialized": self.initialized,
             "round_idx": self.round_idx,
@@ -239,6 +249,31 @@ class SteerSession:
         self._flush_physics_cache()
         return state_path
 
+    @staticmethod
+    def _rebase_session_path(raw_path: Optional[str], out_p: Path) -> Optional[str]:
+        """Rebase a persisted CIF/job path across symlinked HPC mounts (e.g. compute vs login node)."""
+        if not raw_path:
+            return raw_path
+        p = Path(raw_path)
+        if p.exists():
+            # Prefer lexical path under out_p if raw_path points inside out_p via another mount alias
+            out_name = out_p.name
+            if out_name and out_name in p.parts:
+                idx = max(i for i, seg in enumerate(p.parts) if seg == out_name)
+                if idx + 1 < len(p.parts):
+                    cand = out_p / Path(*p.parts[idx + 1 :])
+                    if cand.exists():
+                        return str(cand)
+            return str(p)
+        out_name = out_p.name
+        if out_name and out_name in p.parts:
+            idx = max(i for i, seg in enumerate(p.parts) if seg == out_name)
+            if idx + 1 < len(p.parts):
+                cand = out_p / Path(*p.parts[idx + 1 :])
+                if cand.exists():
+                    return str(cand)
+        return str(p)
+
     @classmethod
     def load(
         cls,
@@ -250,8 +285,13 @@ class SteerSession:
         if not state_path.exists():
             raise FileNotFoundError(f"No {cls.STATE_FILE} found in {out_p}. Run `init` first.")
         data = json.loads(state_path.read_text())
+        raw_jp = str(data["job_path"])
+        if not Path(raw_jp).exists():
+            cand_jp = out_p.parent / Path(raw_jp).name
+            if cand_jp.exists():
+                raw_jp = str(cand_jp)
         sess = cls(
-            job_path=data["job_path"],
+            job_path=raw_jp,
             out_dir=out_p,
             model=data.get("model", "openbind0"),
             binary=data.get("binary", ""),
@@ -259,6 +299,7 @@ class SteerSession:
             steps=int(data.get("steps", 200)),
             no_fp8=bool(data.get("no_fp8", False)),
             explicit_lig_chains=data.get("explicit_lig_chains"),
+            explicit_focal_chains=data.get("explicit_focal_chains"),
             runner=runner,
         )
         sess.mode = data.get("mode", sess.mode)
@@ -272,9 +313,19 @@ class SteerSession:
         sess.tok_chains = list(data.get("tok_chains", []))
         sess.tok_res = [int(x) for x in data.get("tok_res", [])]
         sess.tok_comps = list(data.get("tok_comps", []))
-        sess.t0_cif = Path(data["t0_cif"]) if data.get("t0_cif") else None
-        sess.basin_cifs = dict(data.get("basin_cifs", {}))
-        sess.records_meta = list(data.get("records_meta", []))
+        rebased_t0 = cls._rebase_session_path(data.get("t0_cif"), out_p)
+        sess.t0_cif = Path(rebased_t0) if rebased_t0 else None
+        sess.basin_cifs = {
+            str(k): (cls._rebase_session_path(str(v), out_p) or str(v))
+            for k, v in (data.get("basin_cifs") or {}).items()
+        }
+        rebased_meta: List[Dict[str, Any]] = []
+        for m_it in (data.get("records_meta") or []):
+            mc = dict(m_it)
+            if mc.get("cif"):
+                mc["cif"] = cls._rebase_session_path(str(mc["cif"]), out_p) or str(mc["cif"])
+            rebased_meta.append(mc)
+        sess.records_meta = rebased_meta
         sess.round_history = list(data.get("round_history", []))
         sess.last_branch_diags = list(data.get("last_branch_diags", []))
         sess.external_records = dict(data.get("external_records") or {})
@@ -547,7 +598,9 @@ class SteerSession:
         self.chain_comp = build_chain_component_map(
             self.onto["focal_chains"], self.onto["partner_chains"], self.comp_groups
         )
-        self.tok_chains, self.tok_res, self.tok_comps = build_token_grid(Path(comp_ref["cif"]), self.onto)
+        self.tok_chains, self.tok_res, self.tok_comps = build_token_grid(
+            Path(comp_ref["cif"]), self.onto, model=self.model
+        )
 
         # Re-score with canonical chain_comp and deduplicate T0 medoids
         self._scored_cache.clear()
@@ -830,26 +883,68 @@ class SteerSession:
                     })
                     branch_recs.append(rec)
 
-            # --- Mode B: Conformation / Hinge Switch ---
+            # --- Mode B: Conformation / Hinge Switch (clean-tail warmup_hold aware) ---
             elif br.scout_mode == "conformation":
                 env = dict(br.conformation_env)
                 env["AF3_STEER_DIAG_JSON"] = str(trace_path)
-                if br.n_neg > 0:
-                    bias_p = write_fp16_matrix(br.bias_matrix, b_dir / "conf_latch.fp16")
-                    env["AF3_STEER_BIAS2D_BIN"] = str(bias_p)
-                    env["AF3_STEER_BIAS2D_SCALE"] = "0.5"
-                    env["AF3_STEER_BIAS2D_PASS"] = "0:5"
+                if self.comp_spec:
+                    env["AF3_STEER_COMP_SPEC"] = self.comp_spec
+                eff_mat_c = self._apply_pinned_excl(br.bias_matrix)
+                has_any_bias = bool(br.n_pos > 0 or br.n_neg > 0 or np.any(np.abs(eff_mat_c) > 1e-6))
+
+                # Whenever a conformation branch carries positive priors, warmup_hold, or runs in a multi-chain complex,
+                # enforce warmup-only perturbation (`0:eff_hold`) followed by >= 18 completely unbiased clean-tail recycles!
+                use_clean_tail = bool(
+                    br.has_positive
+                    or br.release_mode == "warmup_hold"
+                    or self.mode != "conformation"
+                    or ("refine_recycles" in thermo and int(thermo["refine_recycles"]) >= 18)
+                )
+                if use_clean_tail:
+                    eff_hold_c = max(1, int(br.hold_passes))
+                    eff_rec_c = max(int(refine_recycles), eff_hold_c + 18)
+                    env["AF3_STEER_TRUNK_MAXPASS"] = str(eff_hold_c)
+                    if br.has_positive or self.mode != "conformation":
+                        # Keep diffusion clean after unbiased trunk convergence on inter-chain complexes
+                        env["AF3_STEER_WHERE"] = "1"
+                        env.pop("AF3_STEER_UNTIL_SIGMA", None)
+                        env.pop("AF3_STEER_MID_SIGMA", None)
+                    if has_any_bias:
+                        bias_p = write_fp16_matrix(eff_mat_c, b_dir / "conf_warmup_bias2d.fp16")
+                        env["AF3_STEER_BIAS2D_BIN"] = str(bias_p)
+                        env["AF3_STEER_BIAS2D_SCALE"] = "0.5"
+                        env["AF3_STEER_BIAS2D_PASS"] = f"0:{eff_hold_c}"
+                        env["AF3_STEER_BIAS2D_DIFF"] = "0"
+                        env["AF3_STEER_ADAPT_RELEASE"] = "0"
+                else:
+                    eff_rec_c = DEFAULT_RECYCLES.get(self.model, 10)
+                    eff_hold_c = min(eff_rec_c, max(5, int(br.hold_passes)))
+                    if has_any_bias:
+                        bias_p = write_fp16_matrix(eff_mat_c, b_dir / "conf_latch.fp16")
+                        env["AF3_STEER_BIAS2D_BIN"] = str(bias_p)
+                        env["AF3_STEER_BIAS2D_SCALE"] = "0.5"
+                        env["AF3_STEER_BIAS2D_PASS"] = f"0:{eff_hold_c}"
+                        env["AF3_STEER_BIAS2D_DIFF"] = "0"
+                        env["AF3_STEER_ADAPT_RELEASE"] = "0"
+
                 cifs, _ = self._run_arm(
                     b_dir,
                     seeds=[seed_b],
                     samples=refine_samples,
-                    recycles=DEFAULT_RECYCLES.get(self.model, 10),
+                    recycles=eff_rec_c,
                     env_vars=env,
                     msa_max_seqs=br.msa_max_seqs,
                 )
                 trace = load_thermostat_trace(trace_path, b_dir / "fold.log")
-                if trace.get("stop_reason") in ("UNKNOWN", "CAP") and cifs:
-                    trace["stop_reason"] = "CONVERGED_PLATEAU"
+                stop_c = str(trace.get("stop_reason", "UNKNOWN")).upper()
+                if cifs and stop_c not in ("ABORT_NOISE", "SNAPBACK"):
+                    if use_clean_tail:
+                        trace["stop_reason"] = "WARMUP_CLEAN_TAIL"
+                        trace.setdefault("p_star", eff_hold_c)
+                        trace["r_stop"] = eff_rec_c
+                        trace["clean_passes"] = eff_rec_c - eff_hold_c
+                    elif stop_c in ("UNKNOWN", "CAP"):
+                        trace["stop_reason"] = "CONVERGED_PLATEAU"
                 for c in cifs:
                     rec = self._score_cif(c, pinned_exclude_pairs=self._pinned_exclude_pairs() or None)
                     rec["arm_tag"] = "refine"
@@ -908,6 +1003,9 @@ class SteerSession:
                 else:
                     scout_recs: List[Dict[str, Any]] = []
                     bias_p = write_fp16_matrix(br.bias_matrix, b_dir / "scout_bias2d.fp16")
+                    (b_dir / "scout_bias_meta.json").write_text(
+                        json.dumps({"branch_id": br.branch_id, "n_pos": br.n_pos, "n_neg": br.n_neg}, indent=2)
+                    )
                     common_scout_env = {
                         "AF3_STEER_WHERE": "1",
                         "AF3_STEER_TRUNK_BLKS": "0:48",
@@ -1180,27 +1278,73 @@ class SteerSession:
         self.save()
         return self.diagnose()
 
+    @staticmethod
+    def _parse_latch_exclude_spec(spec_item: Any) -> Optional[Dict[str, Any]]:
+        """Parse an intramolecular/inter-domain latch exclusion spec (e.g. 'B:1-76,B:141-328' or ('B:1-76', 'B:141-328'))."""
+        if isinstance(spec_item, dict):
+            item = dict(spec_item)
+            item["permanent"] = False
+            item.setdefault("intra_chain", True)
+            return item
+        if isinstance(spec_item, (list, tuple)) and len(spec_item) == 2:
+            return {
+                "between": [str(spec_item[0]).strip(), str(spec_item[1]).strip()],
+                "intra_chain": True,
+                "permanent": False,
+            }
+        if isinstance(spec_item, str):
+            s = spec_item.strip()
+            if not s:
+                return None
+            for sep in ("↔", "<->", "..", "|"):
+                if sep in s:
+                    lhs, rhs = s.split(sep, 1)
+                    return {"between": [lhs.strip(), rhs.strip()], "intra_chain": True, "permanent": False}
+            # Split 'B:1-76,B:141-328' at comma followed by a Chain:span token
+            parts = [p.strip() for p in s.split(",") if p.strip()]
+            if len(parts) == 2 and ":" in parts[0] and ":" in parts[1]:
+                return {"between": [parts[0], parts[1]], "intra_chain": True, "permanent": False}
+        return None
+
     def _compile_warmup_exclude(
         self,
         compiler: BioPriorCompiler,
         exclude: Optional[Sequence[Any]],
+        latch_exclude: Optional[Sequence[Any]] = None,
     ) -> Optional[np.ndarray]:
-        """Compile optional warmup-only exclusions (auto-zeroed during clean tail; never pinned)."""
-        if not exclude:
+        """Compile optional warmup-only exclusions & intramolecular domain-latch exclusions (auto-zeroed in clean tail)."""
+        if not exclude and not latch_exclude:
             return None
         excl_items: List[Dict[str, Any]] = []
-        for ex in exclude:
+        latch_items: List[Dict[str, Any]] = []
+        for ex in (exclude or ()):
             if isinstance(ex, str) and ex.strip():
-                excl_items.append({"select": ex.strip(), "permanent": False})
+                s_ex = ex.strip()
+                parsed_pair = self._parse_latch_exclude_spec(s_ex) if any(sp in s_ex for sp in ("↔", "<->", "..", "|")) else None
+                if parsed_pair is not None:
+                    latch_items.append(parsed_pair)
+                else:
+                    excl_items.append({"select": s_ex, "permanent": False})
             elif isinstance(ex, dict):
                 item = dict(ex)
                 item["permanent"] = False
-                excl_items.append(item)
-        if not excl_items:
+                if item.get("intra_chain") or ("between" in item):
+                    latch_items.append(item)
+                else:
+                    excl_items.append(item)
+        for lex in (latch_exclude or ()):
+            parsed_l = self._parse_latch_exclude_spec(lex)
+            if parsed_l is not None:
+                latch_items.append(parsed_l)
+
+        if not excl_items and not latch_items:
             return None
         w_mat = np.zeros((len(self.tok_chains), len(self.tok_chains)), dtype=np.float32)
-        compiler._stamp_exclude_list(w_mat, excl_items, pinned_mat=None)
-        w_mat, _, _, _ = compiler._apply_overmask_guard(w_mat, strict_overmask=False, allow_overmask=False)
+        if excl_items:
+            compiler._stamp_exclude_list(w_mat, excl_items, pinned_mat=None)
+            w_mat, _, _, _ = compiler._apply_overmask_guard(w_mat, strict_overmask=False, allow_overmask=False)
+        if latch_items:
+            compiler._stamp_exclude_list(w_mat, latch_items, pinned_mat=None)
         return w_mat if np.any(w_mat < -0.5) else None
 
     def _build_warmup_dial_env(self, dial: float, hold_passes: int) -> Dict[str, str]:
@@ -1382,6 +1526,7 @@ class SteerSession:
         release_mode: str = "auto",
         hold_passes: int = 6,
         exclude: Optional[Sequence[Any]] = None,
+        latch_exclude: Optional[Sequence[Any]] = None,
         dial: float = 0.0,
         allow_warmup_fallback: bool = True,
     ) -> Dict[str, Any]:
@@ -1409,13 +1554,14 @@ class SteerSession:
         # Guarantee >= 12 clean zero-bias tail recycles
         max_hold = max(1, int(recycles) - 12)
         eff_hold = int(np.clip(req_hold, 1, max_hold))
-        warmup_excl = self._compile_warmup_exclude(compiler, exclude)
+        warmup_excl = self._compile_warmup_exclude(compiler, exclude, latch_exclude=latch_exclude)
         dial_env = self._build_warmup_dial_env(dial, eff_hold)
 
         self.round_idx += 1
         r_dir = self.out_dir / f"round_{self.round_idx}_self_refine"
         r_dir.mkdir(parents=True, exist_ok=True)
         branch_diags: List[Dict[str, Any]] = []
+        unknown_basins: List[str] = []
         pinned_pairs = self._pinned_exclude_pairs() or None
 
         for bid in basins:
@@ -1424,6 +1570,18 @@ class SteerSession:
                 if Path(str(bid)).exists():
                     cif_str = str(bid)
                 else:
+                    unknown_basins.append(str(bid))
+                    branch_diags.append({
+                        "id": str(bid),
+                        "when": {"stop": "SKIPPED", "p_star": None, "r_stop": 0},
+                        "why": {
+                            "code": "UNKNOWN_BASIN_ID",
+                            "warning": (
+                                f"Basin {bid!r} is not registered in session_state.json['basin_cifs'] "
+                                f"(available: {sorted(self.basin_cifs.keys())[:12]})"
+                            ),
+                        },
+                    })
                     continue
             seed_rec = self._score_cached({"cif": cif_str})
             seed_mat, n_pos, _ = build_smooth_gaussian_bias(
@@ -1432,7 +1590,7 @@ class SteerSession:
             if n_pos <= 0:
                 continue
             eff_rmode = (
-                ("warmup_hold" if (n_pos > 150 or float(dial) > 1e-6) else "adaptive")
+                ("warmup_hold" if (n_pos > 150 or float(dial) > 1e-6 or bool(latch_exclude)) else "adaptive")
                 if rmode_raw == "auto"
                 else rmode_raw
             )
@@ -1580,7 +1738,7 @@ class SteerSession:
                 )
 
         self.last_branch_diags = branch_diags
-        self.round_history.append({
+        hist_entry: Dict[str, Any] = {
             "round": self.round_idx,
             "tag": "self_refine",
             "basins": list(basins),
@@ -1588,7 +1746,10 @@ class SteerSession:
             "release_mode": rmode_raw,
             "hold_passes": eff_hold,
             "dial": round(float(dial), 3),
-        })
+        }
+        if unknown_basins:
+            hist_entry["unknown_basins"] = unknown_basins
+        self.round_history.append(hist_entry)
         self.save()
         return self.diagnose()
 
@@ -1602,10 +1763,11 @@ class SteerSession:
         release_mode: str = "auto",
         hold_passes: int = 6,
         exclude: Optional[Sequence[Any]] = None,
+        latch_exclude: Optional[Sequence[Any]] = None,
         dial: float = 0.0,
         allow_warmup_fallback: bool = True,
     ) -> Dict[str, Any]:
-        """Alias for `self_refine` supporting `--release-mode`, `--hold-passes`, warmup `--exclude`, and `--dial`."""
+        """Alias for `self_refine` supporting `--release-mode`, `--hold-passes`, warmup `--exclude`, `--latch-exclude`, and `--dial`."""
         return self.self_refine(
             basins=basins,
             seeds=seeds,
@@ -1615,6 +1777,7 @@ class SteerSession:
             release_mode=release_mode,
             hold_passes=hold_passes,
             exclude=exclude,
+            latch_exclude=latch_exclude,
             dial=dial,
             allow_warmup_fallback=allow_warmup_fallback,
         )
@@ -2886,6 +3049,18 @@ class SteerSession:
                 "cif_support": cif_support,
                 "seed_hypotheses": seed_hyps,
             }
+
+        # Automatically register ALL discovered orthogonal hypotheses (`xmod_*`) into basin_cifs
+        # so users/agents can invoke `refine --basins xmod_<model>_b<k>` on any hypothesis directly!
+        newly_registered = False
+        for h in list(cons.get("orthogonal_hypotheses") or cons.get("seed_hypotheses") or []):
+            hid = str(h.get("id") or "")
+            scif = str(h.get("seed_cif") or "")
+            if hid and scif and Path(scif).exists() and self.basin_cifs.get(hid) != scif:
+                self.basin_cifs[hid] = scif
+                newly_registered = True
+        if newly_registered and self.initialized:
+            self.save()
 
         (self.out_dir / "cross_model_consensus.json").write_text(json.dumps(cons, indent=2))
         return cons

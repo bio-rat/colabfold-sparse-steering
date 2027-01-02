@@ -22,6 +22,7 @@ from .geometry import (
     compute_focal_rg,
     contact_jaccard,
     focal_rmsd_between,
+    kabsch_transform,
 )
 from .physics_metrics import (
     extract_contacts_from_atoms,
@@ -40,6 +41,16 @@ MODEL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "default_recycles": 10,
         "confidence_format": "af3_json",
         "executables": ("cf-af3-sp",),
+        "steering_preset": {"peak": 3.0, "scout_recycles": 2, "refine_recycles": 32},
+    },
+    "af3": {
+        "display_name": "AlphaFold 3",
+        "family": "af3_pairformer",
+        "uses_msa": True,
+        "pairformer_hook": True,
+        "default_recycles": 10,
+        "confidence_format": "af3_json",
+        "executables": ("cf-af3-sp", "af3"),
         "steering_preset": {"peak": 3.0, "scout_recycles": 2, "refine_recycles": 32},
     },
     "openfold3": {
@@ -114,7 +125,7 @@ MODEL_REGISTRY: Dict[str, Dict[str, Any]] = {
     },
 }
 
-_PROBE_EXECS: Tuple[str, ...] = ("cf-af3-sp", "boltz", "protenix", "openfold3", "chai")
+_PROBE_EXECS: Tuple[str, ...] = ("cf-af3-sp", "af3", "boltz", "protenix", "openfold3", "chai")
 _STRUCTURE_SUFFIXES: Set[str] = {".cif", ".mmcif", ".pdb", ".ent"}
 
 
@@ -164,20 +175,52 @@ def probe_models(binary_hint: str = "", bundle_root: str = "") -> Dict[str, Any]
                     seen_bundles.add(cs)
                     detected_bundles.append(cs)
 
-    # Map detected executables & bundles back to MODEL_REGISTRY keys
+    # Map detected executables & `af3am-<model>` bundles back to MODEL_REGISTRY keys
+    bundle_by_model: Dict[str, str] = {}
+    bundle_alias = {
+        "openbind0": "openbind0",
+        "af3": "af3",
+        "alphafold3": "af3",
+        "openfold3": "openfold3",
+        "boltz2": "boltz2",
+        "boltz": "boltz2",
+        "protenix2": "protenix2",
+        "protenix": "protenix2",
+        "esmfold2": "esmfold2",
+        "rosettafold3": "rosettafold3",
+        "rf3": "rosettafold3",
+        "chai1": "chai1",
+        "chai": "chai1",
+        "intellifold2": "intellifold2",
+    }
+    for bpath in detected_bundles:
+        bname = Path(bpath).name.lower()
+        suffix = bname[6:] if bname.startswith("af3am-") else bname
+        for alias, mkey in bundle_alias.items():
+            if suffix == alias or suffix.startswith(alias + "-") or suffix.startswith(alias + "_"):
+                bundle_by_model.setdefault(mkey, bpath)
+                break
+
+    has_unified_engine = "cf-af3-sp" in detected_binaries
     available_models: List[str] = []
     for mkey, meta in MODEL_REGISTRY.items():
         exes = meta.get("executables", ())
         has_exe = any(e in detected_binaries for e in exes)
+        has_bundle = mkey in bundle_by_model
         if mkey == "openbind0" and (has_exe or bool(detected_bundles)):
             available_models.append(mkey)
-        elif has_exe:
+        elif has_bundle and (has_unified_engine or has_exe or bool(env_bundle) or bool(bundle_root.strip())):
+            available_models.append(mkey)
+        elif has_exe and mkey != "af3":
+            available_models.append(mkey)
+        elif mkey == "af3" and ("af3" in detected_binaries or has_bundle):
             available_models.append(mkey)
 
     return {
         "available_models": available_models,
         "detected_binaries": detected_binaries,
         "detected_bundles": detected_bundles,
+        "bundle_by_model": bundle_by_model,
         "env": {
             "CF_AF3_BIN": env_bin,
             "CF_AF3_BUNDLE": env_bundle,
@@ -338,15 +381,19 @@ def import_external_predictions(
         }
         w_sum = ip_wsum = pae_wsum = 0.0
         uw_sum = uw_ip_wsum = uw_pae_wsum = 0.0
+        pset_ids = set(partner_chains)
         if cp_ip and cp_pae and not is_conf:
             for fc in focal_chains:
                 if fc not in c2i:
                     continue
                 fi = c2i[fc]
-                cognate = [c for c in chain_ids if c in c2i and c != fc and cmap.get(c, 0) == 0]
+                f_comp = cmap.get(fc, -1)
+                cognate = [
+                    c for c in chain_ids
+                    if c in c2i and c != fc and (c in pset_ids or cmap.get(c, 0) != f_comp) and cmap.get(c, 0) != f_comp
+                ]
                 if not cognate:
-                    f_comp = cmap.get(fc, 1)
-                    cognate = [c for c in chain_ids if c in c2i and c != fc and cmap.get(c, 0) != f_comp]
+                    cognate = [c for c in chain_ids if c in c2i and c != fc and c not in set(focal_chains)]
                 if not cognate:
                     continue
                 ips = [float(cp_ip[fi][c2i[pc]]) for pc in cognate if cp_ip[fi][c2i[pc]] is not None]
@@ -500,19 +547,61 @@ def _rec_sort_key(r: Dict[str, Any]) -> Tuple[float, float, float]:
     )
 
 
-def _orthogonal_geom_score(r: Dict[str, Any], is_conf: bool = False) -> float:
+def _orthogonal_geom_score(r: Dict[str, Any], is_conf: bool = False, has_ligand: bool = False) -> float:
     """3D-geometry + PAE-aware score for ranking orthogonal external-model seed hypotheses.
 
-    Prevents an external model with inflated raw ipTM (`conf_score`) on a non-physical
-    surface from shadowing another orthogonal model family with superior 3D interface
-    packing (`pDockQ` / `pDockQ2`) and `ipSAE`.
+    - Polymer-polymer interfaces: blends 3D `pDockQ/pDockQ2` (0.35), `ipSAE` (0.40), and `conf_score` (0.25)
+      so high-ipTM flat decoys never shadow tightly packed physical faces.
+    - Small-molecule / ternary molecular-glue ligands: blends `ipSAE` (0.45), `conf_score` (0.35),
+      and `pocket_enclosure` (0.20), avoiding protein CB-CB pDockQ distortion on ligand pockets.
     """
     conf_c = float(np.clip(float(r.get("conf_score", r.get("s_focal", 0.0)) or 0.0), 0.0, 1.0))
     if is_conf:
         return conf_c
     pdq = max(float(r.get("pdockq", 0.0) or 0.0), float(r.get("pdockq2", 0.0) or 0.0))
     ips = float(r.get("ipsae", 0.0) or 0.0)
-    return 0.40 * pdq + 0.35 * ips + 0.25 * conf_c
+    if has_ligand:
+        encl = max(float(r.get("pocket_enclosure", 0.0) or 0.0), pdq)
+        return 0.45 * ips + 0.35 * conf_c + 0.20 * encl
+    return 0.35 * pdq + 0.40 * ips + 0.25 * conf_c
+
+
+def _single_partner_focal_rmsd(
+    r1: Dict[str, Any],
+    r2: Dict[str, Any],
+    partner_chain: str,
+) -> float:
+    """Domain-local focal RMSD after superimposing strictly on a single partner subunit `partner_chain`."""
+    am1 = r1.get("_anchor_ca_map")
+    am2 = r2.get("_anchor_ca_map")
+    if not isinstance(am1, dict) or not isinstance(am2, dict):
+        return 99.0
+    keys = [k for k in am1 if k[0] == partner_chain and k in am2]
+    core = [k for k in keys if float(am1[k][1]) >= 50.0 and float(am2[k][1]) >= 50.0]
+    sel = core if len(core) >= 5 else keys
+    if len(sel) < 3:
+        return 99.0
+    A1 = np.array([am1[k][0] for k in sel], dtype=np.float64)
+    A2 = np.array([am2[k][0] for k in sel], dtype=np.float64)
+
+    fm1 = r1.get("_focal_ca_map")
+    fm2 = r2.get("_focal_ca_map")
+    if isinstance(fm1, dict) and isinstance(fm2, dict):
+        fkeys = [k for k in fm1 if k in fm2]
+        fcore = [k for k in fkeys if float(fm1[k][1]) >= 50.0 and float(fm2[k][1]) >= 50.0]
+        fsel = fcore if len(fcore) >= 5 else fkeys
+        if not fsel:
+            return 99.0
+        F1 = np.array([fm1[k][0] for k in fsel], dtype=np.float64)
+        F2 = np.array([fm2[k][0] for k in fsel], dtype=np.float64)
+    else:
+        F1 = np.asarray(r1.get("_focal_xyz", np.empty((0, 3))), dtype=np.float64)
+        F2 = np.asarray(r2.get("_focal_xyz", np.empty((0, 3))), dtype=np.float64)
+        if len(F1) == 0 or len(F1) != len(F2):
+            return 99.0
+
+    R, t = kabsch_transform(A1, A2)
+    return float(np.sqrt(np.mean(np.sum((F1 @ R + t - F2) ** 2, axis=-1))))
 
 
 def cross_model_consensus(
@@ -690,17 +779,21 @@ def cross_model_consensus(
             consensus_basins.append(c_obj)
 
         # Detect orthogonal alternate-model basins (>= r_macro from primary T0 / M1)
+        has_lig_onto = bool(onto.get("steered_ligs"))
         alt_members = [i for i in members if pooled[i]["_xmod_name"] != primary_model]
         has_primary_ref = any(i in primary_ref_indices for i in members)
         if alt_members and primary_ref_indices and not has_primary_ref:
             best_alt_i = max(
                 alt_members,
-                key=lambda i: (_orthogonal_geom_score(pooled[i], is_conf=is_conf), _rec_sort_key(pooled[i])),
+                key=lambda i: (
+                    _orthogonal_geom_score(pooled[i], is_conf=is_conf, has_ligand=has_lig_onto),
+                    _rec_sort_key(pooled[i]),
+                ),
             )
             min_d_prim = min(float(dist[best_alt_i, pi]) for pi in primary_ref_indices)
             if min_d_prim >= r_macro:
                 alt_rec = pooled[best_alt_i]
-                orth_sc = _orthogonal_geom_score(alt_rec, is_conf=is_conf)
+                orth_sc = _orthogonal_geom_score(alt_rec, is_conf=is_conf, has_ligand=has_lig_onto)
                 orthogonal_raw.append({
                     "model_source": alt_rec["_xmod_name"],
                     "family": alt_rec["_xmod_family"],
@@ -756,6 +849,64 @@ def cross_model_consensus(
         entry.update(h)
         orthogonal_hypotheses.append(entry)
 
+    # Multi-partner (>=2 partner subunits) domain-local consensus check:
+    # captures tight per-subunit binding consensus (e.g. focal@B <= 1.5 A) even when subunits A and B flex globally
+    per_partner_consensus: Dict[str, List[Dict[str, Any]]] = {}
+    partner_chains_list = [str(c) for c in (onto.get("partner_chains") or [])]
+    if not is_conf and len(partner_chains_list) >= 2 and n >= 2:
+        for pch in partner_chains_list:
+            # Verify focal actually contacts `pch` (<= 8.5 A CA/focal distance) in at least one pooled model
+            contacting_idxs: List[int] = []
+            for idx_p, rec_p in enumerate(pooled):
+                am = rec_p.get("_anchor_ca_map")
+                fxyz = np.asarray(rec_p.get("_focal_xyz", np.empty((0, 3))), dtype=np.float64)
+                if isinstance(am, dict) and len(fxyz) > 0:
+                    p_pts = np.array([v[0] for k, v in am.items() if k[0] == pch], dtype=np.float64)
+                    if len(p_pts) >= 3:
+                        min_d2 = float(np.min(np.sum((fxyz[:, None, :] - p_pts[None, :, :]) ** 2, axis=-1)))
+                        if min_d2 <= 8.5 * 8.5:
+                            contacting_idxs.append(idx_p)
+            if len(contacting_idxs) < 2:
+                continue
+            m_sub = len(contacting_idxs)
+            d_loc = np.zeros((m_sub, m_sub), dtype=np.float64)
+            for ia in range(m_sub):
+                for ib in range(ia + 1, m_sub):
+                    d_v = _single_partner_focal_rmsd(pooled[contacting_idxs[ia]], pooled[contacting_idxs[ib]], pch)
+                    d_loc[ia, ib] = d_loc[ib, ia] = d_v
+            loc_clusters = average_linkage_clusters(d_loc, r_clust)
+            pch_basins: List[Dict[str, Any]] = []
+            for lmembers in loc_clusters:
+                g_idxs = [contacting_idxs[li] for li in lmembers]
+                fams_l = sorted({pooled[gi]["_xmod_family"] for gi in g_idxs})
+                mods_l = sorted({pooled[gi]["_xmod_name"] for gi in g_idxs})
+                if len(fams_l) >= 2:
+                    l_bonus = round(0.025 * max(0, len(fams_l) - 1), 5)
+                    med_gi = max(g_idxs, key=lambda gi: _rec_sort_key(pooled[gi]))
+                    pch_basins.append({
+                        "partner_chain": pch,
+                        "n_models_agree": len(fams_l),
+                        "models": mods_l,
+                        "families": fams_l,
+                        "medoid_cif": pooled[med_gi]["cif"],
+                        "cross_model_bonus": l_bonus,
+                        "members": [pooled[gi]["cif"] for gi in g_idxs],
+                    })
+                    for gi in g_idxs:
+                        cif_k = pooled[gi]["cif"]
+                        prev = cif_support_map.get(cif_k)
+                        if prev is None or len(fams_l) > prev["n_models_agree"]:
+                            cif_support_map[cif_k] = {
+                                "n_models_agree": len(fams_l),
+                                "supporting_models": list(mods_l),
+                                "cross_model_bonus": l_bonus,
+                                "local_partner_chain": pch,
+                            }
+            if pch_basins:
+                per_partner_consensus[pch] = pch_basins
+                if not consensus_basins:
+                    consensus_basins.extend(pch_basins)
+
     max_agree = max((b["n_models_agree"] for b in consensus_basins), default=1)
     tags: List[str] = []
     if max_agree >= 3:
@@ -790,6 +941,7 @@ def cross_model_consensus(
         "radii": radii,
         "consensus_basins": consensus_basins,
         "orthogonal_hypotheses": orthogonal_hypotheses,
+        "per_partner_consensus": per_partner_consensus,
         "cif_support_map": cif_support_map,
         "clusters": cluster_objs,
     }

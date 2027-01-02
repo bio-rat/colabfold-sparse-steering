@@ -56,6 +56,126 @@ def is_clash_free(rec: Dict[str, Any]) -> bool:
     )
 
 
+def _fast_clash_and_c45(
+    f_xyz: np.ndarray,
+    p_xyz: np.ndarray,
+    f_bb: np.ndarray,
+    p_bb: np.ndarray,
+) -> Tuple[int, int, int, int]:
+    """AABB-prefiltered BLAS clash & <=4.5 A contact counts (zero 3D intermediate arrays)."""
+    if len(f_xyz) == 0 or len(p_xyz) == 0:
+        return 0, 0, 0, 0
+    cut = 4.5
+    c2 = cut * cut
+    p_lo = p_xyz.min(axis=0) - cut
+    p_hi = p_xyz.max(axis=0) + cut
+    fk = np.where(np.all((f_xyz >= p_lo) & (f_xyz <= p_hi), axis=1))[0]
+    if fk.size == 0:
+        return 0, 0, 0, 0
+    fx = f_xyz[fk]
+    f_lo = fx.min(axis=0) - cut
+    f_hi = fx.max(axis=0) + cut
+    pk = np.where(np.all((p_xyz >= f_lo) & (p_xyz <= f_hi), axis=1))[0]
+    if pk.size == 0:
+        return 0, 0, 0, 0
+    px = p_xyz[pk]
+    px_sq = np.sum(px * px, axis=1)
+    n_2a = 0
+    n_15a = 0
+    c45 = 0
+    for s0 in range(0, fx.shape[0], 1024):
+        fc = fx[s0 : s0 + 1024]
+        d2 = np.maximum(0.0, np.sum(fc * fc, axis=1)[:, None] + px_sq[None, :] - 2.0 * (fc @ px.T))
+        ha, hb = np.where(d2 <= c2)
+        if ha.size > 0:
+            diff = fc[ha] - px[hb]
+            d2_ex = np.sum(diff * diff, axis=-1)
+            c45 += int(np.sum(d2_ex <= c2))
+            n_2a += int(np.sum(d2_ex < 4.0))
+            n_15a += int(np.sum(d2_ex < 2.25))
+
+    if len(f_bb) > 0 and len(p_bb) > 0:
+        n_bb_eff = 0
+        bb_cut = 2.1
+        bb_c2 = bb_cut * bb_cut
+        pb_lo = p_bb.min(axis=0) - bb_cut
+        pb_hi = p_bb.max(axis=0) + bb_cut
+        fb_k = np.where(np.all((f_bb >= pb_lo) & (f_bb <= pb_hi), axis=1))[0]
+        if fb_k.size > 0:
+            fbx = f_bb[fb_k]
+            fb_lo = fbx.min(axis=0) - bb_cut
+            fb_hi = fbx.max(axis=0) + bb_cut
+            pb_k = np.where(np.all((p_bb >= fb_lo) & (p_bb <= fb_hi), axis=1))[0]
+            if pb_k.size > 0:
+                pbx = p_bb[pb_k]
+                for s0 in range(0, fbx.shape[0], 512):
+                    fbc = fbx[s0 : s0 + 512]
+                    d2_bb = np.sum((fbc[:, None, :] - pbx[None, :, :]) ** 2, axis=-1)
+                    n_bb_eff += int(np.sum(d2_bb < bb_c2))
+        n_clash_eff = n_bb_eff
+    else:
+        n_clash_eff = n_15a
+    return n_2a, n_15a, n_clash_eff, c45
+
+
+def _compute_polymer_pair_iptm_and_mst(
+    polymers: Sequence[Dict[str, Any]],
+    c2i: Dict[str, int],
+    cp_ip: Sequence[Sequence[Any]],
+) -> Tuple[Dict[str, float], Optional[float], Optional[str]]:
+    """Compute per-polymer-pair symmetric ipTM map and Maximum Spanning Tree bottleneck edge."""
+    poly_ids = [str(p["id"]) for p in (polymers or []) if str(p.get("id", "")) in c2i]
+    if len(poly_ids) < 2 or not cp_ip:
+        return {}, None, None
+    pair_map: Dict[str, float] = {}
+    edges: List[Tuple[float, str, str]] = []
+    for idx_a, ca in enumerate(poly_ids):
+        ia = c2i[ca]
+        for cb in poly_ids[idx_a + 1 :]:
+            ib = c2i[cb]
+            vals: List[float] = []
+            try:
+                if cp_ip[ia][ib] is not None:
+                    vals.append(float(cp_ip[ia][ib]))
+            except (IndexError, TypeError):
+                pass
+            try:
+                if cp_ip[ib][ia] is not None:
+                    vals.append(float(cp_ip[ib][ia]))
+            except (IndexError, TypeError):
+                pass
+            w = max(vals) if vals else 0.0
+            key = f"{ca}-{cb}"
+            pair_map[key] = round(w, 4)
+            edges.append((w, ca, cb))
+
+    if len(poly_ids) < 3:
+        only_k = next(iter(pair_map), None)
+        return pair_map, (pair_map[only_k] if only_k else None), only_k
+
+    # Kruskal Maximum Spanning Tree across polymer subunits to detect detached subunit bottlenecks
+    edges.sort(key=lambda t: t[0], reverse=True)
+    parent = {c: c for c in poly_ids}
+
+    def _find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    mst_edges: List[Tuple[float, str]] = []
+    for w, ca, cb in edges:
+        ra, rb = _find(ca), _find(cb)
+        if ra != rb:
+            parent[rb] = ra
+            mst_edges.append((w, f"{ca}-{cb}"))
+            if len(mst_edges) == len(poly_ids) - 1:
+                break
+
+    if not mst_edges:
+        return pair_map, 0.0, None
+    min_w, min_pair = min(mst_edges, key=lambda t: t[0])
+    return pair_map, round(float(min_w), 4), min_pair
 def _fallback_pdockq(c45: int, plddt_focal: float) -> float:
     """Lightweight Brysbaert/Bryant pDockQ approximation when physics_metrics is unavailable."""
     if c45 <= 0:
@@ -114,27 +234,18 @@ def score_model_record(
         focal_chains = [p["id"] for p in onto["polymers"]]
     is_conf = len(partner_chains) == 0
 
-    # Steric clash counts
+    # Fast AABB + BLAS steric clash counts
     n_clash_2a = 0
     n_clash_15a = 0
     n_clash_eff = 0
     c45 = 0
     if focal_chains and partner_chains:
         fset, pset = set(focal_chains), set(partner_chains)
-        f_xyz = np.array([a["xyz"] for a in atoms if a["chain"] in fset], dtype=np.float64)
-        p_xyz = np.array([a["xyz"] for a in atoms if a["chain"] in pset], dtype=np.float64)
-        if len(f_xyz) > 0 and len(p_xyz) > 0:
-            d2 = np.sum((f_xyz[:, None, :] - p_xyz[None, :, :]) ** 2, axis=-1)
-            n_clash_2a = int(np.sum(d2 < 4.0))
-            n_clash_15a = int(np.sum(d2 < 2.25))
-            c45 = int(np.sum(d2 <= 4.5 * 4.5))
-        f_bb = np.array([a["xyz"] for a in atoms if a["chain"] in fset and a["name"] in ("N", "CA", "C", "O")], dtype=np.float64)
-        p_bb = np.array([a["xyz"] for a in atoms if a["chain"] in pset and a["name"] in ("N", "CA", "C", "O")], dtype=np.float64)
-        if len(f_bb) > 0 and len(p_bb) > 0:
-            d2_bb = np.sum((f_bb[:, None, :] - p_bb[None, :, :]) ** 2, axis=-1)
-            n_clash_eff = int(np.sum(d2_bb < 2.1 * 2.1))
-        else:
-            n_clash_eff = n_clash_15a
+        f_xyz = np.array([a["xyz"] for a in atoms if a["chain"] in fset], dtype=np.float64) if atoms else np.empty((0, 3), dtype=np.float64)
+        p_xyz = np.array([a["xyz"] for a in atoms if a["chain"] in pset], dtype=np.float64) if atoms else np.empty((0, 3), dtype=np.float64)
+        f_bb = np.array([a["xyz"] for a in atoms if a["chain"] in fset and a["name"] in ("N", "CA", "C", "O")], dtype=np.float64) if atoms else np.empty((0, 3), dtype=np.float64)
+        p_bb = np.array([a["xyz"] for a in atoms if a["chain"] in pset and a["name"] in ("N", "CA", "C", "O")], dtype=np.float64) if atoms else np.empty((0, 3), dtype=np.float64)
+        n_clash_2a, n_clash_15a, n_clash_eff, c45 = _fast_clash_and_c45(f_xyz, p_xyz, f_bb, p_bb)
 
     raw_rank = conf.get("ranking_score")
     if raw_rank is not None:
@@ -163,15 +274,19 @@ def score_model_record(
 
     w_sum = ip_wsum = pae_wsum = 0.0
     uw_sum = uw_ip_wsum = uw_pae_wsum = 0.0
+    pset_ids = set(partner_chains)
     if cp_ip and cp_pae and not is_conf:
         for fc in focal_chains:
             if fc not in c2i:
                 continue
             fi = c2i[fc]
-            cognate = [c for c in chain_ids if c in c2i and c != fc and cmap.get(c, 0) == 0]
+            f_comp = cmap.get(fc, -1)
+            cognate = [
+                c for c in chain_ids
+                if c in c2i and c != fc and (c in pset_ids or cmap.get(c, 0) != f_comp) and cmap.get(c, 0) != f_comp
+            ]
             if not cognate:
-                f_comp = cmap.get(fc, 1)
-                cognate = [c for c in chain_ids if c in c2i and c != fc and cmap.get(c, 0) != f_comp]
+                cognate = [c for c in chain_ids if c in c2i and c != fc and c not in set(focal_chains)]
             if not cognate:
                 continue
             ips = [float(cp_ip[fi][c2i[pc]]) for pc in cognate if cp_ip[fi][c2i[pc]] is not None]
@@ -269,6 +384,10 @@ def score_model_record(
             focal_chain_rgs.append(float(np.sqrt(np.mean(np.sum((pts_fc - c_fc) ** 2, axis=-1)))))
     focal_rg = float(np.median(focal_chain_rgs)) if focal_chain_rgs else 10.0
 
+    pair_iptm_map, mst_min_iptm, mst_bottleneck_pair = _compute_polymer_pair_iptm_and_mst(
+        onto.get("polymers") or [], c2i, cp_ip
+    )
+
     rec: Dict[str, Any] = {
         "cif": str(cif_p),
         "trunk_id": trunk_id_from_cif(cif_p),
@@ -290,6 +409,9 @@ def score_model_record(
         "focal_rg": round(focal_rg, 3),
         "focal_chains": focal_chains,
         "partner_chains": partner_chains,
+        "pair_iptm_map": pair_iptm_map,
+        "mst_min_iptm": mst_min_iptm,
+        "mst_bottleneck_pair": mst_bottleneck_pair,
         "_anchor_ca": anchor_ca,
         "_anchor_ca_map": anchor_ca_map,
         "_focal_xyz": focal_xyz,
@@ -1008,6 +1130,7 @@ class UniversalRanker:
         ptok_cache: Dict[int, Set[int]] = {}
         has_grid = bool(tok_chains and tok_res and chain_comp)
         focal_chain_set = set((onto or {}).get("focal_chains") or [])
+        partner_chain_set = set((onto or {}).get("partner_chains") or [])
         focal_tok_set: Set[int] = (
             {ti for ti, ch in enumerate(tok_chains or ()) if ch in focal_chain_set}
             if has_grid and focal_chain_set
@@ -1043,7 +1166,12 @@ class UniversalRanker:
                 elif chain_comp and tok_chains:
                     ptok_cache[i] = {
                         t for pair in prs for t in pair
-                        if t < len(tok_chains) and chain_comp.get(tok_chains[t], 0) == 0
+                        if t < len(tok_chains)
+                        and (
+                            tok_chains[t] in partner_chain_set
+                            if partner_chain_set
+                            else chain_comp.get(tok_chains[t], 0) == 0
+                        )
                     }
                 else:
                     ptok_cache[i] = set()

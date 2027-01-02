@@ -249,6 +249,8 @@ def parse_job_ontology(
     job_path: Path,
     explicit_lig_chains: Optional[List[str]] = None,
     flip_flag: bool = False,
+    explicit_focal_chains: Optional[List[str]] = None,
+    model: str = "",
 ) -> Dict[str, Any]:
     """Parse an AF3-format input JSON into a canonical topology/ontology dictionary."""
     data = json.loads(Path(job_path).read_text())
@@ -258,6 +260,7 @@ def parse_job_ontology(
     has_nucleic = False
     chain_order: List[str] = []
     raw_to_seq: Dict[str, str] = {}
+    expand_ptm = str(model or "").strip().lower() != "boltz2"
 
     for entry in data.get("sequences", []):
         if "protein" in entry:
@@ -266,7 +269,11 @@ def parse_job_ontology(
             seq = p.get("sequence", "")
             unpaired_msa = p.get("unpairedMsa", "") or ""
             mods_list, mod_map = _parse_polymer_modifications(p, len(seq))
-            tok_cnt = len(seq) + sum(max(1, ptm_heavy_atom_count(c)) - 1 for c in mod_map.values())
+            tok_cnt = (
+                len(seq) + sum(max(1, ptm_heavy_atom_count(c)) - 1 for c in mod_map.values())
+                if expand_ptm
+                else len(seq)
+            )
             for cid in ids:
                 sid = seq_asym_id(len(chain_order))
                 raw_to_seq[str(cid)] = sid
@@ -284,7 +291,11 @@ def parse_job_ontology(
             ids = p["id"] if isinstance(p["id"], list) else [p["id"]]
             seq = p.get("sequence", "")
             mods_list, mod_map = _parse_polymer_modifications(p, len(seq))
-            tok_cnt = len(seq) + sum(max(1, ptm_heavy_atom_count(c)) - 1 for c in mod_map.values())
+            tok_cnt = (
+                len(seq) + sum(max(1, ptm_heavy_atom_count(c)) - 1 for c in mod_map.values())
+                if expand_ptm
+                else len(seq)
+            )
             for cid in ids:
                 sid = seq_asym_id(len(chain_order))
                 raw_to_seq[str(cid)] = sid
@@ -387,7 +398,25 @@ def parse_job_ontology(
     min_focal_len = min((poly_len_map[c] for c in mobile_binders if c in poly_len_map), default=200)
     is_peptide = (not steered_ligs and len(polymers) >= 2 and min_focal_len < 35 and not has_nucleic)
 
-    if steered_ligs:
+    if explicit_focal_chains:
+        valid_ids = {p["id"] for p in polymers} | {l["id"] for l in steered_ligs}
+        cof_ids = {c["id"] for c in cofactors}
+        resolved_f: List[str] = []
+        for fc_raw in explicit_focal_chains:
+            fc_s = str(fc_raw).strip()
+            mapped = raw_to_seq.get(fc_s, fc_s)
+            if mapped in valid_ids and mapped not in resolved_f:
+                resolved_f.append(mapped)
+        if resolved_f:
+            focal_chains = resolved_f
+            fset_exp = set(focal_chains)
+            partner_chains = [p["id"] for p in polymers if p["id"] not in fset_exp and p["id"] not in cof_ids]
+            mobile_binders = [c for c in focal_chains if c in poly_len_map] or mobile_binders
+            min_focal_len = min((poly_len_map[c] for c in mobile_binders if c in poly_len_map), default=min_focal_len)
+        else:
+            focal_chains = [l["id"] for l in steered_ligs] if steered_ligs else list(mobile_binders or [p["id"] for p in polymers])
+            partner_chains = [p["id"] for p in polymers if p["id"] not in set(focal_chains)]
+    elif steered_ligs:
         focal_chains = [l["id"] for l in steered_ligs]
         partner_chains = [p["id"] for p in polymers]
     elif len(polymers) >= 2:
@@ -1195,21 +1224,54 @@ def build_chain_component_map(
     partner_ch: Sequence[str],
     comp_groups: Sequence[Sequence[str]],
 ) -> Dict[str, int]:
+    """Assign rigid component IDs preserving disconnected partner AND focal subunits.
+
+    - Obligate partner assemblies merged in `comp_groups` (e.g. `[['A', 'B'], ['C']]`) share ID `0`,
+      while focal gets `1`.
+    - Disconnected partner subunits in `>= 3`-chain complexes (e.g. `[['A'], ['B'], ['C']]` where
+      `A` and `B` are unbound at `T0`) receive distinct IDs `0, 1, ...` and focal gets `2, ...`,
+      so `A <-> B`, `A <-> C`, and `B <-> C` priors and Gaussian refinement seeds all remain active.
+    """
     fset = set(focal_ch)
-    cmap: Dict[str, int] = {ch: 0 for ch in partner_ch}
-    next_id = 1
-    used_g = False
+    pset = set(partner_ch)
+    cmap: Dict[str, int] = {}
+    next_id = 0
+
+    used_p = False
+    for g in comp_groups:
+        pg = [c for c in g if c in pset]
+        if pg:
+            for c in pg:
+                cmap[c] = next_id
+            next_id += 1
+            used_p = True
+
+    if not used_p and partner_ch:
+        for ch in partner_ch:
+            cmap[ch] = 0
+        next_id = 1
+    else:
+        for ch in partner_ch:
+            if ch not in cmap:
+                cmap[ch] = 0 if next_id == 0 else next_id
+                next_id = max(next_id, cmap[ch] + 1)
+
+    if next_id == 0:
+        next_id = 1
+
+    used_f = False
     for g in comp_groups:
         fg = [c for c in g if c in fset]
         if fg:
             for c in fg:
                 cmap[c] = next_id
             next_id += 1
-            used_g = True
-    if not used_g:
+            used_f = True
+    if not used_f:
         for ch in focal_ch:
-            cmap[ch] = next_id
-            next_id += 1
+            if ch not in cmap:
+                cmap[ch] = next_id
+                next_id += 1
     for ch in focal_ch:
         if ch not in cmap:
             cmap[ch] = next_id
@@ -1220,16 +1282,19 @@ def build_chain_component_map(
 def build_token_grid_from_atoms(
     atoms: Sequence[Dict[str, Any]],
     onto: Dict[str, Any],
+    expand_ptm_atoms: bool = True,
+    model: str = "",
 ) -> Tuple[List[str], List[int], List[str]]:
     """Build AF3 token grid `(tok_chains, tok_res, tok_comps)` from parsed heavy atoms.
 
     Standard polymer residues emit 1 token per residue (`1..length`). Modified polymer
     residues (`protein`/`rna`/`dna` `modifications`, e.g. `SEP`, `TPO`, `PTR`, `ALY`,
     or non-standard mmCIF residue components) expand into per-heavy-atom tokens matching
-    AF3 / `cf-af3-sp` featurisation (`tok_res` stays the 1-based residue index across all
-    atom-tokens of that modified residue). Non-polymer ligand/cofactor chains emit 1 token
-    per heavy atom in mmCIF order.
+    AF3 / OpenBind-0 / Protenix-2 / RF3 featurisation, UNLESS `expand_ptm_atoms=False`
+    or `model == 'boltz2'` (which keeps modified polymer residues at 1 token per residue).
+    Non-polymer ligand/cofactor chains always emit 1 token per heavy atom in mmCIF order.
     """
+    do_expand_ptm = bool(expand_ptm_atoms) and (str(model or "").strip().lower() != "boltz2")
     poly_map = {p["id"]: p for p in onto.get("polymers", [])}
     atoms_by_chain: Dict[str, List[Dict[str, Any]]] = {}
     for a in atoms:
@@ -1280,7 +1345,7 @@ def build_token_grid_from_atoms(
                     and cif_comp not in STANDARD_POLYMER_COMPS
                     and cif_comp != "UNK"
                 )
-                if decl_mod or is_nonstd_cif:
+                if (decl_mod or is_nonstd_cif) and do_expand_ptm:
                     eff_code = decl_mod or cif_comp
                     r_atoms = atoms_by_seq.get(r, [])
                     # When mmCIF has the actual modified residue heavy atoms, use exact mmCIF atom count
@@ -1295,7 +1360,7 @@ def build_token_grid_from_atoms(
                 else:
                     tok_chains.append(cid)
                     tok_res.append(r)
-                    comp = cif_comp or (seq_str[r - 1] if 0 <= r - 1 < len(seq_str) else "UNK")
+                    comp = decl_mod or cif_comp or (seq_str[r - 1] if 0 <= r - 1 < len(seq_str) else "UNK")
                     tok_comps.append(comp)
         else:
             ch_atoms = atoms_by_chain.get(cid, [])
@@ -1323,10 +1388,12 @@ def build_token_grid_from_atoms(
 def build_token_grid(
     cif_path: Path,
     onto: Dict[str, Any],
+    expand_ptm_atoms: bool = True,
+    model: str = "",
 ) -> Tuple[List[str], List[int], List[str]]:
     """Build AF3 token grid `(tok_chains, tok_res, tok_comps)` in `chain_order`."""
     atoms = parse_cif_atoms(cif_path) if (cif_path and Path(cif_path).exists()) else []
-    return build_token_grid_from_atoms(atoms, onto)
+    return build_token_grid_from_atoms(atoms, onto, expand_ptm_atoms=expand_ptm_atoms, model=model)
 
 
 def map_atoms_to_tokens(
@@ -1603,26 +1670,58 @@ def extract_exact2d_pairs(
     chain_comp: Dict[str, int],
     cutoff: float = 5.0,
 ) -> Set[Tuple[int, int]]:
-    """Extract cross-component contacting token pairs within heavy-atom cutoff (A)."""
+    """Extract cross-component contacting token pairs within heavy-atom cutoff (A) across all component pairs."""
     atoms = parse_cif_atoms(cif_path)
     xyz, _, atom_tok = map_atoms_to_tokens(atoms, tok_chains, tok_res)
     tok_comp = np.array([chain_comp.get(c, 0) for c in tok_chains], dtype=np.int32)
     valid = np.where(atom_tok >= 0)[0]
-    f_idx = valid[tok_comp[atom_tok[valid]] > 0]
-    p_idx = valid[tok_comp[atom_tok[valid]] == 0]
-    if f_idx.size == 0 or p_idx.size == 0:
+    if valid.size == 0:
         return set()
+    v_comps = tok_comp[atom_tok[valid]]
+    comp_ids = sorted(set(v_comps.tolist()))
+    if len(comp_ids) < 2:
+        return set()
+
     pairs: Set[Tuple[int, int]] = set()
-    c2 = cutoff * cutoff
-    for s0 in range(0, f_idx.size, 512):
-        fc = f_idx[s0 : s0 + 512]
-        d2 = np.sum((xyz[fc, None, :] - xyz[None, p_idx, :]) ** 2, axis=-1)
-        hf, hp = np.where(d2 <= c2)
-        for fi, pi in zip(hf.tolist(), hp.tolist()):
-            ti = int(atom_tok[fc[fi]])
-            tj = int(atom_tok[p_idx[pi]])
-            if ti != tj and abs(ti - tj) > 4:
-                pairs.add((ti, tj) if ti < tj else (tj, ti))
+    c2 = float(cutoff * cutoff)
+    xyz64 = xyz.astype(np.float64, copy=False)
+    by_comp = {cid: valid[v_comps == cid] for cid in comp_ids}
+    for idx_a, ca in enumerate(comp_ids):
+        a_idx = by_comp[ca]
+        if a_idx.size == 0:
+            continue
+        ax_all = xyz64[a_idx]
+        for cb in comp_ids[idx_a + 1 :]:
+            b_idx = by_comp[cb]
+            if b_idx.size == 0:
+                continue
+            bx_all = xyz64[b_idx]
+            # Fast AABB bounding-box prefilter before BLAS distance evaluation
+            b_lo = bx_all.min(axis=0) - cutoff
+            b_hi = bx_all.max(axis=0) + cutoff
+            a_keep = np.all((ax_all >= b_lo) & (ax_all <= b_hi), axis=1)
+            if not np.any(a_keep):
+                continue
+            a_sub = a_idx[a_keep]
+            ax = ax_all[a_keep]
+            a_lo = ax.min(axis=0) - cutoff
+            a_hi = ax.max(axis=0) + cutoff
+            b_keep = np.all((bx_all >= a_lo) & (bx_all <= a_hi), axis=1)
+            if not np.any(b_keep):
+                continue
+            b_sub = b_idx[b_keep]
+            bx = bx_all[b_keep]
+            bx_sq = np.sum(bx * bx, axis=1)
+            for s0 in range(0, len(a_sub), 1024):
+                ac = ax[s0 : s0 + 1024]
+                ac_idx = a_sub[s0 : s0 + 1024]
+                d2 = np.maximum(0.0, np.sum(ac * ac, axis=1)[:, None] + bx_sq[None, :] - 2.0 * (ac @ bx.T))
+                hf, hp = np.where(d2 <= c2)
+                for fi, pi in zip(hf.tolist(), hp.tolist()):
+                    ti = int(atom_tok[ac_idx[fi]])
+                    tj = int(atom_tok[b_sub[pi]])
+                    if ti != tj and abs(ti - tj) > 4:
+                        pairs.add((ti, tj) if ti < tj else (tj, ti))
     return pairs
 
 
@@ -1637,7 +1736,7 @@ def build_smooth_gaussian_bias(
     sigma: float = 1.8,
     drep_max: float = 8.5,
 ) -> Tuple[np.ndarray, int, int]:
-    """Smooth gentle +3.0 Gaussian seed bias restricted to AF3 distogram-reachable pairs."""
+    """Smooth gentle +3.0 Gaussian seed bias across all distinct rigid components (`tok_comp[i] != tok_comp[j]`)."""
     peak = float(np.clip(peak, 0.0, 3.5))
     n = len(tok_chains)
     mat = np.zeros((n, n), dtype=np.float32)
@@ -1646,32 +1745,64 @@ def build_smooth_gaussian_bias(
     rep_xyz = compute_token_rep_xyz(atoms, atom_tok, n)
     tok_comp = np.array([chain_comp.get(c, 0) for c in tok_chains], dtype=np.int32)
     valid = np.where(atom_tok >= 0)[0]
-    f_idx = valid[tok_comp[atom_tok[valid]] > 0]
-    p_idx = valid[tok_comp[atom_tok[valid]] == 0]
-    if f_idx.size == 0 or p_idx.size == 0:
+    if valid.size == 0:
         return mat, 0, 0
+    v_comps = tok_comp[atom_tok[valid]]
+    comp_ids = sorted(set(v_comps.tolist()))
+    if len(comp_ids) < 2:
+        return mat, 0, 0
+
     inv_2sig2 = 1.0 / (2.0 * sigma * sigma)
-    dm2 = dmax * dmax
-    drep2 = drep_max * drep_max
-    for s0 in range(0, f_idx.size, 512):
-        fc = f_idx[s0 : s0 + 512]
-        d2 = np.sum((xyz[fc, None, :] - xyz[None, p_idx, :]) ** 2, axis=-1)
-        hf, hp = np.where(d2 <= dm2)
-        for fi, pi in zip(hf.tolist(), hp.tolist()):
-            ti = int(atom_tok[fc[fi]])
-            tj = int(atom_tok[p_idx[pi]])
-            if tok_comp[ti] == tok_comp[tj] or abs(ti - tj) <= 4:
+    dm2 = float(dmax * dmax)
+    drep2 = float(drep_max * drep_max)
+    xyz64 = xyz.astype(np.float64, copy=False)
+    by_comp = {cid: valid[v_comps == cid] for cid in comp_ids}
+
+    for idx_a, ca in enumerate(comp_ids):
+        a_idx = by_comp[ca]
+        if a_idx.size == 0:
+            continue
+        ax_all = xyz64[a_idx]
+        for cb in comp_ids[idx_a + 1 :]:
+            b_idx = by_comp[cb]
+            if b_idx.size == 0:
                 continue
-            ri, rj = rep_xyz[ti], rep_xyz[tj]
-            if not (np.isfinite(ri[0]) and np.isfinite(rj[0])):
+            bx_all = xyz64[b_idx]
+            b_lo = bx_all.min(axis=0) - dmax
+            b_hi = bx_all.max(axis=0) + dmax
+            a_keep = np.all((ax_all >= b_lo) & (ax_all <= b_hi), axis=1)
+            if not np.any(a_keep):
                 continue
-            if float(np.sum((ri - rj) ** 2)) > drep2:
+            a_sub = a_idx[a_keep]
+            ax = ax_all[a_keep]
+            a_lo = ax.min(axis=0) - dmax
+            a_hi = ax.max(axis=0) + dmax
+            b_keep = np.all((bx_all >= a_lo) & (bx_all <= a_hi), axis=1)
+            if not np.any(b_keep):
                 continue
-            d = math.sqrt(float(d2[fi, pi]))
-            dd = max(0.0, d - d0)
-            w = float(peak * math.exp(-(dd * dd) * inv_2sig2))
-            if w > mat[ti, tj]:
-                mat[ti, tj] = mat[tj, ti] = w
+            b_sub = b_idx[b_keep]
+            bx = bx_all[b_keep]
+            bx_sq = np.sum(bx * bx, axis=1)
+            for s0 in range(0, len(a_sub), 1024):
+                ac = ax[s0 : s0 + 1024]
+                ac_idx = a_sub[s0 : s0 + 1024]
+                d2 = np.maximum(0.0, np.sum(ac * ac, axis=1)[:, None] + bx_sq[None, :] - 2.0 * (ac @ bx.T))
+                hf, hp = np.where(d2 <= dm2)
+                for fi, pi in zip(hf.tolist(), hp.tolist()):
+                    ti = int(atom_tok[ac_idx[fi]])
+                    tj = int(atom_tok[b_sub[pi]])
+                    if tok_comp[ti] == tok_comp[tj] or abs(ti - tj) <= 4:
+                        continue
+                    ri, rj = rep_xyz[ti], rep_xyz[tj]
+                    if not (np.isfinite(ri[0]) and np.isfinite(rj[0])):
+                        continue
+                    if float(np.sum((ri - rj) ** 2)) > drep2:
+                        continue
+                    d = math.sqrt(float(d2[fi, pi]))
+                    dd = max(0.0, d - d0)
+                    w = float(peak * math.exp(-(dd * dd) * inv_2sig2))
+                    if w > mat[ti, tj]:
+                        mat[ti, tj] = mat[tj, ti] = w
     idx = np.arange(n)
     mat[np.abs(idx[:, None] - idx[None, :]) <= 4] = 0.0
     n_pos = int(np.sum(np.triu(mat, k=1) > 0.0))

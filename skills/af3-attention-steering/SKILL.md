@@ -12,9 +12,9 @@ description: >-
 
 # AF3-Tier Attention Steering (Toolbelt v2 Closed-Loop Skill)
 
-Steer AlphaFold3-class co-folding models (`openbind0`, `openfold3`, `boltz2`,
-`protenix2`, `esmfold2`, `rosettafold3`, `chai1`, `intellifold2`) at inference
-time by injecting a sparse 2D Pairformer triangle-attention logit bias
+Steer AlphaFold3-class co-folding models (`openbind0`, `af3`, `openfold3`,
+`boltz2`, `protenix2`, `esmfold2`, `rosettafold3`, `chai1`, `intellifold2`) at
+inference time by injecting a sparse 2D Pairformer triangle-attention logit bias
 $B \in \mathbb{R}^{N \times N}$ — **zero extra weights, zero retraining, zero
 coordinate restraints**.
 
@@ -42,12 +42,15 @@ only when running blind benchmark evaluations.
 
 ```bash
 python3 code/steer_af3.py init --job target.json --out run_dir --seeds 42,43,44 --samples 5
+# Optional for >=3-subunit complexes: pass --focal-chains B or --focal-chains B,C
 python3 code/steer_af3.py probe-bio --out run_dir --online
 python3 code/steer_af3.py search-lit --out run_dir --query "<protein/family binding site mutagenesis>"
 ```
 
-This creates `session_state.json`, computes role-assembled `T0` SASA, rigid
-components (never merging focal and partner roles), biophysical flags, regime
+This creates `session_state.json`, computes role-assembled `T0` SASA, preserves
+disconnected multi-subunit rigid components (including 3+ chain `pair_iptm` and
+Maximum Spanning Tree `mst_min_iptm` bottleneck detection, plus native per-atom
+vs. Boltz-2 per-residue PTM token grids), biophysical flags, regime
 classification (`biology_dossier.json`), and `steer_diagnostics.json`.
 
 ### Step 2 — Branch by Diagnosed `regime`
@@ -150,6 +153,8 @@ cross-model consensus):
 ```bash
 python3 code/steer_af3.py refine --out run_dir --basins H2_conserved_loop --seeds 61,62,63 --samples 5 \
   --release-mode auto --hold-passes 6 --dial 0.0
+# Optional warmup-only intramolecular autoinhibition latch release (zeroed on >=12 clean tail passes):
+#   --latch-exclude "B:1-76,B:141-328"
 python3 code/steer_af3.py adjudicate --out run_dir --auto-match-seeds
 ```
 
@@ -161,10 +166,15 @@ python3 code/steer_af3.py adjudicate --out run_dir --auto-match-seeds
    Steer `cdr("H","L")` against `conserved_patches` or epitope spans; keep `VH+VL`
    co-rigid (never merged with antigen). Use `warmup_hold` for broad CDR × domain
    priors and demote any framework-docked `T0` pose via `adjudicate`.
-2. **`membrane_complex`:** Pin `exclude: [tm_belt("A", core_only=True)]` (trims
-   3 rim residues per helix end so soluble loop entrances remain open). Branch
-   `soluble_loops("A", "extra")` vs. `soluble_loops("A", "intra")` or target
-   named loops (`loop("A", "ICL3")`, `loop("A", "ECL2")`).
+2. **`membrane_complex`:** Detects both transmembrane $\alpha$-helices and outer-
+   membrane amphipathic $\beta$-barrels. When a soluble binder docks onto a
+   membrane receptor, pin `exclude: [tm_belt("A", core_only=True)]` (trimming 3
+   rim residues per helix end) and branch `soluble_loops("A", "extra")` vs.
+   `soluble_loops("A", "intra")` or named loops (`loop("A", "ICL3")`). When
+   **both** interacting partners are membrane proteins, `probe-bio` downgrades
+   TM contacts to `TM_LATERAL_PACKING_ADVISORY` (`permanent: false`) so
+   physiological intramembrane `TM–TM` lateral anchors are never permanently
+   blocked.
 3. **`small_molecule_ligand`:** Protect physiological cofactors (`MG`, `ZN`,
    `HEM`, `ATP`) automatically. Use **two-tier pocket exclusion**: for subsite
    or pose-flip rescue within the same pocket, exclude only the inner contact
@@ -179,16 +189,20 @@ python3 code/steer_af3.py adjudicate --out run_dir --auto-match-seeds
    assigned as `focal` against all protein subunits (`partner`), never merged
    with a protein subunit. Attract basic/RRM/motif patches while excluding
    non-physiological tails or competing active-site decoys.
-5. **`multimer`:** Role-assembled SASA buries obligate subunit cores while
-   keeping quaternary grooves accessible. For Regime I stochastic multimers,
-   run `expand-t0` first; for low-MSA or orphan homomers, run
-   `scan-basins --surface-scan pca_octants` (symmetric `C2` + antiparallel) and
-   check `cross-model` consensus.
+5. **`multimer` (`>= 3` chains & autoinhibited assemblies):** Disconnected
+   partner subunits at `T0` receive distinct rigid-component IDs so explicit
+   `between: ["A:...", "B:..."]` priors, intramolecular domain-latch exclusions
+   (`between: ["B:1-76", "B:141-328"]` or `refine --latch-exclude`), and
+   `seed_cif` Gaussian refinement work across every subunit interface.
+   `steer_diagnostics.json` reports per-pair `pair_iptm` and `mst_min_iptm` so
+   detached subunits route to Regime II hypothesis steering rather than
+   stochastic `expand-t0`, while `cross-model` registers all `xmod_*` basins and
+   checks domain-local per-partner consensus.
 6. **`conformation`:** Use `steer-conformation --dial 0.6` with explicit
-   `--domains` (auto-excluding closed-state `T0` inter-domain latches) or omit
-   `--domains` for automatic Pass-0 Fiedler hinge bisection; if locked by deep
-   co-evolutionary MSA, probe shallower MSA in `scan-knobs` and re-validate on
-   full MSA.
+   `--domains` (auto-excluding closed-state `T0` inter-domain latches) or
+   combine `conformation:` sub-blocks with `attract:`/`exclude:` inside
+   `steer-hypotheses` (which automatically enforce `warmup_hold` with `>= 18`
+   unbiased clean tail recycles).
 
 ---
 

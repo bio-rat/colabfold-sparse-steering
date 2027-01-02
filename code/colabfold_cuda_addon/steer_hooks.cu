@@ -2729,9 +2729,21 @@ void steer_init_fold(int n, const int* asymId, const int* isLigand, const int* r
               g_st.adaptEffCap = std::max(16, 5 * nMinor);
             }
           }
+          size_t logPosCnt = g_st.posIdx.size();
+          size_t logNegCnt = g_st.negIdx.size();
+          if (logPosCnt == 0 && logNegCnt == 0 && !(c.adaptRelease || c.adaptScout || needDiag)) {
+            for (int i = 0; i < n; ++i) {
+              const size_t rowOff = (size_t)i * (size_t)n;
+              for (int j = i + 1; j < n; ++j) {
+                const float v = __half2float(hBias2D[rowOff + (size_t)j]);
+                if (v > 0.0f && (j - i) > 4) ++logPosCnt;
+                else if (v < -0.5f) ++logNegCnt;
+              }
+            }
+          }
           fprintf(stderr, "[STEER_BIAS2D] loaded %s (%zu bytes, n=%d, scale=%.3f, pass=%d:%d, diff=%d, adapt=%d mode=%s scout=%d pos=%zu cap=%d wsum=%.2f neg=%zu)\n",
                   c.bias2dBin.c_str(), expBytes, n, c.bias2dScale, c.bias2dPassLo, c.bias2dPassHi, c.bias2dDiff,
-                  c.adaptRelease, c.adaptMode.c_str(), c.adaptScout, g_st.posIdx.size(), g_st.adaptEffCap, g_st.posWSum, g_st.negIdx.size());
+                  c.adaptRelease, c.adaptMode.c_str(), c.adaptScout, logPosCnt, g_st.adaptEffCap, g_st.posWSum, logNegCnt);
         } else {
           fprintf(stderr, "[STEER_BIAS2D] WARN: read failed for %s — ignoring\n", c.bias2dBin.c_str());
         }

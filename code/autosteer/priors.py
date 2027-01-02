@@ -1117,26 +1117,99 @@ class BioPriorCompiler:
             if float(self.rel_sasa[t]) >= sasa_thr or self.tok_chains[t] not in self.poly_chains
         }
 
+    def _active_focal_indices(
+        self,
+        mat: np.ndarray,
+        exp_partner: Sequence[int],
+    ) -> Optional[np.ndarray]:
+        """Return active focal paratope token indices (excluding focal non-binding-face tokens masked across 100% of partner).
+
+        When `framework('H','L')` masks antibody framework columns uniformly across every partner residue while
+        leaving CDR paratope tokens open across the entire partner, active focal indices = CDRs (`masked_surf_frac = 0.0`).
+        When `between: ['B:15-180', 'A:45-110']` masks a subset of partner surface (`A:45-110`), `B:15-180` remains open
+        on the rest of `A`, so active focal indices = all of `B` and `masked_surf_frac` reflects fractional coverage!
+        When 100% of focal tokens are masked across 100% of partner tokens (total partner blackout), returns full `focal_tokens`.
+        """
+        if not self.focal_tokens:
+            return None
+        f_arr = np.asarray(self.focal_tokens, dtype=np.int64)
+        if not exp_partner or f_arr.size == 0:
+            return f_arr
+        p_arr = np.asarray(list(exp_partner), dtype=np.int64)
+        sub = mat[np.ix_(p_arr, f_arr)]  # [n_exp_partner, n_focal]
+        diag_band = np.abs(p_arr[:, None] - f_arr[None, :]) <= 4
+        uniformly_masked_focal = np.all((sub < -0.5) | diag_band, axis=0)
+        if np.any(uniformly_masked_focal) and not np.all(uniformly_masked_focal):
+            return f_arr[~uniformly_masked_focal]
+        return f_arr
+
+    def _partner_token_mask_weight(self, mat: np.ndarray, t: int, focal_idx: Optional[np.ndarray]) -> float:
+        """Fractional exclusion coverage of exposed partner token `t` against active focal paratope / other partner chains."""
+        f_cov = 0.0
+        if focal_idx is not None and focal_idx.size > 0:
+            f_cov = float(np.mean(mat[t, focal_idx] < -0.5))
+        if f_cov >= 1.0 - 1e-9:
+            return 1.0
+        row = mat[t]
+        if not np.any(row < -0.5):
+            return f_cov
+        t_ch = self.tok_chains[t]
+        other_partner = [p for p in self.partner_tokens if self.tok_chains[p] != t_ch]
+        o_cov = 0.0
+        if other_partner:
+            op_arr = np.asarray(other_partner, dtype=np.int64)
+            o_cov = float(np.mean(row[op_arr] < -0.5))
+        if focal_idx is None or focal_idx.size == 0:
+            any_cov = 1.0 if float(np.min(row)) < -0.5 else 0.0
+            return max(o_cov, any_cov)
+        return max(f_cov, o_cov)
+
+    def _allow_between_pair(
+        self,
+        i: int,
+        j: int,
+        allow_cross_chain: bool,
+        allow_disjoint_intra: bool,
+    ) -> bool:
+        """Check whether token pair (i, j) is eligible for stamping."""
+        if abs(i - j) <= 4:
+            return False
+        if self.tok_comp[i] != self.tok_comp[j]:
+            return True
+        if allow_cross_chain and self.tok_chains[i] != self.tok_chains[j]:
+            return True
+        if (
+            allow_disjoint_intra
+            and self.tok_chains[i] == self.tok_chains[j]
+            and abs(int(self.tok_res[i]) - int(self.tok_res[j])) > 12
+            and abs(i - j) > 12
+        ):
+            return True
+        return False
+
     def _apply_overmask_guard(
         self,
         excl_mat: np.ndarray,
         strict_overmask: bool = False,
         allow_overmask: bool = False,
     ) -> Tuple[np.ndarray, float, float, bool]:
-        """Enforce <35% exposed-partner-surface over-masking circuit breaker."""
-        exp_partner = self._exposed_partner_tokens(sasa_thr=0.20)
+        """Enforce <35% exposed-partner-surface over-masking circuit breaker (covering both select: and between:)."""
+        exp_partner = sorted(self._exposed_partner_tokens(sasa_thr=0.20))
         if not exp_partner:
             return excl_mat, 0.0, 0.0, False
 
-        focal_idx = np.asarray(self.focal_tokens, dtype=np.int64) if self.focal_tokens else None
+        def _surface_cov_and_toks(mat: np.ndarray) -> Tuple[float, List[Tuple[float, int]]]:
+            focal_idx = self._active_focal_indices(mat, exp_partner)
+            w_list: List[Tuple[float, int]] = []
+            w_sum = 0.0
+            for t in exp_partner:
+                wt = self._partner_token_mask_weight(mat, t, focal_idx)
+                w_sum += wt
+                if wt > 1e-6:
+                    w_list.append((wt, t))
+            return w_sum / float(len(exp_partner)), w_list
 
-        def _masked_set(mat: np.ndarray) -> List[int]:
-            if focal_idx is not None and focal_idx.size > 0:
-                return [t for t in exp_partner if float(np.max(mat[t, focal_idx])) < -0.5]
-            return [t for t in exp_partner if float(np.min(mat[t])) < -0.5]
-
-        masked = _masked_set(excl_mat)
-        raw_frac = len(masked) / float(len(exp_partner))
+        raw_frac, masked_w = _surface_cov_and_toks(excl_mat)
         if raw_frac <= self.max_masked_surf_frac + 1e-9:
             return excl_mat, raw_frac, raw_frac, False
 
@@ -1148,22 +1221,27 @@ class BioPriorCompiler:
         if allow_overmask:
             return excl_mat, raw_frac, raw_frac, True
 
-        # Auto-clip: retain the highest-priority (strongest negative weight / closest to T0) tokens
-        max_keep = max(1, int(math.floor(self.max_masked_surf_frac * len(exp_partner))))
-        # Sort masked tokens by (min_weight ascending i.e. -10 before -6, then contact count desc)
+        # Auto-clip lowest-priority masked partner tokens until effective fraction <= max_masked_surf_frac
+        budget_w = self.max_masked_surf_frac * float(len(exp_partner))
         scores = []
-        for t in masked:
+        for wt, t in masked_w:
             row = excl_mat[t]
             min_w = float(np.min(row))
             cnt = int(np.sum(row < -0.5))
-            scores.append((min_w, -cnt, t))
+            scores.append((min_w, -cnt, wt, t))
         scores.sort()
-        drop_toks = [t for _, _, t in scores[max_keep:]]
+        kept_w = 0.0
+        drop_toks: List[int] = []
+        for _min_w, _neg_cnt, wt, t in scores:
+            if kept_w + wt <= budget_w + 1e-9 or kept_w == 0.0:
+                kept_w += wt
+            else:
+                drop_toks.append(t)
         clipped = excl_mat.copy()
         for t in drop_toks:
             clipped[t, :] = np.maximum(clipped[t, :], 0.0)
             clipped[:, t] = np.maximum(clipped[:, t], 0.0)
-        eff_frac = len(_masked_set(clipped)) / float(len(exp_partner))
+        eff_frac, _ = _surface_cov_and_toks(clipped)
         return clipped, eff_frac, raw_frac, True
 
     def _stamp_exclude_list(
@@ -1176,7 +1254,15 @@ class BioPriorCompiler:
         warnings: List[str] = []
         for item in excl_items:
             if isinstance(item, str):
-                item = {"select": item}
+                s_raw = item.strip()
+                # Support intramolecular/cross-chain pair shorthand "B:1-76..B:141-328" or "B:1-76↔B:141-328"
+                for sep in ("↔", "<->", "..", "|"):
+                    if sep in s_raw:
+                        lhs, rhs = s_raw.split(sep, 1)
+                        item = {"between": [lhs.strip(), rhs.strip()]}
+                        break
+                else:
+                    item = {"select": s_raw}
             sel = item.get("select", "")
             weight = float(item.get("weight", DEFAULT_EXCL_WEIGHT))
             weight = float(np.clip(weight, -12.0, 0.0))
@@ -1189,13 +1275,16 @@ class BioPriorCompiler:
                     "between" in item and _is_default_permanent_selector(item["between"])
                 )
 
+            explicit_between = "between" in item
+            allow_intra = False
             # Optional explicit `between: [A, B]`, else pair selected tokens with opposite side
-            if "between" in item:
+            if explicit_between:
                 a_toks = self.resolve_selector(item["between"][0])
                 b_toks = self.resolve_selector(item["between"][1])
+                allow_intra = bool(item.get("intra_chain", False)) or set(a_toks).isdisjoint(set(b_toks))
             elif "pairs" in item:
                 for i, j in item["pairs"]:
-                    if self.tok_comp[i] != self.tok_comp[j] and abs(i - j) > 4:
+                    if (self.tok_comp[i] != self.tok_comp[j] or self.tok_chains[i] != self.tok_chains[j]) and abs(i - j) > 4:
                         excl_mat[i, j] = excl_mat[j, i] = min(excl_mat[i, j], weight)
                         if is_perm and pinned_mat is not None:
                             pinned_mat[i, j] = pinned_mat[j, i] = min(pinned_mat[i, j], weight)
@@ -1216,9 +1305,8 @@ class BioPriorCompiler:
                     b_toks = sel_toks
 
             for i in a_toks:
-                ci = self.tok_comp[i]
                 for j in b_toks:
-                    if ci == self.tok_comp[j] or abs(i - j) <= 4:
+                    if not self._allow_between_pair(i, j, allow_cross_chain=explicit_between, allow_disjoint_intra=(explicit_between and allow_intra)):
                         continue
                     excl_mat[i, j] = excl_mat[j, i] = min(excl_mat[i, j], weight)
                     if is_perm and pinned_mat is not None:
@@ -1379,13 +1467,13 @@ class BioPriorCompiler:
                     if self.tok_chains[t] in self.poly_chains and self.poly_len_map.get(self.tok_chains[t], 0) >= 40:
                         attract_sasa_vals.append(float(self.rel_sasa[t]))
 
+                allow_intra_a = bool(a_item.get("intra_chain", False)) or set(a_toks).isdisjoint(set(b_toks))
                 for i in a_toks:
                     wi = self._surface_weight(i, cleft_floor=use_cleft_floor) if surface_only else 1.0
                     if wi <= 1e-6:
                         continue
-                    ci = self.tok_comp[i]
                     for j in b_toks:
-                        if ci == self.tok_comp[j] or abs(i - j) <= 4:
+                        if not self._allow_between_pair(i, j, allow_cross_chain=True, allow_disjoint_intra=allow_intra_a):
                             continue
                         wj = self._surface_weight(j, cleft_floor=use_cleft_floor) if surface_only else 1.0
                         w = peak * wi * wj
@@ -1413,13 +1501,13 @@ class BioPriorCompiler:
                 b_halo = self._expand_halo_tokens(b_anchors, radius=halo_r)
                 # Exclude direct anchor-anchor pull when d_max > 10 A (never force 15 A crosslink to 4 A!)
                 a_anc_set, b_anc_set = set(a_anchors), set(b_anchors)
+                allow_intra_db = bool(db_item.get("intra_chain", False)) or a_anc_set.isdisjoint(b_anc_set)
                 for i in a_halo:
                     wi = self._surface_weight(i)
                     if wi <= 1e-6:
                         continue
-                    ci = self.tok_comp[i]
                     for j in b_halo:
-                        if ci == self.tok_comp[j] or abs(i - j) <= 4:
+                        if not self._allow_between_pair(i, j, allow_cross_chain=True, allow_disjoint_intra=allow_intra_db):
                             continue
                         if d_max > 10.0 and (i in a_anc_set and j in b_anc_set) and (len(a_halo) > len(a_anc_set) or len(b_halo) > len(b_anc_set)):
                             continue

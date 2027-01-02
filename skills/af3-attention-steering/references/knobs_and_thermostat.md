@@ -4,7 +4,7 @@
 
 | Command | Role |
 | :--- | :--- |
-| `steer_af3.py init --job <j> --out <d>` | Runs unsteered `T0` (`3` seeds × `5` samples), initializes `session_state.json` + `steer_diagnostics.json`. |
+| `steer_af3.py init --job <j> --out <d> [--model openbind0\|af3\|boltz2\|protenix2\|...] [--focal-chains ...]` | Runs unsteered `T0` (`3` seeds × `5` samples), builds model-aware PTM token grid & multi-subunit rigid components, writes `session_state.json` + `steer_diagnostics.json`. |
 | `steer_af3.py probe-bio --out <d> [--online] [--blind-eval ...]` | Probes sequence motifs, TM/named loops, propeptides, concave pockets, and `regime` → `biology_dossier.json`. |
 | `steer_af3.py search-lit --query <q> [--out <d>] [--blind-eval ...]` | Searches public literature & UniProt functional annotations → `literature_hits.json`. |
 | `steer_af3.py expand-t0 --out <d> --seeds 45-52 [--samples 5]` | Multi-seed unsteered `T0` expansion for Regime I stochastic bifurcation targets. |
@@ -15,9 +15,9 @@
 | `steer_af3.py exclude-region --out <d> --select <expr> [--weight -10] [--sustained]` | Pins physical/trap exclusion (persisted in `pinned_excl.fp16` unless `--no-permanent`) and steps one round. |
 | `steer_af3.py steer-conformation --out <d> [--dial 0.6] [--domains ...] [--hinge-loop ...]` | Steps conformational / hinge-switching round with automatic closed-state latch exclusion. |
 | `steer_af3.py step --out <d> --spec <yaml>` | Compiles arbitrary `SteerSpec` YAML/JSON and runs one round. |
-| `steer_af3.py refine --out <d> --basins <ids> [--seeds 61,62,63] [--release-mode auto\|adaptive\|warmup_hold] [--hold-passes 6] [--exclude <expr>] [--dial 0.0]` | Multi-seed gentle (`+3.0`) unbiased self-refinement with pinned exclusions retained, optional warmup-only `--exclude` & warmup-only `--dial` (both auto-zeroed during `>= 12` clean tail recycles), and `warmup_hold` fallback. |
-| `steer_af3.py score-physics --job <j> --cif <cif_or_dir>` | Computes deterministic interface physics (`ipSAE`, `iLIS`, `pDockQ`, PB-lite, geometry flags). |
-| `steer_af3.py cross-model --out <d> [--probe] [--import-model name=path] [--refine-orthogonal]` | Probes installed AF3-tier models, imports external predictions, ranks orthogonal `seed_cif` hypotheses across model families by 3D `pDockQ`+`ipSAE`, and optionally refines top orthogonal basins. |
+| `steer_af3.py refine --out <d> --basins <ids> [--seeds 61,62,63] [--release-mode auto\|adaptive\|warmup_hold] [--hold-passes 6] [--exclude <expr>] [--latch-exclude A:s-e,A:s2-e2] [--dial 0.0]` | Multi-seed gentle (`+3.0`) unbiased self-refinement with pinned exclusions retained, optional warmup-only `--exclude`, intramolecular `--latch-exclude`, & warmup-only `--dial` (all auto-zeroed during `>= 12` clean tail recycles), and `warmup_hold` fallback. |
+| `steer_af3.py score-physics --job <j> --cif <cif_or_dir>` | Computes deterministic interface physics (`ipSAE`, `iLIS`, `pDockQ`, PB-lite, geometry flags; auto-aligns both per-atom and Boltz-2 per-residue PTM PAE grids). |
+| `steer_af3.py cross-model --out <d> [--probe] [--import-model name=path] [--refine-orthogonal]` | Probes installed `cf-af3-sp` + `af3am-*` bundles, imports external predictions, auto-registers all `xmod_*` orthogonal hypotheses in `basin_cifs`, computes global & per-partner-subunit consensus, and optionally refines top orthogonal basins. |
 | `steer_af3.py adjudicate --out <d> [--auto-match-seeds]` | Final adjudication blending trunk consensus, `ipSAE`/`iLIS`/`pDockQ`, biophysical vetting, cross-model bonus, and top-5 `evidence_ledger`. |
 | `steer_af3.py rank --out <d>` | Universal trunk-consensus + EVT + `Rg`-scaled `B5` ranker → `clusters.json` & `steer_summary.json`. |
 | `steer_af3.py auto --job <j> --out <d> [--spec <yaml>]` | Blind `auto_peel` (12 rounds), or `guided_peel` when `--spec` pins biological priors. |
@@ -36,7 +36,7 @@ Legacy flag mode (`steer_af3.py --job ... --out ... --steer auto --dial 0.5`) re
 
 | Primitive / Knob | Raw Value | Effective Logits (`×0.5`) | Invariant & Notes |
 | :--- | :---: | :---: | :--- |
-| Exclusion (`exclude.weight`) | `-10.0` | `-5.0` | Non-stacking `min(B, weight)`, zeroed intra-component & `\|i-j\|<=4`. Hard violations (`framework`, `tm_belt`, `signal_peptide`) default to `permanent: true` (`pinned_excl.fp16`); `propeptide` and `low_plddt_tails` default to `permanent: false`. |
+| Exclusion (`exclude.weight`) | `-10.0` | `-5.0` | Non-stacking `min(B, weight)`. Supports whole-role `select:` AND explicit cross-chain or disjoint intramolecular domain-latch `between: ["B:1-76", "B:141-328"]` (counted fractionally in `masked_surf_frac`). Hard violations (`framework`, `tm_belt`, `signal_peptide`) default to `permanent: true`; `propeptide`, `low_plddt_tails`, and membrane–membrane `TM` advisories default to `permanent: false`. |
 | Aborted-scout memory | `-6.0` | `-3.0` | Prevents repeating dead scouts without saturating exposed surface. |
 | Standard / orthosteric / core-only shells | `4.0 Å` / `5.0 Å` / `10.0 Å` | — | Use `pocket_of("t0_m1", radius=4.0, core_only=True)` to leave subsite rim loops (`rel_sasa >= 0.35`) open; use `10.0 Å` for distant allosteric escape. |
 | Soft surface prior (`attract.peak`) | `+1.5` to `+3.5` | `+0.75` to `+1.75` | Hard-clamped `<= +3.5`, `fence = 0.0`. Polymer–polymer SASA: `clip((rel_sasa-0.10)/0.20, 0, 1)`. Ligand cleft-floor (`cofactor_shell`/`pocket_patches`/`motif`): `clip((rel_sasa-0.02)/0.12, 0.25, 1.0)`. |

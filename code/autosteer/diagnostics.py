@@ -190,19 +190,29 @@ def _distogram_3d_pairs(
     n_tok = len(tok_chains)
     rep = compute_token_rep_xyz(atoms, atom_tok, n_tok)
     tok_comp = np.array([chain_comp.get(c, 0) for c in tok_chains], dtype=np.int32)
-    f_toks = [i for i in range(n_tok) if tok_comp[i] > 0 and np.isfinite(rep[i, 0])]
-    p_toks = [i for i in range(n_tok) if tok_comp[i] == 0 and np.isfinite(rep[i, 0])]
-    if not f_toks or not p_toks:
+    valid_toks = [i for i in range(n_tok) if np.isfinite(rep[i, 0])]
+    comp_ids = sorted({int(tok_comp[i]) for i in valid_toks})
+    if len(comp_ids) < 2:
         return set()
-    f_xyz = rep[f_toks]
-    p_xyz = rep[p_toks]
-    d2 = np.sum((f_xyz[:, None, :] - p_xyz[None, :, :]) ** 2, axis=-1)
-    hf, hp = np.where(d2 <= drep_max * drep_max)
     pairs: Set[Tuple[int, int]] = set()
-    for fi, pi in zip(hf.tolist(), hp.tolist()):
-        ti, tj = f_toks[fi], p_toks[pi]
-        if abs(ti - tj) > 4:
-            pairs.add((min(ti, tj), max(ti, tj)))
+    by_c = {cid: [i for i in valid_toks if int(tok_comp[i]) == cid] for cid in comp_ids}
+    dr2 = float(drep_max * drep_max)
+    for idx_a, ca in enumerate(comp_ids):
+        a_toks = by_c[ca]
+        if not a_toks:
+            continue
+        a_xyz = rep[a_toks]
+        for cb in comp_ids[idx_a + 1 :]:
+            b_toks = by_c[cb]
+            if not b_toks:
+                continue
+            b_xyz = rep[b_toks]
+            d2 = np.sum((a_xyz[:, None, :] - b_xyz[None, :, :]) ** 2, axis=-1)
+            hf, hp = np.where(d2 <= dr2)
+            for fi, pi in zip(hf.tolist(), hp.tolist()):
+                ti, tj = a_toks[fi], b_toks[pi]
+                if abs(ti - tj) > 4:
+                    pairs.add((min(ti, tj), max(ti, tj)))
     return pairs
 
 
@@ -679,6 +689,10 @@ def build_diagnostic_packet(
         }
         if rec.get("ipsae") is not None:
             out["ipsae"] = round(float(rec["ipsae"]), 2)
+        if rec.get("pair_iptm_map") and len(onto.get("polymers") or []) >= 3:
+            out["pair_iptm"] = dict(rec["pair_iptm_map"])
+            if rec.get("mst_min_iptm") is not None:
+                out["mst_min_iptm"] = round(float(rec["mst_min_iptm"]), 2)
         return out
 
     m1_entry = _summarize_pose(ranked.get("M1"), "m1")
@@ -690,18 +704,18 @@ def build_diagnostic_packet(
     elif isinstance(regime, str) and regime.strip():
         regime_code = regime.strip()
 
-    # Compute masked_surf_frac and unvisited exposed conserved patches
-    exp_partner = compiler._exposed_partner_tokens(sasa_thr=0.20)
-    focal_idx = np.asarray(compiler.focal_tokens, dtype=np.int64) if compiler.focal_tokens else None
+    # Compute masked_surf_frac (quotient over active focal paratope, covering both select: and pairwise between:)
+    exp_partner = sorted(compiler._exposed_partner_tokens(sasa_thr=0.20))
     masked_toks: Set[int] = set()
+    masked_w_sum = 0.0
     if excl_mat is not None and exp_partner:
+        focal_idx = compiler._active_focal_indices(excl_mat, exp_partner)
         for t in exp_partner:
-            if focal_idx is not None and focal_idx.size > 0:
-                if float(np.max(excl_mat[t, focal_idx])) < -0.5:
-                    masked_toks.add(t)
-            elif float(np.min(excl_mat[t])) < -0.5:
+            wt = compiler._partner_token_mask_weight(excl_mat, t, focal_idx)
+            masked_w_sum += wt
+            if wt >= 0.25:
                 masked_toks.add(t)
-    masked_surf_frac = round(len(masked_toks) / float(len(exp_partner)), 2) if exp_partner else 0.0
+    masked_surf_frac = round(masked_w_sum / float(len(exp_partner)), 2) if exp_partner else 0.0
 
     exclude_for_space = set(masked_toks) | set(visited_partner_tokens or set())
     raw_patches = compiler.find_surface_patches(exclude_tokens=exclude_for_space, top_k=2)
