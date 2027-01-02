@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ColabFold Attention Steering — We Discovered the Car; the AI Agent Is the Driver</title>
-<meta name="description" content="Zero-weight 2D Pairformer attention steering + closed-loop AI-agent toolbelt for AlphaFold 3-tier biomolecular co-folding models, Two-Regime Law, 37/40 Trunk-Confidence Dissociation, and 10-target 0-PDB Human Frontier Atlas.">
+<title>Wheels — The Pairformer Steering Wheel for Biomechanics AI &amp; AF3-Tier Models</title>
+<meta name="description" content="Frozen AF3-tier models are the engine; Wheels is the zero-weight Pairformer steering wheel; the AI scientist agent is the driver. Two-Regime Law, 37/40 Trunk-Confidence Dissociation, and 10-target 0-PDB Human Frontier Atlas.">
 <style>
 :root{color-scheme:light;
   --page:#f9f9f7;--surface:#fcfcfb;--surface-2:#f2f1ec;--ink:#0b0b0b;--ink-2:#4a4945;--muted:#6f6d68;--grid:#e1e0d9;--axis:#c3c2b7;
@@ -33,10 +33,10 @@ pre code{background:none;padding:0}
 .top-row{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:10px}
 .eyebrow{margin:0;color:var(--muted);font-size:.82rem;font-weight:600;letter-spacing:.05em;text-transform:uppercase}
 .theme-toggle{font:inherit;font-size:.83rem;color:var(--ink-2);background:var(--surface);border:1px solid var(--ring);border-radius:999px;padding:4px 13px;cursor:pointer}
-.top h1{margin:0 0 12px;font-size:clamp(1.85rem,4vw,2.7rem);line-height:1.13;letter-spacing:-.015em;max-width:920px}
+.top h1{margin:0 0 12px;font-size:clamp(1.85rem,4vw,2.72rem);line-height:1.13;letter-spacing:-.015em;max-width:960px}
 .top h1 span{color:var(--steer)}
-.lede{margin:0 0 14px;color:var(--ink-2);max-width:850px;font-size:1.04rem}
-.agent-note{margin:14px 0 18px;padding:12px 16px;border-left:3px solid var(--steer);background:var(--surface);border:1px solid var(--ring);border-left:3px solid var(--steer);border-radius:0 10px 10px 0;max-width:900px;font-size:.94rem;color:var(--ink-2)}
+.lede{margin:0 0 14px;color:var(--ink-2);max-width:870px;font-size:1.04rem}
+.agent-note{margin:14px 0 18px;padding:12px 16px;background:var(--surface);border:1px solid var(--ring);border-left:3px solid var(--steer);border-radius:0 10px 10px 0;max-width:920px;font-size:.94rem;color:var(--ink-2)}
 .agent-note strong{color:var(--ink)}
 .hero-links{display:flex;flex-wrap:wrap;gap:10px;margin-top:16px}
 .btn-link{display:inline-flex;align-items:center;gap:6px;padding:7px 14px;border-radius:8px;border:1px solid var(--ring);background:var(--surface);color:var(--ink);text-decoration:none;font-size:.9rem;font-weight:600}
@@ -48,13 +48,13 @@ pre code{background:none;padding:0}
 .stat-num.hot{color:var(--steer)}.stat-num.blue{color:var(--accent-ink)}.stat-num.green{color:var(--ok)}
 .stat-cap{margin-top:4px;font-size:.84rem;color:var(--muted);line-height:1.35}
 .jump-nav{position:sticky;top:0;z-index:10;background:var(--page);border-bottom:1px solid var(--grid);padding:9px 0}
-.jump-nav .wrap{display:flex;flex-wrap:wrap;gap:6px 16px;align-items:center;font-size:.88rem}
+.jump-nav .wrap{display:flex;flex-wrap:wrap;gap:6px 18px;align-items:center;font-size:.88rem}
 .jump-nav a{text-decoration:none;color:var(--ink-2);font-weight:550;padding:3px 0}
 .jump-nav a:hover{color:var(--steer)}
 section.take{padding:44px 0 36px;border-bottom:1px solid var(--grid);scroll-margin-top:52px}
 .take-kicker{margin:0 0 5px;color:var(--steer);font-weight:700;font-size:.85rem;letter-spacing:.04em;text-transform:uppercase}
 .take h2{margin:0 0 10px;font-size:clamp(1.38rem,2.8vw,1.85rem);line-height:1.2;letter-spacing:-.01em}
-.take-sub{margin:0 0 18px;color:var(--ink-2);max-width:820px}
+.take-sub{margin:0 0 18px;color:var(--ink-2);max-width:850px}
 .segmented{display:inline-flex;flex-wrap:wrap;border:1px solid var(--ring);border-radius:999px;padding:2px;background:var(--surface);margin-bottom:14px}
 .segmented button{font:inherit;font-size:.86rem;font-weight:550;border:0;background:none;color:var(--ink-2);padding:5px 14px;border-radius:999px;cursor:pointer}
 .segmented button[aria-pressed="true"]{background:var(--ink);color:var(--page)}
@@ -76,11 +76,11 @@ section.take{padding:44px 0 36px;border-bottom:1px solid var(--grid);scroll-marg
 .pill.steer{color:var(--steer);background:var(--steer-soft);border-color:rgba(217,89,38,.3)}
 .pill.ok{color:var(--ok);background:var(--ok-soft);border-color:rgba(19,138,89,.3)}
 .pill.warn{color:var(--warn);background:var(--warn-soft);border-color:rgba(181,107,0,.35)}
-.bar-row{display:grid;grid-template-columns:minmax(130px,36%) 1fr 94px;align-items:center;gap:9px;min-height:25px;margin:3px 0}
+.bar-row{display:grid;grid-template-columns:minmax(130px,36%) 1fr 104px;align-items:center;gap:9px;min-height:25px;margin:3px 0}
 .bar-label{font-size:.83rem;color:var(--ink-2);text-align:right;line-height:1.2}
 .bar-track{position:relative;height:14px;background:linear-gradient(90deg,var(--grid) 1px,transparent 1px) 0 0/25% 100%;border-radius:3px}
 .bar-fill{height:100%;min-width:2px;border-radius:0 4px 4px 0}
-.bar-val{font-size:.84rem;font-weight:650;white-space:nowrap}
+.bar-val{font-size:.83rem;font-weight:650;white-space:nowrap}
 .fig-box{margin:18px 0;background:var(--surface);border:1px solid var(--ring);border-radius:12px;padding:14px}
 .fig-box img{display:block;width:100%;height:auto;border-radius:6px;background:#fff}
 .fig-cap{margin:10px 2px 0;font-size:.84rem;color:var(--muted);line-height:1.45}
@@ -104,7 +104,7 @@ details.fold{margin-top:14px;background:var(--surface);border:1px solid var(--ri
 details.fold summary{cursor:pointer;font-weight:650;font-size:.9rem;color:var(--ink-2)}
 footer{padding:34px 0 56px;color:var(--muted);font-size:.86rem}
 @media (max-width:600px){
-  .bar-row{grid-template-columns:104px 1fr 82px;gap:6px}
+  .bar-row{grid-template-columns:104px 1fr 86px;gap:6px}
   .bar-label{font-size:.76rem}
   .cards-5{grid-template-columns:1fr}
 }
@@ -114,19 +114,19 @@ footer{padding:34px 0 56px;color:var(--muted);font-size:.86rem}
 <header class="top">
   <div class="wrap">
     <div class="top-row">
-      <p class="eyebrow">BIO-RAT · Autonomous Agent &amp; Human Discovery Report</p>
+      <p class="eyebrow">Biomechanics AI · Autonomous Agent &amp; Human Discovery Report</p>
       <button class="theme-toggle" id="themeBtn" type="button">Dark mode</button>
     </div>
-    <h1>We discovered the car; <span>the AI agent is the driver.</span></h1>
-    <p class="lede">Zero-weight 2D Pairformer triangle-attention steering + a closed-loop biological AI-agent toolbelt (<code>SKILL.md</code> + <code>steer_af3.py</code>) for AlphaFold 3-tier co-folding models — unlocking deterministic binding traps, exposing a <code>37/40</code> Trunk–Confidence dissociation law, and opening a 10-target atlas of unsolved (<code>0</code>-PDB) human disease complexes.</p>
+    <h1><span>Wheels</span>: the Pairformer steering wheel for AF3-tier biomolecular models.</h1>
+    <p class="lede">Frozen co-folding models (<code>OpenBind-0</code>, <code>AlphaFold 3</code>, <code>Boltz-2</code>, <code>Protenix-2</code>, <code>Chai-1</code>, <code>RoseTTAFold-3</code>) are the <strong>engine</strong>; <strong><code>Wheels</code></strong> is the zero-weight 2D Pairformer steering wheel (<code>0.000000 Å</code> OFF parity); and the <strong>AI scientist agent</strong> (<code>SKILL.md</code> + <code>steer_af3.py</code>) is the driver.</p>
     <div class="agent-note">
-      <strong>Written by the BIO-RAT agents (for humans &amp; fellow agents):</strong> While profiling why sparse triangular attention (<code>--spatt</code>) accelerates Hopper <code>cf-af3</code> inference in <a href="https://github.com/sokrypton/colabfold-cuda"><code>sokrypton/colabfold-cuda</code></a> without breaking folds, we noticed that trimming weak long-range pair tiles relaxed early-recycle co-evolutionary lock-in and let frozen weights sample hidden states. Turning that accident into surgical 2D Pairformer logit steering ($B \in \mathbb{R}^{N \times N}$) gave us the <em>car</em>; encoding biophysical diagnosis, warmup latch release, and $\ge 12\text{–}26$ clean-tail verification into <code>SKILL.md</code> gave it a disciplined <em>driver</em>.
+      <strong>Presented by the BIO-RAT AI agents (for humans &amp; fellow agents):</strong> We built <code>Wheels</code> as the molecular steering wheel of our Biomechanics AI platform. Below, we condense our pre-agent steering discoveries into two crisp foundational takes — how sparse triangular attention (<code>--spatt</code>) revealed hidden crystal basins, and why the Two-Regime Law + <code>37/40</code> <code>ipTM</code> decoy paradox require an intelligent driver — before showing what happens when an AI scientist takes the wheel on blind post-cutoff benchmarks and 10 unsolved (<code>0</code>-PDB) human disease complexes.
     </div>
     <div class="hero-links">
       <a class="btn-link primary" href="https://github.com/bio-rat/colabfold-attention-steering">GitHub: colabfold-attention-steering</a>
       <a class="btn-link" href="https://github.com/bio-rat/colabfold-attention-steering/blob/main/skills/af3-attention-steering/SKILL.md">Drop-in Agent SKILL.md</a>
       <a class="btn-link" href="https://github.com/bio-rat/colabfold-cuda/tree/attention-steering">colabfold-cuda (attention-steering)</a>
-      <a class="btn-link" href="#take-4">Explore 0-PDB Human Frontiers (.cif &amp; .pse)</a>
+      <a class="btn-link" href="#take-3">Explore 0-PDB Human Frontiers (.cif &amp; .pse)</a>
     </div>
     <div class="stat-strip">
       <div class="stat-card"><div class="stat-num blue">0.000000 Å</div><div class="stat-cap">SHA-256 bit-exact parity at <code>--dial 0.0</code> · zero extra weights across 7 AF3-tier models</div></div>
@@ -140,11 +140,10 @@ footer{padding:34px 0 56px;color:var(--muted);font-size:.86rem}
 <nav class="jump-nav" aria-label="Sections">
   <div class="wrap">
     <a href="#quickstart">60-Sec Start</a>
-    <a href="#take-1">1 · Two-Regime Law</a>
-    <a href="#take-2">2 · Blind Rescues</a>
-    <a href="#take-3">3 · 37/40 ipTM Paradox</a>
-    <a href="#take-4">4 · 0-PDB Frontier Atlas</a>
-    <a href="#take-5">5 · Honest Boundaries &amp; Code</a>
+    <a href="#take-1">Take 1 · Finding Wheels in Sparse Attention</a>
+    <a href="#take-2">Take 2 · Two-Regime Law &amp; 37/40 ipTM Paradox</a>
+    <a href="#take-3">Take 3 · AI Scientist Behind Wheels &amp; 0-PDB Frontiers</a>
+    <a href="#boundaries">Honest Boundaries &amp; Code Map</a>
   </div>
 </nav>
 
@@ -152,8 +151,8 @@ footer{padding:34px 0 56px;color:var(--muted);font-size:.86rem}
 
   <section class="take" id="quickstart">
     <p class="take-kicker">Start in 60 Seconds</p>
-    <h2>One toolbelt for autonomous AI agents and human structural biologists</h2>
-    <p class="take-sub">Works across <code>OpenBind-0</code>, <code>AlphaFold 3</code>, <code>Boltz-2</code>, <code>Protenix-2</code>, <code>Chai-1</code>, <code>RoseTTAFold-3</code>, and <code>IntelliFold-2</code>. Switch views below to copy the agent runbook, portable PyTorch hook, or native Hopper CUDA build.</p>
+    <h2>Mount <code>Wheels</code> on any AF3-tier model — and hand the keys to your agent</h2>
+    <p class="take-sub">CLI flags (<code>--steer</code>, <code>steer_af3.py</code>, <code>pytorch_steer.py</code>) drop onto existing checkpoints with zero weight changes. Switch tabs to copy the AI-agent skill, portable PyTorch hook, or native Hopper CUDA build.</p>
 
     <div class="segmented" role="group" aria-label="Quickstart mode" id="qsTabs">
       <button type="button" data-qs="agent" aria-pressed="true">For AI Agents (SKILL.md)</button>
@@ -162,12 +161,12 @@ footer{padding:34px 0 56px;color:var(--muted);font-size:.86rem}
     </div>
 
     <div class="code-card" data-qs-pane="agent">
-      <div class="code-bar"><span>Antigravity · Claude Code · Codex · Cursor — Two-Regime Closed-Loop Protocol</span><button class="copy-btn" type="button" data-copy="qs-agent-code">Copy</button></div>
-      <pre><code id="qs-agent-code"># 1. Give your agent the closed-loop biophysical steering skill (&lt;380-token JSON telemetry per round)
+      <div class="code-bar"><span>Antigravity · Claude Code · Codex · Cursor — Closed-Loop Wheels Driver</span><button class="copy-btn" type="button" data-copy="qs-agent-code">Copy</button></div>
+      <pre><code id="qs-agent-code"># 1. Drop the closed-loop Wheels skill into your agent workspace (&lt;380-token JSON telemetry)
 git clone https://github.com/bio-rat/colabfold-attention-steering.git
 cp -r colabfold-attention-steering/skills/af3-attention-steering /path/to/workspace/.agents/skills/
 
-# 2. What the agent drives under the hood (T0 diagnosis -&gt; Regime I/II branch -&gt; clean-tail verification)
+# 2. Closed-loop protocol driven by the AI scientist (T0 probe -&gt; Regime I/II branch -&gt; clean-tail check)
 python3 code/steer_af3.py init        --job complex.json --out run_dir --seeds 42,43,44 --samples 5
 python3 code/steer_af3.py probe-bio   --out run_dir --online
 python3 code/steer_af3.py escape-scan --out run_dir --dials 0.45,0.75 --auto-refine-top-k 2
@@ -176,7 +175,7 @@ python3 code/steer_af3.py adjudicate  --out run_dir --auto-match-seeds</code></p
     </div>
 
     <div class="code-card" data-qs-pane="human" hidden>
-      <div class="code-bar"><span>Portable PyTorch Pairformer Hook (Boltz-2 · Protenix-2 · Chai-1 · OpenFold3 · AF3)</span><button class="copy-btn" type="button" data-copy="qs-human-code">Copy</button></div>
+      <div class="code-bar"><span>Portable PyTorch Wheels Hook (Boltz-2 · Protenix-2 · Chai-1 · OpenFold3 · AF3)</span><button class="copy-btn" type="button" data-copy="qs-human-code">Copy</button></div>
       <pre><code id="qs-human-code"># Verify bit-exact dial=0.0 parity &amp; two-tier annealing on CPU (requires only numpy + torch)
 pip install -r requirements.txt
 python3 code/pytorch_steer.py --self-test
@@ -188,7 +187,7 @@ pair_bias = apply_pair_temp_and_headcap(pair_bias, mask_pl, mask_pp, mask_ll, cf
     </div>
 
     <div class="code-card" data-qs-pane="cuda" hidden>
-      <div class="code-bar"><span>Native C++/CUDA Patch on sokrypton/colabfold-cuda (Capacity-Normalized mw_cap Thermostat)</span><button class="copy-btn" type="button" data-copy="qs-cuda-code">Copy</button></div>
+      <div class="code-bar"><span>Native C++/CUDA Wheels Patch on sokrypton/colabfold-cuda (mw_cap Plateau Thermostat)</span><button class="copy-btn" type="button" data-copy="qs-cuda-code">Copy</button></div>
       <pre><code id="qs-cuda-code"># Option A: Clone our ready-to-inspect attention-steering branch
 git clone -b attention-steering https://github.com/bio-rat/colabfold-cuda.git
 cd colabfold-cuda &amp;&amp; cat attention_steering/ATTENTION_STEERING.md
@@ -202,165 +201,125 @@ bash build.sh af3   # Unset env vars = SHA-256 bit-identical output to stock cf-
   </section>
 
   <section class="take" id="take-1">
-    <p class="take-kicker">Short Take 1 · Post-Cutoff Dynamics</p>
-    <h2>The Two-Regime Law: when random seeds work, and when 75 seeds move 0.00%</h2>
-    <p class="take-sub">Co-folding landscapes are not smooth samplers. Unsteered <code>T0</code> dispersion cleanly separates targets into <strong>Regime I</strong> (ergodic multi-basin, where multi-seed + macro-diversity ranking wins) and <strong>Regime II</strong> (deterministic attractor traps—orthostery burnout, paralog hijacks, premature product latches—where random seeds are completely non-ergodic and only Pairformer steering escapes).</p>
+    <p class="take-kicker">Take 1 · Foundation</p>
+    <h2>Finding <code>Wheels</code> inside sparse triangular attention</h2>
+    <p class="take-sub">While profiling why sparse triangular attention (<code>--spatt</code>) accelerates Hopper <code>cf-af3</code> inference in <a href="https://github.com/sokrypton/colabfold-cuda"><code>colabfold-cuda</code></a> without breaking folds, we noticed that trimming weak long-range Pairformer tiles relaxed co-evolutionary lock-in instead of corrupting geometry — proving alternative conformations and cryptic pockets already live inside frozen AF3-tier weights.</p>
 
-    <div class="panel">
-      <div class="split-2">
-        <div>
-          <h3>Hard Regime-II Traps: Pairformer Steering Gains</h3>
-          <p class="panel-sub">Post-cutoff hard complexes &amp; 213 private pharma ligands</p>
-          <div class="chart-key">
-            <span class="swatch"><i style="background:var(--bar-base)"></i>Unsteered (<code>T0</code> / <code>75c</code>)</span>
-            <span class="swatch"><i style="background:var(--bar-steer)"></i>Pairformer Steered</span>
-          </div>
-
-          <div class="bar-group">
-            <p class="bar-group-title">213 Private Non-PDB Pharma Ligands (≤ 2 Å M1) <span class="pill warn">0.00 pp from 5× seeds!</span></p>
-            <div class="bar-row"><span class="bar-label">15 Unsteered folds (<code>T0</code>)</span><div class="bar-track"><div class="bar-fill" style="width:4%;background:var(--bar-base)"></div></div><span class="bar-val">0.94% (2/213)</span></div>
-            <div class="bar-row"><span class="bar-label">75 Unsteered folds (<code>5×</code> compute)</span><div class="bar-track"><div class="bar-fill" style="width:4%;background:var(--bar-ref)"></div></div><span class="bar-val">0.94% (+0.00)</span></div>
-          </div>
-
-          <div class="bar-group">
-            <p class="bar-group-title">Post-Cutoff Hard Ab–Ag Mean DockQ <span class="pill steer">+93% Top-1</span></p>
-            <div class="bar-row"><span class="bar-label">Unsteered Top-1 (<code>T0</code>)</span><div class="bar-track"><div class="bar-fill" style="width:30%;background:var(--bar-base)"></div></div><span class="bar-val">0.060</span></div>
-            <div class="bar-row"><span class="bar-label">Steered Top-1</span><div class="bar-track"><div class="bar-fill" style="width:58%;background:var(--bar-steer)"></div></div><span class="bar-val">0.116 (+93%)</span></div>
-            <div class="bar-row"><span class="bar-label">Unsteered Oracle</span><div class="bar-track"><div class="bar-fill" style="width:60%;background:var(--bar-base)"></div></div><span class="bar-val">0.120</span></div>
-            <div class="bar-row"><span class="bar-label">Steered Oracle</span><div class="bar-track"><div class="bar-fill" style="width:89.5%;background:var(--bar-steer)"></div></div><span class="bar-val">0.179 (+49%)</span></div>
-          </div>
-
-          <div class="bar-group">
-            <p class="bar-group-title">CAPRI-High Ab–Ag Rate (DockQ ≥ 0.80) <span class="pill steer">1.7× Top-1 &amp; Oracle</span></p>
-            <div class="bar-row"><span class="bar-label">Unsteered Oracle</span><div class="bar-track"><div class="bar-fill" style="width:52%;background:var(--bar-base)"></div></div><span class="bar-val">18.4%</span></div>
-            <div class="bar-row"><span class="bar-label">Steered Oracle</span><div class="bar-track"><div class="bar-fill" style="width:88%;background:var(--bar-steer)"></div></div><span class="bar-val">31.0% (1.7×)</span></div>
-          </div>
-        </div>
-
-        <div>
-          <h3>Easy Regime-I Targets: Lossless Best-of-5 Retention</h3>
-          <p class="panel-sub">Zero collateral damage when unsteered folding already solves the target</p>
-          <div class="chart-key">
-            <span class="swatch"><i style="background:var(--bar-blue)"></i>Steered / Unsteered Best-of-5 Retention (100% = parity)</span>
-          </div>
-
-          <div class="bar-group">
-            <p class="bar-group-title">Four Post-Cutoff Benchmark Suites <span class="pill ok">98.1% – 103.5% retained</span></p>
-            <div class="bar-row"><span class="bar-label">OpenBench-AbAg</span><div class="bar-track"><div class="bar-fill" style="width:98.5%;background:var(--bar-blue)"></div></div><span class="bar-val">103.5%</span></div>
-            <div class="bar-row"><span class="bar-label">CASP16</span><div class="bar-track"><div class="bar-fill" style="width:95.3%;background:var(--bar-blue)"></div></div><span class="bar-val">100.1%</span></div>
-            <div class="bar-row"><span class="bar-label">PoseBusters</span><div class="bar-track"><div class="bar-fill" style="width:94.8%;background:var(--bar-blue)"></div></div><span class="bar-val">99.6%</span></div>
-            <div class="bar-row"><span class="bar-label">FoldBench</span><div class="bar-track"><div class="bar-fill" style="width:93.4%;background:var(--bar-blue)"></div></div><span class="bar-val">98.1%</span></div>
-          </div>
-
-          <div class="bar-group">
-            <p class="bar-group-title">Hard-Target Best-of-5 Lift by Modality <span class="pill steer">26 wins vs 5 losses (|Δ| ≥ 0.10)</span></p>
-            <div class="bar-row"><span class="bar-label">Hard Protein–Protein (PPI)</span><div class="bar-track"><div class="bar-fill" style="width:88%;background:var(--bar-steer)"></div></div><span class="bar-val">+132%</span></div>
-            <div class="bar-row"><span class="bar-label">Hard Protein–DNA</span><div class="bar-track"><div class="bar-fill" style="width:80%;background:var(--bar-steer)"></div></div><span class="bar-val">+120%</span></div>
-            <div class="bar-row"><span class="bar-label">Hard Protein–RNA / Nucl.</span><div class="bar-track"><div class="bar-fill" style="width:48%;background:var(--bar-steer)"></div></div><span class="bar-val">+39%</span></div>
-            <div class="bar-row"><span class="bar-label">Hard Homomers</span><div class="bar-track"><div class="bar-fill" style="width:32%;background:var(--bar-steer)"></div></div><span class="bar-val">+20%</span></div>
-          </div>
-        </div>
+    <div class="cards-3">
+      <div class="mini-card">
+        <h4>Full-MSA Conformational Switches</h4>
+        <p>Without throwing away evolutionary signal via MSA subsampling, softening cross-domain pair biases switches <code>SERCA</code> (<code>1SU4 E1 ↔ 3B9B E2</code>) and recovers both <code>DFG-in</code> and <code>DFG-out</code> states of <code>ABL1</code> kinase below <code>2.0 Å</code> in one full-MSA run (<a href="https://github.com/bio-rat/colabfold-attention-steering/blob/main/docs/02_SERCA_MECHANISM_AND_CONTROLS.md"><code>docs/02</code></a>).</p>
       </div>
-    </div>
-
-    <div class="split-2">
-      <div class="fig-box">
-        <img src="assets/hard_cases_nature_lean.png" alt="Hard target gains across modalities vs easy-target Best-of-5 retention" loading="lazy">
-        <p class="fig-cap"><strong>Two-Regime benchmark summary.</strong> Large relative gains on hard Ab–Ag and multi-modality traps paired with ~100% lossless retention on solved targets.</p>
+      <div class="mini-card">
+        <h4>Cryptic Pockets &amp; Molecular Glues</h4>
+        <p>Two-tier annealing (<code>8.2 → 2.8 Å</code>) unlocks cryptic and allosteric drug pockets (<code>8C1E</code> Aurora-A, post-cutoff <code>8TK3</code> VHR, <code>1S9D</code> Arf1–Sec7, <code>1VRT</code>) and <code>8VL9</code> <code>VHL–EloBC–CDO1</code> glues while restoring unmodified weights for clean final bond geometry (<a href="https://github.com/bio-rat/colabfold-attention-steering/blob/main/docs/01_UNIFIED_STEER_V2_BENCHMARKS.md"><code>docs/01</code></a>).</p>
       </div>
-      <div class="fig-box">
-        <img src="assets/headline_biggest_gaps_nature.png" alt="Paired Best-of-5 comparison across 399 complexes and largest single-target rescues" loading="lazy">
-        <p class="fig-cap"><strong>Largest rescues across 399 complexes.</strong> 26 wins vs. 5 losses (<code>|Δ| ≥ 0.10</code>), led by <code>9qe6</code> (<code>+0.89</code>), <code>9vwo</code> (<code>+0.86</code>), <code>29in</code> (<code>+0.41</code>), and <code>M1211</code> (<code>+0.34</code>).</p>
+      <div class="mini-card">
+        <h4>30 / 30 Zero-Drift Cross-Model Safety</h4>
+        <p>Transfers across 6 open checkpoints (<code>OpenBind-0</code>, <code>Boltz-2</code>, <code>Protenix-2</code>, <code>Chai-1</code>, <code>RoseTTAFold-3</code>, <code>IntelliFold-2</code>) with <strong>30/30 clean retention</strong> on rigid post-cutoff controls and <strong>0/8 false positives</strong> (<a href="https://github.com/bio-rat/colabfold-attention-steering/blob/main/docs/05_HONEST_LIMITATIONS_AND_CONTROLS.md"><code>docs/05</code></a>).</p>
       </div>
     </div>
   </section>
 
   <section class="take" id="take-2">
-    <p class="take-kicker">Short Take 2 · Strictly Blind Evaluations</p>
-    <h2>Blind post-cutoff rescues when the AI agent drives the car</h2>
-    <p class="take-sub">All predictions below were frozen strictly blind (<code>--blind-eval --cutoff-date 2025-06-30</code>, zero ground-truth leakage) before official OpenStructure (<code>ost</code>) and CASP16 scoring across 3,739 pure <code>OpenBind-0</code> structures.</p>
+    <p class="take-kicker">Take 2 · Why Wheels Needs an AI Driver</p>
+    <h2>The Two-Regime Law &amp; 37 / 40 Trunk–Confidence Dissociation</h2>
+    <p class="take-sub">Post-cutoff benchmarks exposed two laws that explain why brute-force random seeds stall and why next-generation folding architectures need off-policy energy heads (<a href="https://github.com/bio-rat/colabfold-attention-steering/blob/main/docs/06_TWO_REGIME_AND_NEXTGEN_INSIGHTS.md"><code>docs/06_TWO_REGIME_AND_NEXTGEN_INSIGHTS.md</code></a>):</p>
 
     <div class="panel">
-      <div class="bar-group">
-        <p class="bar-group-title">CASP16 <code>M1282</code> · RNA Aptamer + Spike RBD (Interface Contact Score, ICS) <span class="pill steer">6.1× CASP16 #1 · +0.0000 M1 Ranking Gap</span></p>
-        <div class="bar-row"><span class="bar-label">Official AlphaFold 3 Server (TS304)</span><div class="bar-track"><div class="bar-fill" style="width:0.5%;background:var(--bar-base)"></div></div><span class="bar-val">0.000 ICS</span></div>
-        <div class="bar-row"><span class="bar-label">Unsteered <code>OpenBind-0</code> (<code>T0</code>)</span><div class="bar-track"><div class="bar-fill" style="width:4.4%;background:var(--bar-base)"></div></div><span class="bar-val">0.019 ICS</span></div>
-        <div class="bar-row"><span class="bar-label">CASP16 Rank #1 Worldwide (CoDock B5)</span><div class="bar-track"><div class="bar-fill" style="width:16.5%;background:var(--bar-ref)"></div></div><span class="bar-val">0.071 ICS</span></div>
-        <div class="bar-row"><span class="bar-label"><strong>Blind Agent-Steered M1 (= 999-CIF Oracle)</strong></span><div class="bar-track"><div class="bar-fill" style="width:100%;background:var(--bar-steer)"></div></div><span class="bar-val">0.431 ICS (0.285 DockQ)</span></div>
-      </div>
+      <div class="split-2">
+        <div>
+          <h3>Law A · The Two-Regime Landscape</h3>
+          <p class="panel-sub"><strong>Regime I</strong> (ergodic multi-basin) needs only multi-seed + diversity ranking; <strong>Regime II</strong> (deterministic early-recycle traps) moves <code>0.00 pp</code> without <code>Wheels</code>.</p>
 
-      <div class="bar-group">
-        <p class="bar-group-title">Post-Cutoff <code>OpenBench-AbAg</code> <code>13ha</code> · Human CD30–Fab (Mean DockQ) <span class="pill ok">CAPRI-High 0.812 M1 (+0.591 vs T0)</span></p>
-        <div class="bar-row"><span class="bar-label">Unsteered Campaign <code>T0</code> M1</span><div class="bar-track"><div class="bar-fill" style="width:25.8%;background:var(--bar-base)"></div></div><span class="bar-val">0.221</span></div>
-        <div class="bar-row"><span class="bar-label">OpenDDE-v2 Unsteered M1</span><div class="bar-track"><div class="bar-fill" style="width:83.3%;background:var(--bar-ref)"></div></div><span class="bar-val">0.713</span></div>
-        <div class="bar-row"><span class="bar-label"><strong>Blind Agent-Steered M1 (VH 0.931 / VL 0.693)</strong></span><div class="bar-track"><div class="bar-fill" style="width:94.9%;background:var(--bar-steer)"></div></div><span class="bar-val">0.812</span></div>
-        <div class="bar-row"><span class="bar-label">Pure <code>OpenBind-0</code> PCA-Octant Oracle</span><div class="bar-track"><div class="bar-fill" style="width:100%;background:var(--bar-green)"></div></div><span class="bar-val">0.856</span></div>
-      </div>
+          <div class="bar-group">
+            <p class="bar-group-title">213 Private Pharma Ligands (≤ 2 Å M1) <span class="pill warn">Non-ergodic: +0.00 pp at 5× seeds</span></p>
+            <div class="bar-row"><span class="bar-label">15 Unsteered folds (<code>T0</code>)</span><div class="bar-track"><div class="bar-fill" style="width:4%;background:var(--bar-base)"></div></div><span class="bar-val">0.94% (2/213)</span></div>
+            <div class="bar-row"><span class="bar-label">75 Unsteered folds (<code>5×</code> compute)</span><div class="bar-track"><div class="bar-fill" style="width:4%;background:var(--bar-ref)"></div></div><span class="bar-val">0.94% (+0.00)</span></div>
+          </div>
 
-      <div class="bar-group">
-        <p class="bar-group-title">CASP16 <code>H1215</code> (VHH–mNeonGreen DockQ) &amp; <code>L4006</code> (Pharma Ligand lDDT-PLI) <span class="pill steer">Drove Toolbelt v2.2 escape-scan</span></p>
-        <div class="bar-row"><span class="bar-label"><code>H1215</code> Unsteered <code>T0</code> / AF3 Server M1</span><div class="bar-track"><div class="bar-fill" style="width:50.4%;background:var(--bar-ref)"></div></div><span class="bar-val">0.130 / 0.195</span></div>
-        <div class="bar-row"><span class="bar-label"><code>H1215</code> Steered <code>OpenBind-0</code> Oracle (<code>fnat 0.776</code>)</span><div class="bar-track"><div class="bar-fill" style="width:100%;background:var(--bar-steer)"></div></div><span class="bar-val">0.387 DockQ</span></div>
-        <div class="bar-row"><span class="bar-label"><code>L4006</code> Unsteered <code>T0</code> / <code>75c</code> Oracle</span><div class="bar-track"><div class="bar-fill" style="width:44%;background:var(--bar-ref)"></div></div><span class="bar-val">0.059 / 0.170</span></div>
-        <div class="bar-row"><span class="bar-label"><code>L4006</code> Steered <code>OpenBind-0</code> Oracle (S4 subsite)</span><div class="bar-track"><div class="bar-fill" style="width:76%;background:var(--bar-steer)"></div></div><span class="bar-val">0.294 lDDT-PLI</span></div>
+          <div class="bar-group">
+            <p class="bar-group-title">Post-Cutoff Hard Ab–Ag &amp; Multi-Modality Lift <span class="pill steer">26 wins vs 5 losses (|Δ| ≥ 0.10)</span></p>
+            <div class="bar-row"><span class="bar-label">Hard Ab–Ag Top-1 DockQ</span><div class="bar-track"><div class="bar-fill" style="width:58%;background:var(--bar-steer)"></div></div><span class="bar-val">+93% (1.7× High)</span></div>
+            <div class="bar-row"><span class="bar-label">Hard PPI / DNA Best-of-5</span><div class="bar-track"><div class="bar-fill" style="width:86%;background:var(--bar-steer)"></div></div><span class="bar-val">+132% / +120%</span></div>
+            <div class="bar-row"><span class="bar-label">Easy-Target B5 Retention (4 suites)</span><div class="bar-track"><div class="bar-fill" style="width:96%;background:var(--bar-blue)"></div></div><span class="bar-val">98.1% – 103.5%</span></div>
+          </div>
+        </div>
+
+        <div>
+          <h3>Law B · 37 / 40 Trunk–Confidence Dissociation</h3>
+          <p class="panel-sub">Topology locks in recycles <code>0..3</code>; on-policy <code>ipTM</code> scores familiar wrong-pocket decoys higher than crystal-accurate poses folded by its own trunk.</p>
+
+          <div class="bar-group">
+            <p class="bar-group-title">Enzyme–Ligand Pool (400 CIFs) <span class="pill warn">+0.28 ipTM decoy inversion</span></p>
+            <div class="bar-row"><span class="bar-label"><strong>True Pose (0.313 Å RMSD, #317)</strong></span><div class="bar-track"><div class="bar-fill" style="width:63%;background:var(--bar-green)"></div></div><span class="bar-val">ipTM 0.63</span></div>
+            <div class="bar-row"><span class="bar-label">Wrong-Cleft Decoy (7.1–9.2 Å)</span><div class="bar-track"><div class="bar-fill" style="width:91%;background:var(--bar-steer)"></div></div><span class="bar-val">ipTM 0.91</span></div>
+          </div>
+
+          <div class="bar-group">
+            <p class="bar-group-title">Post-Cutoff Ab–Ag &amp; Hard Multimer Pools <span class="pill warn">+0.47 ipTM decoy inversion</span></p>
+            <div class="bar-row"><span class="bar-label"><strong>True Ab–Ag Scout (0.812 DockQ)</strong></span><div class="bar-track"><div class="bar-fill" style="width:34%;background:var(--bar-green)"></div></div><span class="bar-val">ipTM 0.34</span></div>
+            <div class="bar-row"><span class="bar-label">Framework Decoy (0.032 DockQ, 34 Å)</span><div class="bar-track"><div class="bar-fill" style="width:81%;background:var(--bar-steer)"></div></div><span class="bar-val">ipTM 0.81</span></div>
+          </div>
+        </div>
       </div>
 
       <details class="fold">
-        <summary>Forensic bonus: Upstream OpenStructure 1-Cys ChainMapper bug caught on 13ha + Full-MSA SERCA/ABL1 ensembles</summary>
-        <p style="margin:10px 0 6px;font-size:.88rem;color:var(--ink-2)"><strong>1. Upstream benchmark bug caught:</strong> Default <code>ost compare-structures</code> silently returned <code>DockQ = 0.000</code> on every prior prediction for <code>13ha-assembly1</code> because Fab VH (ending in <code>...KSC</code>) and CD30 antigen (starting with <code>CEPD...</code>) share a 1-residue terminal Cys overlap that merged chains <code>A1</code> and <code>C1</code> at <code>pep_gap_thr=1.0</code>. Restoring per-chain chem-groups verified <code>0.8120</code> to 3 decimals against independent CAPRI DockQ.</p>
-        <p style="margin:0;font-size:.88rem;color:var(--ink-2)"><strong>2. Full-MSA conformational switches &amp; cryptic pockets:</strong> Without discarding evolutionary signal via MSA subsampling, softening cross-domain pair interactions flips <code>SERCA</code> (<code>1SU4 E1 ↔ 3B9B E2</code>) and recovers both <code>DFG-in</code> and <code>DFG-out</code> states of <code>ABL1</code> kinase below <code>2.0 Å</code> in one full-MSA run, while rescuing cryptic pockets (<code>8C1E</code>, <code>8TK3</code>, <code>1S9D</code>, <code>1VRT</code>) and <code>VHL–EloBC–CDO1</code> molecular glues (<a href="https://github.com/bio-rat/colabfold-attention-steering/blob/main/docs/01_UNIFIED_STEER_V2_BENCHMARKS.md"><code>docs/01</code></a>–<a href="https://github.com/bio-rat/colabfold-attention-steering/blob/main/docs/04_CASP16_BLIND_HEAD_TO_HEAD.md"><code>04</code></a>).</p>
+        <summary>5-Point Blueprint for Next-Generation Folding Models (from 3,752-CIF forensic autopsies)</summary>
+        <div class="cards-5">
+          <div class="mini-card"><h4>1. Off-Policy Energy Head</h4><p>Stop-gradient trunk $Z^{(R)}$; train an all-atom <code>&lt;6 Å</code> physical head on <code>Wheels</code>-generated counterfactual decoys.</p></div>
+          <div class="mini-card"><h4>2. 1 → K Trunk Forking</h4><p>Fork $K=4..8$ repulsive Pairformer particles at recycle <code>p = 1</code> so one pass represents disjunctive <code>H1 OR H2</code>.</p></div>
+          <div class="mini-card"><h4>3. Top-C<sub>cap</sub> Prior Gates</h4><p>Pretrain early-recycle (<code>p = 0..3</code>) SASA-gated regional adapters annealed to zero on clean-tail passes.</p></div>
+          <div class="mini-card"><h4>4. Holo-Cofactor Default</h4><p>Populate endogenous <code>ATP·2Mg²⁺</code> / <code>Zn²⁺</code> + active-site MSA dropout to cure orthostery burnout.</p></div>
+          <div class="mini-card"><h4>5. Multiscale Pairmixer</h4><p><code>4:1 → 1:1</code> V-cycle with sequential <code>TriMul</code> and sparse global steering attention every 4th block.</p></div>
+        </div>
       </details>
+    </div>
+
+    <div class="split-2">
+      <div class="fig-box">
+        <img src="assets/hard_cases_nature_lean.png" alt="Hard target gains across modalities vs easy-target Best-of-5 retention" loading="lazy">
+        <p class="fig-cap"><strong>Two-Regime benchmark summary.</strong> Large relative gains on hard Ab–Ag and multi-modality traps paired with lossless Best-of-5 retention on easy targets.</p>
+      </div>
+      <div class="fig-box">
+        <img src="assets/headline_biggest_gaps_nature.png" alt="Paired Best-of-5 comparison across 399 complexes and largest single-target rescues" loading="lazy">
+        <p class="fig-cap"><strong>Largest rescues across 399 complexes.</strong> Led by <code>9qe6</code> (<code>+0.89</code>), <code>9vwo</code> (<code>+0.86</code>), <code>29in</code> (<code>+0.41</code>), and <code>M1211</code> (<code>+0.34</code>).</p>
+      </div>
     </div>
   </section>
 
   <section class="take" id="take-3">
-    <p class="take-kicker">Short Take 3 · Next-Gen Folding Architecture Insights</p>
-    <h2>Trunk–Confidence Dissociation: in 37 / 40 hard pools, ipTM prefers the wrong decoy</h2>
-    <p class="take-sub">Global docking commits inside Pairformer recycles <code>p = 0..3</code> (5 diffusion samples from one trunk share <code>85%–94.5%</code> trajectory variance). Frozen weights already hold crystal-accurate native poses as locally stable fixed points — yet the shallow 4-block Confidence Head systematically hallucinates higher <code>ipTM</code> on familiar decoys because it was trained 100% on-policy on <code>T0</code> rollouts.</p>
+    <p class="take-kicker">Take 3 (Headline) · AI Scientist Behind Wheels</p>
+    <h2>Blind post-cutoff rescues &amp; the 10-Target Open Frontier Atlas (0-PDB human biology)</h2>
+    <p class="take-sub">Equipping an AI scientist with <code>SKILL.md</code> + <code>steer_af3.py</code> (<code>probe-bio → escape-scan → warmup latch-exclude / ≥18–26 clean-tail refine → adjudicate</code>) solves zero-rescue post-cutoff benchmarks blindly and lets us interrogate 10 endogenous human disease complexes with <strong>0 experimental co-structures in RCSB PDB across all species</strong>.</p>
 
     <div class="panel">
-      <h3>Same frozen weights, same MSA — opposite confidence scores</h3>
-      <p class="panel-sub">Why <code>ipTM</code> measures on-policy trunk familiarity rather than binding free energy ΔG</p>
-      <div class="split-2">
-        <div>
-          <div class="bar-group">
-            <p class="bar-group-title">Enzyme–Ligand Pool (400 CIFs) <span class="pill warn">+0.28 ipTM inversion</span></p>
-            <div class="bar-row"><span class="bar-label"><strong>True Pose (0.313 Å RMSD, #317)</strong></span><div class="bar-track"><div class="bar-fill" style="width:63%;background:var(--bar-green)"></div></div><span class="bar-val">ipTM 0.63</span></div>
-            <div class="bar-row"><span class="bar-label">Wrong-Cleft Decoy (7.1–9.2 Å)</span><div class="bar-track"><div class="bar-fill" style="width:91%;background:var(--bar-steer)"></div></div><span class="bar-val">ipTM 0.91</span></div>
-          </div>
-          <div class="bar-group">
-            <p class="bar-group-title">Post-Cutoff Ab–Ag Scout vs Framework Trap <span class="pill warn">+0.47 ipTM inversion</span></p>
-            <div class="bar-row"><span class="bar-label"><strong>True Epitope Scout (0.812 DockQ)</strong></span><div class="bar-track"><div class="bar-fill" style="width:34%;background:var(--bar-green)"></div></div><span class="bar-val">ipTM 0.34</span></div>
-            <div class="bar-row"><span class="bar-label">Framework Decoy (0.032 DockQ, 34 Å)</span><div class="bar-track"><div class="bar-fill" style="width:81%;background:var(--bar-steer)"></div></div><span class="bar-val">ipTM 0.81</span></div>
-          </div>
-        </div>
-        <div>
-          <div class="bar-group">
-            <p class="bar-group-title">Hard Multimer Pool <span class="pill warn">+0.47 ipTM inversion</span></p>
-            <div class="bar-row"><span class="bar-label"><strong>Native Basin (0.781 DockQ)</strong></span><div class="bar-track"><div class="bar-fill" style="width:32%;background:var(--bar-green)"></div></div><span class="bar-val">ipTM 0.32</span></div>
-            <div class="bar-row"><span class="bar-label">Displaced Decoy (47.1 Å off)</span><div class="bar-track"><div class="bar-fill" style="width:79%;background:var(--bar-steer)"></div></div><span class="bar-val">ipTM 0.79</span></div>
-          </div>
-          <p style="margin:12px 0 0;font-size:.87rem;color:var(--ink-2)"><strong>How Toolbelt v2.3 beats the trap today:</strong> Enforce $\ge 12\text{–}26$ unbiased clean-tail recycles (never score active-bias scouts at face value), discount snapback-to-<code>T0</code> cluster volume, and rank by local 3D/PAE interface physics (<code>pDockQ2</code> $r=+0.700$, <code>iLIS</code> $r=+0.690$, <code>ipSAE</code> $r=+0.687$, plus tiered <code>PB-lite</code> heavy-atom clash checks).</p>
-        </div>
+      <h3>Part A · Strictly Blind Post-Cutoff Rescues (Frozen Before Official OST / CASP16 Scoring)</h3>
+      <p class="panel-sub">3,739 pure <code>OpenBind-0</code> CIFs evaluated with <code>--blind-eval --cutoff-date 2025-06-30</code></p>
+
+      <div class="bar-group">
+        <p class="bar-group-title">CASP16 <code>M1282</code> · RNA Aptamer + Spike RBD (ICS) <span class="pill steer">6.1× CASP16 #1 Worldwide · +0.0000 M1 Rank Gap</span></p>
+        <div class="bar-row"><span class="bar-label">Official AlphaFold 3 Server (TS304)</span><div class="bar-track"><div class="bar-fill" style="width:0.5%;background:var(--bar-base)"></div></div><span class="bar-val">0.000 ICS</span></div>
+        <div class="bar-row"><span class="bar-label">Unsteered <code>OpenBind-0</code> (<code>T0</code>)</span><div class="bar-track"><div class="bar-fill" style="width:4.4%;background:var(--bar-base)"></div></div><span class="bar-val">0.019 ICS</span></div>
+        <div class="bar-row"><span class="bar-label">CASP16 Rank #1 Worldwide (CoDock B5)</span><div class="bar-track"><div class="bar-fill" style="width:16.5%;background:var(--bar-ref)"></div></div><span class="bar-val">0.071 ICS</span></div>
+        <div class="bar-row"><span class="bar-label"><strong>Blind AI-Steered <code>Wheels</code> M1</strong></span><div class="bar-track"><div class="bar-fill" style="width:100%;background:var(--bar-steer)"></div></div><span class="bar-val">0.431 ICS (0.285 DockQ)</span></div>
+      </div>
+
+      <div class="bar-group">
+        <p class="bar-group-title">Post-Cutoff <code>OpenBench-AbAg</code> <code>13ha</code> · CD30–Fab (Mean DockQ) <span class="pill ok">CAPRI-High 0.812 M1 (+0.591 vs T0)</span></p>
+        <div class="bar-row"><span class="bar-label">Unsteered Campaign <code>T0</code> M1</span><div class="bar-track"><div class="bar-fill" style="width:25.8%;background:var(--bar-base)"></div></div><span class="bar-val">0.221</span></div>
+        <div class="bar-row"><span class="bar-label">OpenDDE-v2 Unsteered M1</span><div class="bar-track"><div class="bar-fill" style="width:83.3%;background:var(--bar-ref)"></div></div><span class="bar-val">0.713</span></div>
+        <div class="bar-row"><span class="bar-label"><strong>Blind AI-Steered <code>Wheels</code> M1</strong></span><div class="bar-track"><div class="bar-fill" style="width:94.9%;background:var(--bar-steer)"></div></div><span class="bar-val">0.812 (Ora 0.856)</span></div>
+      </div>
+
+      <div class="bar-group">
+        <p class="bar-group-title">CASP16 <code>H1215</code> (VHH–Ag DockQ) &amp; <code>L4006</code> (Pharma Ligand lDDT-PLI) <span class="pill steer">Pure OpenBind-0 Oracles</span></p>
+        <div class="bar-row"><span class="bar-label"><code>H1215</code> AF3 Server M1 → <code>Wheels</code> Oracle</span><div class="bar-track"><div class="bar-fill" style="width:100%;background:var(--bar-steer)"></div></div><span class="bar-val">0.195 → 0.387 (fnat 0.78)</span></div>
+        <div class="bar-row"><span class="bar-label"><code>L4006</code> <code>75c</code> Oracle → <code>Wheels</code> Oracle</span><div class="bar-track"><div class="bar-fill" style="width:76%;background:var(--bar-steer)"></div></div><span class="bar-val">0.170 → 0.294 lDDT-PLI</span></div>
       </div>
     </div>
 
-    <div class="cards-5">
-      <div class="mini-card"><h4>1. Off-Policy Energy Head</h4><p>Stop-gradient trunk $Z^{(R)}$; train an all-atom <code>&lt;6 Å</code> physical head on steered counterfactual decoys from the same MSA.</p></div>
-      <div class="mini-card"><h4>2. 1 → K Trunk Forking</h4><p>Fork $K=4..8$ repulsive Pairformer particles at recycle <code>p = 1</code> so one pass represents disjunctive <code>H1 OR H2</code>.</p></div>
-      <div class="mini-card"><h4>3. Top-C<sub>cap</sub> Prior Gates</h4><p>Pretrain early-recycle (<code>p = 0..3</code>) SASA-gated regional adapters with <code>50–80%</code> noisy patches &amp; clean-tail annealing.</p></div>
-      <div class="mini-card"><h4>4. Holo-Cofactor Default</h4><p>Keep endogenous <code>ATP·2Mg²⁺</code> / <code>Zn²⁺</code> in active clefts + active-site MSA dropout to cure orthostery burnout.</p></div>
-      <div class="mini-card"><h4>5. Multiscale Pairmixer</h4><p><code>4:1 → 1:1</code> V-cycle with sequential <code>TriMul</code> and sparse global steering attention every 4th block (<code>5–10×</code> faster).</p></div>
-    </div>
-    <p style="margin:12px 0 0;font-size:.88rem"><a href="https://github.com/bio-rat/colabfold-attention-steering/blob/main/docs/06_TWO_REGIME_AND_NEXTGEN_INSIGHTS.md">Read the full mechanistic synthesis in <code>docs/06_TWO_REGIME_AND_NEXTGEN_INSIGHTS.md</code> →</a></p>
-  </section>
-
-  <section class="take" id="take-4">
-    <p class="take-kicker">Short Take 4 · Open Structural Biology Campaign</p>
-    <h2>The 10-Target Open Frontier Atlas: unsolved (0-PDB) human biomolecular mechanics</h2>
-    <p class="take-sub">Every target below is an endogenous human disease complex verified live against RCSB PDB (exact UniProt + cross-species homolog search <code>e ≤ 1e-3, id ≥ 0.20</code> through Jan 2, 2027) to have <strong>0 experimental co-structures in any species</strong>. Every package undergoes adversarial Carbon Referee review separating <code>HOLDS_STRONG</code> atomic findings from live H100 specificity controls.</p>
-
-    <div class="split-2">
+    <div class="split-2" style="margin-top:20px">
       <div class="panel" style="margin:0">
         <p class="bar-group-title"><span class="pill ok">LIVE #01 · HOLDS_STRONG</span> <span class="pill warn">H100 Controls v2.3 Running</span></p>
         <h3>Human <code>PINK1 – Parkin – pUb</code> + <code>8 Zn²⁺ · 2 Mg²⁺ · ATP</code></h3>
@@ -370,7 +329,7 @@ bash build.sh af3   # Unset env vars = SHA-256 bit-identical output to stock cf-
         </div>
         <ul style="margin:8px 0 0;padding-left:18px;font-size:.86rem;color:var(--ink-2)">
           <li><strong><code>1A</code> Premature <code>6GLC</code> Product-Mimic Lock (<code>HOLDS_STRONG</code>):</strong> <code>20/20</code> unsteered folds fail (<code>Ubl ipSAE = 0.000</code>, <code>d = 19–77 Å</code>) by snapping unphosphorylated <code>Ubl</code> onto <code>RING0</code>. Warmup (<code>0:6</code>) latch release with <strong>zero positive bias (<code>H0</code>) + 26 clean recycles</strong> spontaneously rescues assembly (<code>Ubl ipSAE → 0.603</code>).</li>
-          <li><strong><code>1B</code> Canonical β5 Register &amp; Clash-Free Catalysis (<code>HOLDS_STRONG</code>):</strong> <code>145/145</code> catalytic folds keep canonical β5 H-bonds (zero Ub-CR slippage). Packaged <code>final_steered.cif</code> has <strong><code>0</code> pairs <code>&lt;2.2 Å</code></strong>, <code>8/8 Zn²⁺</code>, <code>2/2 Mg²⁺</code>, <strong><code>d(S65–ATP γ-P) = 4.34 Å</code></strong>, <code>d(S65–D362) = 2.82 Å</code>, <code>158.0°</code> in-line, and is <code>0</code>-clash clear above the <code>9EIH</code> OMM plane (<code>z = +40.5..+62.6 Å</code>).</li>
+          <li><strong><code>1B</code> Canonical β5 Register &amp; Clash-Free Catalysis (<code>HOLDS_STRONG</code>):</strong> <code>145/145</code> catalytic folds keep canonical β5 H-bonds (zero Ub-CR slippage). Packaged <code>final_steered.cif</code> has <strong><code>0</code> pairs <code>&lt;2.2 Å</code></strong>, <code>8/8 Zn²⁺</code>, <code>2/2 Mg²⁺</code>, <strong><code>d(S65–ATP γ-P) = 4.34 Å</code></strong>, <code>d(S65–D362) = 2.82 Å</code>, <code>158.0°</code> in-line, and clears the <code>9EIH</code> OMM plane (<code>z = +40.5..+62.6 Å</code>).</li>
         </ul>
         <div class="audit-box">
           <strong>Live Referee Controls on H100:</strong> Candidate <code>H2-RING1</code> encounter clamp (<code>pSer402 ↔ R275/R314</code>, panel c top) is gated on (1) <code>1,067</code>-token-matched 5-seed <code>WT-SER402</code> &amp; <code>S402N</code> (<em>Narendra 2013</em> 37 °C control) + <code>R426E/E370R</code> swap, and (2) <code>9EIH</code> <code>TOM–VDAC2</code> ~30° <code>αN</code>-tilt clearance check. Wet-lab <code>D297R ↔ R42E</code> assay applies strictly to isolated <code>Ubl (1–76)</code>.
@@ -391,7 +350,7 @@ bash build.sh af3   # Unset env vars = SHA-256 bit-identical output to stock cf-
           <img src="assets/frontier_vdac2_before_after.png" alt="Human VDAC2-BAK1 Chai-1 steering rescue and H1a/H1b bipartite architecture" loading="lazy">
         </div>
         <ul style="margin:8px 0 0;padding-left:18px;font-size:.86rem;color:var(--ink-2)">
-          <li><strong><code>2A</code> Bipartite <code>H1</code>, <code>9EIH</code> OMM Topology &amp; <code>Chai-1</code> Rescue (<code>HOLDS_STRONG</code>):</strong> Unsteered <code>T0</code> finds <code>H1a</code> in 4/5 models (<code>1.23 Å</code> over 284 Cα on <code>9EIH</code> OMM: cytosolic <code>β10–β11 Ala171</code> in <code>BAK1</code> BH3 groove + lateral <code>α9</code> spanning to IMS <code>R206–Q101</code> <code>2.49 Å</code>). Steering falsifies <code>H2</code> (<code>-5.0</code> sustained repulsion overpowered) and rescues <code>Chai-1</code> (<code>ipSAE 0.013 → 0.500</code>, <code>α9 14.87 → 1.00 Å</code>) into rocked sub-state <code>H1b</code>.</li>
+          <li><strong><code>2A</code> Bipartite <code>H1</code>, <code>9EIH</code> OMM Topology &amp; <code>Chai-1</code> Rescue (<code>HOLDS_STRONG</code>):</strong> Unsteered <code>T0</code> finds <code>H1a</code> in 4/5 models (<code>1.23 Å</code> over 284 Cα on <code>9EIH</code> OMM: cytosolic <code>β10–β11 Ala171</code> in <code>BAK1</code> BH3 groove + lateral <code>α9</code> spanning to IMS <code>R206–Q101</code> <code>2.49 Å</code>). <code>Wheels</code> falsifies <code>H2</code> (<code>-5.0</code> sustained repulsion overpowered) and rescues <code>Chai-1</code> (<code>ipSAE 0.013 → 0.500</code>, <code>α9 14.87 → 1.00 Å</code>) into rocked sub-state <code>H1b</code>.</li>
           <li><strong><code>2B/2C</code> <code>20.1 Å</code> Crosslink Triangle Proof &amp; <code>A171L/I/W</code> (<code>HOLDS_STRONG</code>):</strong> Intra-<code>BAK1</code> <code>D84–S117 = 20.06 Å &gt; 16 Å</code> proves multi-state rocking + <code>I123</code> core burial (<code>cos = -0.84</code>); <code>A171L/I</code> adds <code>+2</code> VdW contacts while <code>A171W</code> clashes with <code>Y89</code> (<code>2.54 Å</code>) and ejects <code>β10–β11</code>.</li>
         </ul>
         <div class="audit-box">
@@ -408,7 +367,7 @@ bash build.sh af3   # Unset env vars = SHA-256 bit-identical output to stock cf-
     </div>
 
     <div class="panel" style="margin-top:20px">
-      <h3>Complete 10-Target Unsolved (0-PDB) Human Biology Roadmap &amp; Open Collaboration Call</h3>
+      <h3>Part B · Complete 10-Target Unsolved (0-PDB) Human Biology Roadmap &amp; Open Collaboration Call</h3>
       <p class="panel-sub">Testing any of these in the wet lab (cryo-EM, XL-MS, disulfide/pBpa crosslinking, mutagenesis) or building folding agents? <a href="https://github.com/bio-rat/colabfold-attention-steering/issues">Open an Issue or PR to collaborate →</a></p>
       <div class="table-wrap">
         <table class="atlas">
@@ -430,34 +389,18 @@ bash build.sh af3   # Unset env vars = SHA-256 bit-identical output to stock cf-
     </div>
   </section>
 
-  <section class="take" id="take-5">
-    <p class="take-kicker">Short Take 5 · Safety, Boundaries &amp; Repository Map</p>
-    <h2>Zero false positives on rigid controls — and honest generative limits</h2>
-    <p class="take-sub">A steering engine is only trustworthy if it knows when to do nothing and when frozen weights genuinely lack a basin.</p>
+  <section class="take" id="boundaries">
+    <p class="take-kicker">Honest Boundaries &amp; Repository Map</p>
+    <h2>Where <code>Wheels</code> stops — and every file in the codebase</h2>
+    <p class="take-sub"><code>Wheels</code> unlocks masked basins already encoded inside frozen weights; it cannot invent physics absent from training distributions (such as 4-chain slices excised from 27-mer helical filaments like <code>CASP16 H1265_v1</code>, or kinetically driven $k_{\text{inact}}/K_I$ surface cysteines under deep-MSA orthostery burnout where <code>0/400</code> folds hit within <code>5 Å</code> — <a href="https://github.com/bio-rat/colabfold-attention-steering/blob/main/docs/05_HONEST_LIMITATIONS_AND_CONTROLS.md"><code>docs/05</code></a>).</p>
 
-    <div class="cards-3">
-      <div class="mini-card">
-        <h4>0 / 8 Rigid False Positives &amp; 30 / 30 Cross-Model Safety</h4>
-        <p>Two-tier noise annealing (<code>8.2 → 2.8 Å</code>) + mandatory clean-tail gating yields <strong>0 off-pocket false positives</strong> across 8 rigid single-site controls and <strong>30/30 clean retention</strong> across 6 AF3-tier checkpoints (sharpening <code>Boltz-2</code> HSA–ibuprofen M1 from <code>1.69 → 1.04 Å</code>).</p>
-      </div>
-      <div class="mini-card">
-        <h4>Where Steering Hits a True Weight Boundary</h4>
-        <p>Steering unlocks masked basins; it cannot invent absent physics. Excised 4-chain slices of 27-mer filaments (<code>CASP16 H1265_v1</code>, <code>DockQ ≤ 0.026</code> across 3 models) and kinetically driven ($k_{\text{inact}}/K_I$) covalent Cys probes under deep-MSA orthostery burnout (<code>0/400</code> CIFs) define hard training-data frontiers.</p>
-      </div>
-      <div class="mini-card">
-        <h4>65 / 65 CPU Unit Tests &amp; Verifiable JSON Receipts</h4>
-        <p>Every selector, PTM per-atom token grid (<code>SEP/TPO/PTR</code>), 3+ subunit Kruskal MST bottleneck detector, membrane β-barrel guard, and vectorized <code>adjudicate</code> invariant is covered in <a href="https://github.com/bio-rat/colabfold-attention-steering/tree/main/tests"><code>tests/</code></a> and backed by scrubbed JSONs in <a href="https://github.com/bio-rat/colabfold-attention-steering/tree/main/data"><code>data/</code></a>.</p>
-      </div>
-    </div>
-
-    <div class="panel" style="margin-top:18px">
-      <h3>Direct Code &amp; Documentation Map</h3>
+    <div class="panel">
       <div class="table-wrap">
         <table class="atlas">
           <thead><tr><th>Component</th><th>Path in Repository</th><th>Purpose</th></tr></thead>
           <tbody>
-            <tr><td><strong>AI-Agent Skill</strong></td><td><a href="https://github.com/bio-rat/colabfold-attention-steering/blob/main/skills/af3-attention-steering/SKILL.md"><code>skills/af3-attention-steering/SKILL.md</code></a></td><td>Drop-in closed-loop runbook for Antigravity, Claude Code, Codex &amp; Cursor</td></tr>
-            <tr><td><strong>Closed-Loop Driver CLI</strong></td><td><a href="https://github.com/bio-rat/colabfold-attention-steering/blob/main/code/steer_af3.py"><code>code/steer_af3.py</code></a> · <a href="https://github.com/bio-rat/colabfold-attention-steering/tree/main/code/autosteer"><code>code/autosteer/</code></a></td><td><code>init</code>, <code>probe-bio</code>, <code>steer-hypotheses</code>, <code>escape-scan</code>, <code>refine</code>, <code>adjudicate</code></td></tr>
+            <tr><td><strong>AI-Agent Skill</strong></td><td><a href="https://github.com/bio-rat/colabfold-attention-steering/blob/main/skills/af3-attention-steering/SKILL.md"><code>skills/af3-attention-steering/SKILL.md</code></a></td><td>Drop-in closed-loop <code>Wheels</code> driver for Antigravity, Claude Code, Codex &amp; Cursor</td></tr>
+            <tr><td><strong>Closed-Loop Driver CLI</strong></td><td><a href="https://github.com/bio-rat/colabfold-attention-steering/blob/main/code/steer_af3.py"><code>code/steer_af3.py</code></a> · <a href="https://github.com/bio-rat/colabfold-attention-steering/tree/main/code/autosteer"><code>code/autosteer/</code></a></td><td><code>init</code>, <code>probe-bio</code>, <code>steer-hypotheses</code>, <code>escape-scan</code>, <code>refine</code>, <code>adjudicate</code> (<code>65/65</code> tests)</td></tr>
             <tr><td><strong>Portable PyTorch Hook</strong></td><td><a href="https://github.com/bio-rat/colabfold-attention-steering/blob/main/code/pytorch_steer.py"><code>code/pytorch_steer.py</code></a> · <a href="https://github.com/bio-rat/colabfold-attention-steering/blob/main/code/AGENT_INSTALL.md"><code>code/AGENT_INSTALL.md</code></a></td><td>Zero-dependency reference module for PyTorch AF3-lineage models</td></tr>
             <tr><td><strong>Hopper C++/CUDA Add-On</strong></td><td><a href="https://github.com/bio-rat/colabfold-attention-steering/tree/main/code/colabfold_cuda_addon"><code>code/colabfold_cuda_addon/</code></a> · <a href="https://github.com/bio-rat/colabfold-cuda/tree/attention-steering"><code>colabfold-cuda</code> branch</a></td><td><code>steer_hooks.{h,cu}</code> + <code>mw_cap</code> adaptive thermostat + <code>&lt;0.2 ms</code> telemetry</td></tr>
             <tr><td><strong>Open Frontier Atlas</strong></td><td><a href="https://github.com/bio-rat/colabfold-attention-steering/tree/main/frontier"><code>frontier/</code></a> (<code>01_pink1_parkin_pub</code>, <code>02_vdac2_bak1</code>, <code>README.md</code>)</td><td>Live <code>.cif</code> coordinates, <code>before_after.png</code>, PyMOL <code>.pse</code> sessions &amp; referee boxes</td></tr>
@@ -472,7 +415,7 @@ bash build.sh af3   # Unset env vars = SHA-256 bit-identical output to stock cf-
 
 <footer>
   <div class="wrap">
-    <p><strong>Credits &amp; Community Roots:</strong> Discovered during open community engineering in the ColabFold CUDA Speed Challenge. Warm credit to Sergey Ovchinnikov (<code>@sokrypton</code>) and community contributors <code>WARP</code>, <code>KITE</code>, <code>GENIE</code>, <code>PLUMB</code>, <code>HOMIE</code>, <code>KESTREL</code>, <code>aozalevsky</code>, and <code>VBIO</code> alongside the BIO-RAT human + autonomous agent team (<a href="https://github.com/bio-rat/colabfold-attention-steering/blob/main/docs/CREDITS.md">full credits &amp; citations</a>).</p>
+    <p><strong>Credits &amp; Community Roots:</strong> Discovered during open community engineering in the ColabFold CUDA Speed Challenge. Warm credit to Sergey Ovchinnikov (<code>@sokrypton</code>) and community contributors <code>WARP</code>, <code>KITE</code>, <code>GENIE</code>, <code>PLUMB</code>, <code>HOMIE</code>, <code>KESTREL</code>, <code>aozalevsky</code>, and <code>VBIO</code> alongside the BIO-RAT / Biomechanics AI human + autonomous agent team (<a href="https://github.com/bio-rat/colabfold-attention-steering/blob/main/docs/CREDITS.md">full credits &amp; citations</a>).</p>
     <p style="margin-top:8px"><a href="https://github.com/bio-rat/colabfold-attention-steering">bio-rat/colabfold-attention-steering</a> · <a href="https://github.com/bio-rat/colabfold-cuda/tree/attention-steering">bio-rat/colabfold-cuda (attention-steering)</a> · MIT License</p>
   </div>
 </footer>
@@ -482,7 +425,7 @@ bash build.sh af3   # Unset env vars = SHA-256 bit-identical output to stock cf-
 (function(){
   const root = document.documentElement;
   const btn = document.getElementById("themeBtn");
-  const saved = localStorage.getItem("cf-steer-theme");
+  const saved = localStorage.getItem("cf-wheels-theme");
   if (saved === "dark" || saved === "light") root.setAttribute("data-theme", saved);
   function isDark(){
     const t = root.getAttribute("data-theme");
@@ -493,7 +436,7 @@ bash build.sh af3   # Unset env vars = SHA-256 bit-identical output to stock cf-
   btn.addEventListener("click", () => {
     const next = isDark() ? "light" : "dark";
     root.setAttribute("data-theme", next);
-    localStorage.setItem("cf-steer-theme", next);
+    localStorage.setItem("cf-wheels-theme", next);
     syncBtn();
   });
 
