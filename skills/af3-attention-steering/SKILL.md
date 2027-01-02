@@ -2,21 +2,22 @@
 name: af3-attention-steering
 description: >-
   Guide and closed-loop runbook for AI agents steering AlphaFold3-tier
-  biomolecular co-folding models (OpenBind-0, OpenFold3, Boltz-2, Protenix,
-  ESMFold2.1) at inference time with zero extra weights. Use when unsteered
-  co-folding (`T0`) fails, gets trapped in an orthosteric pocket ("orthostery
-  burnout"), produces low-confidence or non-physiological interfaces, misses
-  an allosteric or cryptic site, or needs sequence/literature-guided folding
-  without peeking at ground-truth structures.
+  biomolecular co-folding models (OpenBind-0, AlphaFold 3, OpenFold3, Boltz-2,
+  Protenix-2, Chai-1, RoseTTAFold-3, IntelliFold-2, ESMFold2.1) at inference
+  time with zero extra weights. Use when unsteered co-folding (`T0`) fails,
+  gets trapped in an orthosteric pocket ("orthostery burnout"), paralog cleft,
+  or autoinhibitory latch, produces low-confidence or non-physiological
+  interfaces, misses an allosteric or cryptic site, or needs sequence- and
+  literature-guided folding without peeking at ground-truth structures.
 ---
 
-# AF3-Tier Attention Steering (Toolbelt v2 Closed-Loop Skill)
+# AF3-Tier Attention Steering (Toolbelt v2.3 Closed-Loop Skill)
 
 Steer AlphaFold3-class co-folding models (`openbind0`, `af3`, `openfold3`,
 `boltz2`, `protenix2`, `esmfold2`, `rosettafold3`, `chai1`, `intellifold2`) at
 inference time by injecting a sparse 2D Pairformer triangle-attention logit bias
 $B \in \mathbb{R}^{N \times N}$ — **zero extra weights, zero retraining, zero
-coordinate restraints**.
+coordinate restraints, `0.000000 Å` parity at `--dial 0.0`**.
 
 All workflows share one persisted session (`code/autosteer/session.py` via
 `code/steer_af3.py`), one compact `<380`-token telemetry contract
@@ -29,6 +30,8 @@ Read references only as needed:
   `mw_cap` thermostat, `why.code` causal table, and adjudication scoring.
 - [references/biology_priors.md](references/biology_priors.md) —
   symbolic bio-selectors, permanent exclusions, and per-category playbooks.
+- [`../../docs/06_TWO_REGIME_AND_NEXTGEN_INSIGHTS.md`](../../docs/06_TWO_REGIME_AND_NEXTGEN_INSIGHTS.md) —
+  Two-Regime Law, `37/40` Trunk–Confidence Dissociation, and `H0` clean-tail theory.
 
 ---
 

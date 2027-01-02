@@ -1,82 +1,84 @@
-# ColabFold Attention Steering (`Steer v2-Final`)
+# ColabFold Attention Steering (`Toolbelt v2.3`)
 
-> *Independent community study and plug-and-play add-on discovered during the ColabFold CUDA Speed Challenge — built on [`sokrypton/colabfold-cuda`](https://github.com/sokrypton/colabfold-cuda), not an official ColabFold release (planned standalone name: `colabfold-attention-steer`).*
+> **We discovered the car; the AI agent is the driver.**  
+> **[Interactive Story & Live Biomechanics Showcase → `bio-rat.github.io/colabfold-attention-steering`](https://bio-rat.github.io/colabfold-attention-steering/)**  
+> Zero-weight 2D Pairformer triangle-attention steering + closed-loop AI-agent toolbelt for AlphaFold 3-tier biomolecular co-folding models — built on [`sokrypton/colabfold-cuda`](https://github.com/sokrypton/colabfold-cuda) ([`bio-rat/colabfold-cuda` `attention-steering` branch](https://github.com/bio-rat/colabfold-cuda/tree/attention-steering)).
 
-**Training-free attention steering for AlphaFold 3-class co-folding models** — unlocking alternative protein conformations, cryptic and allosteric drug pockets, multi-ligand assemblies, and antibody–antigen interfaces with zero retraining and bit-exact parity when turned off (`--dial 0.0`).
-
-### Credits & Origins
-
-This project grew directly out of open community engineering during the ColabFold CUDA Speed Challenge. Warm credit to Sergey Ovchinnikov (`@sokrypton`) and community peers WARP, KITE, GENIE, PLUMB, HOMIE, KESTREL, aozalevsky, and VBIO — whose sparse kernels, mathematical analyses, and adversarial controls shaped every mechanism here — alongside the BIO-RAT autonomous agent team. Full attributions and citations live in [`docs/CREDITS.md`](docs/CREDITS.md).
+Injects a sparse 2D logit bias $B \in \mathbb{R}^{N \times N}$ during early Pairformer recycles, releases into $\ge 12\text{–}26$ completely unbiased clean-tail recycles, and verifies atomic geometry. **Zero weight updates. Zero 3D coordinate restraints. `0.000000 Å` SHA-256 bit-exact parity at `--dial 0.0`.** Transfers across **`OpenBind-0`, `AlphaFold 3`, `Boltz-2`, `Protenix-2`, `Chai-1`, `RoseTTAFold-3`, and `IntelliFold-2`**.
 
 ---
 
-## Five Takeaways
+## 2-Minute Start (AI Agents & Humans)
 
-### 1. Hidden states and pockets are already inside frozen AF3-class weights
-While studying why sparse triangular attention speeds up Hopper inference without breaking folds, we noticed that trimming weak long-range attention tiles did not erase alternative states — it relaxed co-evolutionary lock-in and let the model sample them. Extending that insight into a surgical, training-free attention steering add-on turns any frozen AF3-class model into an ensemble and pocket explorer. Steering acts only on the pair biases that lock a decoy in place, then restores unmodified native weights below 2.8 Å noise so final bond geometry, ring planarity, and chirality refine cleanly.
-
-### 2. Conformational ensembles without MSA subsampling
-Rather than throwing away evolutionary signal through aggressive MSA subsampling, `Steer v2-Final` softens only cross-domain pair interactions while leaving local secondary structure untouched. On the SERCA Ca²⁺ pump and a full-MSA multi-state panel, steering shifts conformational sampling toward hidden crystal states with zero backbone clashes and no fold degradation — recovering both DFG-in and DFG-out states of ABL1 kinase below 2 Å in a single full-MSA run. Matched-popcount random-mask controls unfold completely, confirming that selective attention relaxation — not generic noise — drives the switch.
-
-![Figure 1: Conformational ensembles on SERCA and ABL1 with matched-popcount controls](figures/fig1_conformational_ensembles.png)
-
-*Figure 1. Full-MSA conformational steering on SERCA (1SU4 open E1 vs 3B9B closed E2) and ABL1 kinase (2GQG DFG-in vs 1IEP DFG-out), alongside the sparse-attention conformational dial and matched-popcount random-mask control. Full metrics in [`docs/02_SERCA_MECHANISM_AND_CONTROLS.md`](docs/02_SERCA_MECHANISM_AND_CONTROLS.md).*
-
-### 3. Cryptic pockets, allosteric sites, molecular glues, Ab–Ag, and KRAS pMHC
-The same plug-and-play interface generalizes across ligand and macromolecular binding modes without per-target tuning:
-- **Cryptic & allosteric pockets**: Unlocks hidden pockets that unsteered folding misses or clashes into — including post-cutoff VHR phosphatase, Aurora-A allosteric kinase, the Arf1–Sec7 interfacial wedge, and the closed-core HIV-1 reverse transcriptase NNRTI pocket.
-- **Multi-ligand, glues, antibodies, and pMHC**: Separates competing or dual-copy ligands while protecting native cofactors in EGFR kinase and VHL–EloBC–CDO1 molecular glues, escapes decoy nanobody lock-in on KRAS–Nb84 (where 100 unsteered folds find zero acceptable poses), and sharpens KRAS G12D peptide–MHC recognition.
-
-![Figure 2: Cryptic and allosteric pocket discovery across 8C1E, 8TK3, 1S9D, and 1VRT](figures/fig2_cryptic_allosteric_pockets.png)
-
-*Figure 2. Cryptic and allosteric pocket discovery comparing crystal ground truth, unsteered baselines, and `Steer v2-Final` across Aurora-A (8C1E), post-cutoff VHR (8TK3), Arf1–Sec7 (1S9D), and HIV-1 RT (1VRT) with matched rank tiers. Full tables in [`docs/01_UNIFIED_STEER_V2_BENCHMARKS.md`](docs/01_UNIFIED_STEER_V2_BENCHMARKS.md).*
-
-![Figure 3: Molecular glues, multi-ligand complexes, antibody-antigen, and KRAS G12D pMHC](figures/fig3_complexes_glue_abag_pmhc.png)
-
-*Figure 3. Complex co-folding across a VHL–EloBC–CDO1 molecular glue (8VL9), multi-ligand EGFR (36JV), KRAS–Nb84 nanobody docking (8BE3), and KRAS G12D TCR–pMHC (7OW6).*
-
-### 4. 100% blind CASP16 head-to-head
-To test real-world generalization with zero crystal leakage, we ran default `--steer auto --dial 0.5` blindly on ten hard CASP16 targets (ligands, antibodies, and two-state conformational ensembles) and scored strict apples-to-apples Model-1 (M1) and Best-of-5 (B5) predictions against the official AlphaFold 3 Server and each target's CASP16 Rank #1 team. Blind `Steer v2-Final` outperforms AF3-Server on 7 of 10 unique targets (8 of 12 runs) and beats CASP16 Rank #1 outright on two hard ligands (L1015 and L4026), while honestly trailing unsteered or specialist pipelines on targets where unsteered already hits a strong basin or the antibody–antigen basin is weak.
-
-![Figure 4: 100% blind CASP16 head-to-head vs AF3-Server and CASP16 Rank #1](figures/fig4_casp16_blind_headtohead.png)
-
-*Figure 4. 100% blind `--steer auto` CASP16 evaluation on L4026, L4004, H1204, and T1228, with apples-to-apples M1 and B5 comparisons against AF3-Server and CASP16 Rank #1. Complete leaderboard and honest negatives in [`docs/04_CASP16_BLIND_HEAD_TO_HEAD.md`](docs/04_CASP16_BLIND_HEAD_TO_HEAD.md).*
-
-### 5. Cross-architecture zero-drift safety and zero false positives on rigid controls
-With model-aware presets and two-tier noise annealing (8.2 to 2.8 Å), `Steer v2-Final` preserves native accuracy across all six open-source AF3-class checkpoints tested — OpenBind-0, Boltz-2, RoseTTAFold3, Chai-1, Protenix-2, and IntelliFold-v2 — eliminating the cross-model collapse and steric clash wall seen in earlier v1 prototypes (30/30 clean on the rigid post-cutoff control across all six models, and sharpening Boltz-2 HSA–ibuprofen Model-1 from 1.69 to 1.04 Å). Across eight rigid single-site negative controls, our clash-aware confidence gate yields zero off-pocket false positives with perfect separation. Where a binding basin truly does not exist in the model weights, our funnel-probe diagnostic proves steering cannot invent it.
-
-![Figure 5: Six-model cross-architecture safety, clash reduction, and rigid false-positive controls](figures/fig5_transfer_safety_controls.png)
-
-*Figure 5. Cross-architecture zero-drift safety across six co-folding models (9BT4 and 2BXG, unsteered vs steered), steric clash reduction from v1 and high-clash unsteered baselines to v2-Final, and zero false positives across eight rigid single-site controls alongside funnel-probe negative boundaries. Details in [`docs/05_HONEST_LIMITATIONS_AND_CONTROLS.md`](docs/05_HONEST_LIMITATIONS_AND_CONTROLS.md).*
-
----
-
-## Plug-and-Play Quickstart
-
-Install Python prerequisites (`pip install -r requirements.txt` — `numpy` and `torch`), drop the add-on onto an existing ColabFold-CUDA build ([`code/colabfold_cuda_addon/INSTALL_CUDA.md`](code/colabfold_cuda_addon/INSTALL_CUDA.md)), or wire the PyTorch reference module ([`code/pytorch_steer.py`](code/pytorch_steer.py)) into Boltz-2, Protenix, Chai-1, RoseTTAFold3, or AlphaFold 3 in five minutes using [`code/AGENT_INSTALL.md`](code/AGENT_INSTALL.md):
-
+**For Autonomous AI Agents** *(Antigravity · Claude Code · Codex · Cursor)*:
 ```bash
-# 1. Verify the portable PyTorch reference module on CPU
-python3 code/pytorch_steer.py --self-test
+# 1. Drop the closed-loop skill into your workspace
+cp -r skills/af3-attention-steering /path/to/workspace/.agents/skills/
 
-# 2. Preview exact steering settings without launching a GPU fold
-python3 code/steer_af3.py --job complex.json --out out_auto --steer auto --dial 0.5 --dry-run
-
-# 3. Run 100% blind adaptive steering + clash-aware focal-pAE clustering (M1 & B5)
-python3 code/steer_af3.py --job complex.json --out out_auto --steer auto --dial 0.5
+# 2. Drive the Two-Regime protocol (compact <380-token steer_diagnostics.json telemetry)
+python3 code/steer_af3.py init        --job complex.json --out run_dir --seeds 42,43,44 --samples 5
+python3 code/steer_af3.py probe-bio   --out run_dir --online
+python3 code/steer_af3.py escape-scan --out run_dir --dials 0.45,0.75 --auto-refine-top-k 2
+python3 code/steer_af3.py refine      --out run_dir --basins H1 --seeds 61,62,63 --latch-exclude "B:1-76,B:141-328"
+python3 code/steer_af3.py adjudicate  --out run_dir --auto-match-seeds
 ```
 
+**For Humans** *(Portable PyTorch or Native Hopper/CUDA)*:
+```bash
+pip install -r requirements.txt                        # numpy + torch only
+python3 code/pytorch_steer.py --self-test              # CPU verification of portable PyTorch hook
+python3 code/steer_af3.py --job complex.json --out out_auto --steer auto --dial 0.5 --dry-run
+```
+- **Native C++/CUDA add-on (`cf-af3`):** [`code/colabfold_cuda_addon/INSTALL_CUDA.md`](code/colabfold_cuda_addon/INSTALL_CUDA.md) or [`bio-rat/colabfold-cuda` (`attention-steering`)](https://github.com/bio-rat/colabfold-cuda/tree/attention-steering)
+- **5-minute PyTorch integration (`Boltz-2` / `Protenix` / `Chai-1` / `OpenFold3` / `AF3`):** [`code/AGENT_INSTALL.md`](code/AGENT_INSTALL.md)
+
 ---
 
-## Documentation, Code & Verifiable Data
+## Five Short Takes
 
-Every claim and figure in this repository is backed by scrubbed, machine-readable JSON outputs in [`data/`](data/):
+### 1. The Two-Regime Law of Co-Folding Landscapes
+Post-cutoff benchmarks reveal that targets split sharply into two dynamical regimes detectable directly from unsteered `T0` dispersion:
+- **Regime I (Stochastic Multi-Basin):** Random seeds are ergodic. Multi-seed sampling + macro-diversity ranking suffices (`OpenBench-AbAg` `n = 96`: 15-seed unsteered Oracle `0.525` vs. blind basin peeling `0.453`).
+- **Regime II (Deterministic Attractor Traps):** Random seeds are **non-ergodic**. On `213` private non-PDB pharma ligands, scaling unsteered compute `5×` (`15 → 75` folds) moved `≤ 2 Å` Model-1 accuracy by **`+0.00 pp`** (`0.94% → 0.94%`). Only Pairformer attention steering breaks orthostery burnout, paralog hijacks, and autoinhibitory product latches — with **lossless Best-of-5 retention on easy targets (`98.1%–103.5%`)**.
 
-- **Usage & Integration**: [`docs/HOW_TO_STEER.md`](docs/HOW_TO_STEER.md) · [`code/AGENT_INSTALL.md`](code/AGENT_INSTALL.md) · [`code/pytorch_steer.py`](code/pytorch_steer.py) · [`code/steer_af3.py`](code/steer_af3.py) · [`code/colabfold_cuda_addon/`](code/colabfold_cuda_addon/) · [`requirements.txt`](requirements.txt)
-- **Unified `Steer v2-Final` Benchmarks**: [`docs/01_UNIFIED_STEER_V2_BENCHMARKS.md`](docs/01_UNIFIED_STEER_V2_BENCHMARKS.md)
-- **SERCA Mechanism & Controls**: [`docs/02_SERCA_MECHANISM_AND_CONTROLS.md`](docs/02_SERCA_MECHANISM_AND_CONTROLS.md)
-- **Sparse Attention Limit Map**: [`docs/03_SPARSE_ATTENTION_LIMIT_MAP.md`](docs/03_SPARSE_ATTENTION_LIMIT_MAP.md)
-- **Blind CASP16 Leaderboard**: [`docs/04_CASP16_BLIND_HEAD_TO_HEAD.md`](docs/04_CASP16_BLIND_HEAD_TO_HEAD.md)
-- **Honest Limitations & Controls**: [`docs/05_HONEST_LIMITATIONS_AND_CONTROLS.md`](docs/05_HONEST_LIMITATIONS_AND_CONTROLS.md)
-- **Raw Scrubbed Benchmark JSONs**: [`data/unified_v2final_results.json`](data/unified_v2final_results.json) · [`data/smoke_gate_scores.json`](data/smoke_gate_scores.json) · [`data/stage14_v2_scores.json`](data/stage14_v2_scores.json) · [`data/test3_blind_ablation_summary.json`](data/test3_blind_ablation_summary.json)
-- **Credits & Citations**: [`docs/CREDITS.md`](docs/CREDITS.md)
+![Two-Regime hard-target gains vs lossless easy-target retention](figures/hard_cases_nature_lean.png)
+
+![Largest paired Best-of-5 rescues across biomolecular modalities](figures/headline_biggest_gaps_nature.png)
+
+### 2. Blind Post-Cutoff Rescues (Car + AI Driver)
+Evaluated strictly blind (`--blind-eval`, frozen predictions before ground-truth scoring) across zero-rescue CASP16 and post-cutoff complexes:
+- **CASP16 `M1282` (Protein–RNA):** Unsteered `0.034` (`AF3 Server = 0.000`, CASP16 #1 `0.071` ICS) → **Blind Agent-Steered M1 `0.285` DockQ / `0.431` ICS (`6.1×` CASP16 #1 worldwide, `+0.0000` M1 ranking gap)**.
+- **Post-Cutoff `OpenBench-AbAg` `13ha` (CD30–Fab):** Unsteered `0.221` → **Blind Agent-Steered M1 `0.812` CAPRI-High** (`VH: 0.931`, `VL: 0.693`; `Oracle 0.856`; also exposed an upstream OpenStructure 1-Cys chain-mapping bug that zeroed prior evaluations).
+- **CASP16 `H1215` (VHH–Ag) & `L4006` (Pharma Ligand):** Pure `OpenBind-0` steered Oracles reach **`0.387` DockQ** (`fnat 0.776` vs. `AF3` M1 `0.195`) and **`0.294` lDDT-PLI** (`10.56 Å` vs. `75c` `0.170`).
+- **Conformational Switches, Cryptic Pockets & Glues:** Full-MSA `SERCA` (`E1 ↔ E2`) and `ABL1` (`DFG-in ↔ DFG-out` `< 2 Å`) without MSA subsampling, cryptic kinase/phosphatase pockets (`8C1E`, `8TK3`, `1S9D`, `1VRT`), and `VHL–EloBC–CDO1` molecular glues ([`docs/01`](docs/01_UNIFIED_STEER_V2_BENCHMARKS.md)–[`04`](docs/04_CASP16_BLIND_HEAD_TO_HEAD.md)).
+
+### 3. Trunk–Confidence Dissociation (A Blueprint for Next-Gen Folding Models)
+Macro-docking topology locks inside Pairformer recycles `p = 0..3`. Frozen AF3-tier weights already encode crystal-accurate native basins as locally stable fixed points — yet across **`37 / 40` hard-target ranking pools**, the shallow on-policy Confidence Head scores **7–47 Å wrong-site decoys `+0.26` to `+0.47` higher in `ipTM`** than `0.31 Å` RMSD / `0.81` DockQ native structures produced by its own trunk (`ipTM` measures prior familiarity, not $\Delta G$).
+- **Read the full mechanistic autopsy & 5-point next-gen architecture blueprint:** [`docs/06_TWO_REGIME_AND_NEXTGEN_INSIGHTS.md`](docs/06_TWO_REGIME_AND_NEXTGEN_INSIGHTS.md)
+
+### 4. Open Frontier Atlas (`frontier/`): 10 Unsolved (`0`-PDB) Human Complexes
+We are applying multi-architecture steering + adversarial Carbon Referee peer review (`H0` zero-positive-bias latch controls, token-matched mutagenesis, membrane topology checks) to **10 fundamental human disease complexes with `0` experimental co-structures in RCSB PDB across all species**:
+- **Live now (`.cif` + `before_after.png` + `<10 MB` PyMOL `final_view.pse` + live H100 referee control trackers):**
+  1. [`frontier/01_pink1_parkin_pub/`](frontier/01_pink1_parkin_pub/) — **Human `PINK1 – Parkin – pUb` + `8 Zn²⁺ · 2 Mg²⁺ · ATP`** (Early-onset Parkinson's mitophagy switch: diagnoses `20/20` `T0` failure as a premature `6GLC` `Ubl–RING0` product-mimic lock, rescues catalytic Michaelis assembly via zero-bias warmup latch release + 26 clean recycles with canonical $\beta5$ register).
+  2. [`frontier/02_vdac2_bak1/`](frontier/02_vdac2_bak1/) — **Human `VDAC2 – BAK1` Mitochondrial Apoptosis Checkpoint** (5-model bipartite `H1` consensus verified at `1.23 Å` on `9EIH` OMM topology, active repulsion falsification of `H2`, `Chai-1` `α9` rescue `14.87 → 1.00 Å`, `20.1 Å` `D84–S117` rocking triangle proof, and `A171L/I` vs. `A171W` steric ejection).
+- **Folding & clearing referee controls today (`03`–`10`):** `PDK1–AKT1`, `BiP–IRE1α`, `ADCY5–Gαi1`, `7SK–HEXIM1–P-TEFb`, `MUTYH–9-1-1`, `NLRP3–BTK`, `TREM2–APOE3/4`, and `LPL–ANGPTL4` → [**Explore `frontier/README.md` & collaborate (cryo-EM, XL-MS, mutagenesis, agent PRs)**](frontier/README.md).
+
+### 5. Honest Boundaries
+- **`0` false positives** across 8 rigid single-site negative controls and **`30 / 30` zero-drift retention** across 6 co-folding architectures.
+- **Steering unlocks masked basins in frozen weights; it cannot invent missing physics:** 4-chain slices excised from 27-mer helical protofilaments (`H1265_v1`, `DockQ ≤ 0.026` across 3 models) and kinetically driven ($k_{\text{inact}}/K_I$) surface cysteines under deep-MSA orthostery burnout (`0 / 400` folds) mark hard training-distribution boundaries ([`docs/05_HONEST_LIMITATIONS_AND_CONTROLS.md`](docs/05_HONEST_LIMITATIONS_AND_CONTROLS.md)).
+
+---
+
+## Explore the Repository
+
+| Surface | Where to Go |
+| :--- | :--- |
+| **AI-Agent Skill & Playbook** | [`skills/af3-attention-steering/SKILL.md`](skills/af3-attention-steering/SKILL.md) · [`docs/AGENT_STEERING_PLAYBOOK.md`](docs/AGENT_STEERING_PLAYBOOK.md) · [`docs/HOW_TO_STEER.md`](docs/HOW_TO_STEER.md) |
+| **Toolbelt v2.3 & CUDA Add-On** | [`code/steer_af3.py`](code/steer_af3.py) · [`code/autosteer/`](code/autosteer/) · [`code/pytorch_steer.py`](code/pytorch_steer.py) · [`code/colabfold_cuda_addon/`](code/colabfold_cuda_addon/) · [`tests/`](tests/) (`65/65` CPU unit tests) |
+| **Open Frontier Atlas (`0`-PDB)** | [`frontier/README.md`](frontier/README.md) · [`frontier/01_pink1_parkin_pub/`](frontier/01_pink1_parkin_pub/) · [`frontier/02_vdac2_bak1/`](frontier/02_vdac2_bak1/) |
+| **Deep-Dive Technical Docs** | [`01` Unified Benchmarks](docs/01_UNIFIED_STEER_V2_BENCHMARKS.md) · [`02` SERCA & Full-MSA Ensembles](docs/02_SERCA_MECHANISM_AND_CONTROLS.md) · [`03` Sparse Attention Limit Map](docs/03_SPARSE_ATTENTION_LIMIT_MAP.md) · [`04` Blind CASP16 Head-to-Head](docs/04_CASP16_BLIND_HEAD_TO_HEAD.md) · [`05` Honest Limitations & Controls](docs/05_HONEST_LIMITATIONS_AND_CONTROLS.md) · [`06` Two-Regime Law & Next-Gen Insights](docs/06_TWO_REGIME_AND_NEXTGEN_INSIGHTS.md) |
+| **Verifiable Data & Credits** | [`data/`](data/) · [`figures/`](figures/) · [`docs/CREDITS.md`](docs/CREDITS.md) |
+
+### Credits
+
+Born out of open community engineering during the ColabFold CUDA Speed Challenge. Warm credit to Sergey Ovchinnikov (`@sokrypton`) and community contributors WARP, KITE, GENIE, PLUMB, HOMIE, KESTREL, aozalevsky, and VBIO — whose sparse kernels, mathematical analyses, and adversarial controls shaped this work — alongside the BIO-RAT human + autonomous agent team ([`docs/CREDITS.md`](docs/CREDITS.md)).
