@@ -52,7 +52,7 @@ MAX_POSITIVE_PEAK = 3.5
 MAX_DISTANCE_BAND_PEAK = 1.8
 DEFAULT_EXCL_WEIGHT = -10.0
 DEFAULT_MAX_MASKED_SURF_FRAC = 0.35
-DEFAULT_PERMANENT_SELECTORS = ("framework", "tm_belt", "signal_peptide", "propeptide")
+DEFAULT_PERMANENT_SELECTORS = ("framework", "tm_belt", "signal_peptide")
 CLEFT_FLOOR_SELECTORS = ("cofactor_shell", "pocket_patches", "motif")
 
 
@@ -641,7 +641,8 @@ class BioPriorCompiler:
         if fname == "pocket_of":
             basin_id = str(args[0]) if args else str(kwargs.get("basin", "t0_m1"))
             radius = float(kwargs.get("radius", args[1] if len(args) > 1 else 5.0))
-            return self._select_pocket_of(basin_id, radius=radius)
+            core_only = bool(kwargs.get("core_only", args[2] if len(args) > 2 else False))
+            return self._select_pocket_of(basin_id, radius=radius, core_only=core_only)
 
         if fname in ("cdr", "framework"):
             chains = [str(a) for a in args] if args else list(self.onto.get("ab_chains", []))
@@ -775,7 +776,12 @@ class BioPriorCompiler:
 
         raise SpecValidationError(f"Unknown symbolic selector: {fname!r} in {call_str!r}")
 
-    def _select_pocket_of(self, basin_id: str, radius: float = 5.0) -> List[int]:
+    def _select_pocket_of(
+        self,
+        basin_id: str,
+        radius: float = 5.0,
+        core_only: bool = False,
+    ) -> List[int]:
         cif = self.basin_cifs.get(basin_id)
         if cif is None:
             cand = Path(basin_id)
@@ -795,8 +801,27 @@ class BioPriorCompiler:
         p_xyz = xyz[p_idx]
         d2 = np.sum((p_xyz[:, None, :] - f_xyz[None, :, :]) ** 2, axis=-1)
         min_d2 = d2.min(axis=1)
-        hit = {int(atom_tok[p_idx[i]]) for i in np.where(min_d2 <= radius * radius)[0]}
-        return sorted(hit)
+        eff_r = min(float(radius), 4.0) if core_only else float(radius)
+        tok_min_d2: Dict[int, float] = {}
+        for i in np.where(min_d2 <= eff_r * eff_r)[0]:
+            t = int(atom_tok[p_idx[i]])
+            v = float(min_d2[i])
+            if t not in tok_min_d2 or v < tok_min_d2[t]:
+                tok_min_d2[t] = v
+        if not core_only or not tok_min_d2:
+            return sorted(tok_min_d2.keys())
+        # core_only=True: exclude inner pocket floor (<=3.5 A or buried rel_sasa < 0.35),
+        # leaving solvent-exposed peripheral subsite rim loops (rel_sasa >= 0.35, >3.5 A) open!
+        core_hit = [
+            t for t, md2 in tok_min_d2.items()
+            if md2 <= 3.5 * 3.5 or float(self.rel_sasa[t]) < 0.35
+        ]
+        if core_hit:
+            return sorted(core_hit)
+        # Fallback if every <=4.0 A contact residue is highly solvent-exposed: keep closest inner contacts
+        min_seen = min(tok_min_d2.values())
+        thr2 = max(3.6 * 3.6, min_seen + 0.25)
+        return sorted(t for t, md2 in tok_min_d2.items() if md2 <= thr2)
 
     def _select_low_plddt_tails(self, ch_raw: str, lt: float = 55.0) -> List[int]:
         ch = self._resolve_chain_id(ch_raw)

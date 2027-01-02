@@ -23,8 +23,10 @@ from .geometry import (
     build_smooth_gaussian_bias,
     build_token_grid,
     compress_contact_pairs,
+    compute_focal_rg,
     extract_exact2d_pairs,
     focal_rmsd_between,
+    focal_rmsd_between_symmetric,
     infer_rigid_components,
     make_shallow_msa_job,
     parse_job_ontology,
@@ -36,6 +38,7 @@ from .priors import (
     BioPriorCompiler,
     CompiledBranch,
     CompiledSpec,
+    _is_default_permanent_selector,
     detect_cdr_residues,
     detect_signal_peptide,
     detect_tm_helices,
@@ -1200,6 +1203,175 @@ class SteerSession:
         w_mat, _, _, _ = compiler._apply_overmask_guard(w_mat, strict_overmask=False, allow_overmask=False)
         return w_mat if np.any(w_mat < -0.5) else None
 
+    def _build_warmup_dial_env(self, dial: float, hold_passes: int) -> Dict[str, str]:
+        """Build warmup-only attention temperature env vars (auto-disabled after `hold_passes`)."""
+        d = float(np.clip(float(dial), 0.0, 1.0))
+        if d <= 1e-6:
+            return {}
+        eff_h = max(1, int(hold_passes))
+        env: Dict[str, str] = {"AF3_STEER_TRUNK_MAXPASS": str(eff_h)}
+        if bool(self.onto.get("steered_ligs")):
+            env["AF3_STEER_TRUNK_TEMP"] = f"{1.0 + 0.6 * d:.3f}"
+            env["AF3_STEER_PL_TOP_SUPPRESS"] = f"{0.15 * d:.3f}"
+            env["AF3_STEER_TOP_CAP"] = "1"
+            env["AF3_STEER_HEAD_CAP"] = "4.5"
+        else:
+            env["AF3_STEER_PP_TEMP"] = f"{1.0 + 1.5 * d:.3f}"
+        return env
+
+    def _compress_partner_mask_spec(self, pairs: Set[Tuple[int, int]]) -> str:
+        """Compress cross-interface contact token pairs into `Chain:start-end` partner residue spans."""
+        if not pairs or not self.tok_chains or not self.tok_res:
+            return ""
+        poly_set = {p["id"] for p in self.onto.get("polymers", [])}
+        partner_set = (set(self.onto.get("partner_chains") or []) & poly_set) or poly_set
+        focal_set = set(self.onto.get("focal_chains") or [])
+        by_ch: Dict[str, Set[int]] = {}
+        for a, b in pairs:
+            for ti in (a, b):
+                if 0 <= ti < len(self.tok_chains):
+                    ch = self.tok_chains[ti]
+                    if ch in partner_set and (ch not in focal_set or not (partner_set - focal_set)):
+                        r = int(self.tok_res[ti])
+                        if r > 0:
+                            by_ch.setdefault(ch, set()).add(r)
+        spans: List[str] = []
+        for ch in sorted(by_ch):
+            rs = sorted(by_ch[ch])
+            if not rs:
+                continue
+            s = e = rs[0]
+            for r in rs[1:]:
+                if r <= e + 2:
+                    e = r
+                else:
+                    spans.append(f"{ch}:{s}-{e}" if e > s else f"{ch}:{s}")
+                    s = e = r
+            spans.append(f"{ch}:{s}-{e}" if e > s else f"{ch}:{s}")
+        return ",".join(spans)
+
+    def _build_perturbation_escape_env(
+        self,
+        dial: float,
+        mask_res_spec: str = "",
+        bias_bin_path: Optional[Path] = None,
+        recycles: int = 10,
+    ) -> Dict[str, str]:
+        """Build full Steer v2-Final trunk+diffusion perturbation escape env vars."""
+        d = float(np.clip(float(dial), 0.05, 1.0))
+        env: Dict[str, str] = {
+            "AF3_TOK_SP": "0",
+            "AF3_ATOM_TOMA": "0",
+            "AF3_I8_TRIM": "0",
+            "AF3_TRUNK_COARSE_I8": "0",
+            "AF3_STEER_UNTIL_SIGMA": "2.8",
+            "AF3_STEER_MID_SIGMA": "8.2",
+            "AF3_STEER_TRUNK_BLKS": "4:42",
+            "AF3_STEER_TRUNK_MAXPASS": "5",
+            "AF3_STEER_SKIP_DIFF_B78": "1",
+            "AF3_STEER_CHIRAL_FIX": "0" if self.model == "rosettafold3" else "1",
+            "AF3_STEER_ATOM_TP": "1",
+            "AF3_STEER_COORD_VDW": "1",
+            "AF3_STEER_CONF_NEUTRAL": "1",
+            "AF3_STEER_CONF_ALPHA": f"{0.25 - 0.15 * d:.3f}",
+            "AF3_STEER_HEAD_CAP": "4.5",
+            "AF3_STEER_TOP_CAP": "1",
+            "AF3_STEER_NONPOLY_CLASH": "1",
+        }
+        if self.comp_spec:
+            env["AF3_STEER_COMP_SPEC"] = self.comp_spec
+        if self.onto.get("steered_ligs"):
+            env["AF3_STEER_LIG_ASYM"] = ",".join(str(l["id"]) for l in self.onto["steered_ligs"])
+        else:
+            env["AF3_STEER_LIG_ASYM"] = "NONE"
+
+        if self.mode == "conformation":
+            env["AF3_STEER_WHERE"] = "3"
+            env["AF3_STEER_AUTO_HINGE"] = "1"
+            env["AF3_STEER_PP_XOR"] = "1"
+            env["AF3_STEER_PP_MINSEP"] = "32"
+            env["AF3_STEER_OPM_GAMMA"] = f"{1.0 - 0.85 * d:.3f}"
+            env["AF3_STEER_TRIMUL_GAMMA"] = f"{1.0 - 0.75 * d:.3f}"
+            env["AF3_STEER_PP_TEMP"] = f"{1.0 + 2.5 * d:.3f}"
+        elif self.mode == "multiligand":
+            env["AF3_STEER_COORD_LL"] = "1"
+            env["AF3_STEER_COORD_LL_K"] = f"{1.0 + 1.0 * d:.3f}"
+            env["AF3_STEER_COORD_LL_R"] = "3.4"
+            env["AF3_STEER_LL_REPEL"] = f"{4.0 + 8.0 * d:.2f}"
+            if self.onto.get("identical_ligs"):
+                env["AF3_STEER_WHERE"] = "2"
+                if mask_res_spec:
+                    env["AF3_STEER_MASK_RES"] = mask_res_spec
+                    env["AF3_STEER_REPEL"] = f"{8.0 + 10.0 * d:.2f}"
+            else:
+                gd = 0.6 * d
+                env["AF3_STEER_WHERE"] = "3"
+                env["AF3_STEER_TRUNK_TEMP"] = f"{1.0 + 0.5 * gd:.3f}"
+                env["AF3_STEER_DIFF_TEMP"] = f"{1.0 + 2.0 * gd:.3f}"
+                env["AF3_STEER_PL_TOP_SUPPRESS"] = f"{0.12 * gd:.3f}"
+                if mask_res_spec:
+                    env["AF3_STEER_MASK_RES"] = mask_res_spec
+                    env["AF3_STEER_REPEL"] = f"{10.0 + 14.0 * d:.2f}"
+        elif self.onto.get("steered_ligs"):
+            # Single small-molecule ligand pocket / coupled escape
+            env["AF3_STEER_WHERE"] = "2" if d <= 0.35 else "3"
+            env["AF3_STEER_TRUNK_TEMP"] = f"{1.0 + 0.6 * d:.3f}"
+            env["AF3_STEER_DIFF_TEMP"] = f"{1.0 + 2.4 * d:.3f}"
+            env["AF3_STEER_PL_TOP_SUPPRESS"] = f"{0.15 * d:.3f}"
+            if d >= 0.5 - 1e-9:
+                env["AF3_STEER_PL_DROP"] = f"{0.20 * d:.3f}"
+            if mask_res_spec:
+                env["AF3_STEER_MASK_RES"] = mask_res_spec
+                env["AF3_STEER_REPEL"] = f"{10.0 + 14.0 * d:.2f}"
+        else:
+            # Polymer-polymer / Ab-Ag / protein-NA interface escape
+            env["AF3_STEER_WHERE"] = "2" if d <= 0.6 else "3"
+            if d > 0.6:
+                env["AF3_STEER_TRUNK_TEMP"] = f"{1.0 + 0.35 * d:.3f}"
+            env["AF3_STEER_PP_XOR"] = "1"
+            env["AF3_STEER_PP_TOP_SUPPRESS"] = f"{0.06 + 0.14 * d:.3f}"
+            env["AF3_STEER_PP_TEMP"] = f"{1.0 + 1.8 * d:.3f}"
+            pp_res = self.onto.get("ab_v_dom_spec") or ",".join(
+                f"{cid}:*" for cid in (self.onto.get("mobile_binders") or self.onto.get("focal_chains") or [])
+            )
+            if pp_res:
+                env["AF3_STEER_PP_RES"] = pp_res
+            if mask_res_spec:
+                env["AF3_STEER_PP_RES_B"] = mask_res_spec
+                env["AF3_STEER_PP_REPEL"] = f"{8.0 + 10.0 * d:.2f}"
+                env["AF3_STEER_PP_GLOBAL_TEMP"] = "1"
+
+        if self.onto.get("has_nucleic"):
+            env.pop("AF3_STEER_OPM_GAMMA", None)
+            env.pop("AF3_STEER_TRIMUL_GAMMA", None)
+            env["AF3_STEER_WHERE"] = "2"
+            env["AF3_ATOM_LATE_SIGMA"] = "4.0"
+
+        if self.model == "rosettafold3":
+            env["AF3_STEER_WHERE"] = "2"
+            env["AF3_STEER_CHIRAL_FIX"] = "0"
+            env["AF3_ROWCOL8"] = "0"
+            env["AF3_ROWCOL1"] = "0"
+        elif self.model == "boltz2":
+            env["AF3_STEER_SKIP_DIFF_B0"] = "1"
+            env.setdefault("AF3_ATOM_LATE_SIGMA", "4.0")
+            env["AF3_ROWCOL8"] = "0"
+            env["AF3_ROWCOL1"] = "0"
+        elif self.model in ("chai1", "protenix2", "intellifold2"):
+            env["AF3_STEER_TRUNK_MAXPASS"] = str(min(5, max(1, int(recycles) // 2)))
+            env["AF3_ROWCOL8"] = "0"
+            env["AF3_ROWCOL1"] = "0"
+            if self.model == "protenix2":
+                env.setdefault("AF3_ATOM_LATE_SIGMA", "1.0")
+
+        if bias_bin_path is not None and Path(bias_bin_path).exists():
+            env["AF3_STEER_BIAS2D_BIN"] = str(bias_bin_path)
+            env["AF3_STEER_BIAS2D_SCALE"] = "0.5"
+            env["AF3_STEER_BIAS2D_PASS"] = f"0:{recycles}"
+            env["AF3_STEER_BIAS2D_DIFF"] = "0"
+            env["AF3_STEER_ADAPT_RELEASE"] = "0"
+        return env
+
     def self_refine(
         self,
         basins: Sequence[str],
@@ -1210,6 +1382,7 @@ class SteerSession:
         release_mode: str = "auto",
         hold_passes: int = 6,
         exclude: Optional[Sequence[Any]] = None,
+        dial: float = 0.0,
         allow_warmup_fallback: bool = True,
     ) -> Dict[str, Any]:
         """Multi-seed gentle (+3.0) unbiased self-refinement on top clash-free candidate basins."""
@@ -1237,6 +1410,7 @@ class SteerSession:
         max_hold = max(1, int(recycles) - 12)
         eff_hold = int(np.clip(req_hold, 1, max_hold))
         warmup_excl = self._compile_warmup_exclude(compiler, exclude)
+        dial_env = self._build_warmup_dial_env(dial, eff_hold)
 
         self.round_idx += 1
         r_dir = self.out_dir / f"round_{self.round_idx}_self_refine"
@@ -1257,7 +1431,11 @@ class SteerSession:
             )
             if n_pos <= 0:
                 continue
-            eff_rmode = ("warmup_hold" if n_pos > 150 else "adaptive") if rmode_raw == "auto" else rmode_raw
+            eff_rmode = (
+                ("warmup_hold" if (n_pos > 150 or float(dial) > 1e-6) else "adaptive")
+                if rmode_raw == "auto"
+                else rmode_raw
+            )
             cap_n = compiler._compute_cap_pairs(list(zip(*np.where(np.triu(seed_mat, k=1) > 0.0))))
             eff_seed_mat = self._apply_warmup_excl(self._apply_pinned_excl(seed_mat), warmup_excl)
 
@@ -1274,6 +1452,7 @@ class SteerSession:
                         hold_passes=eff_hold,
                         refine_recycles=max(int(recycles), eff_hold + 12),
                         lig_asym=lig_asym,
+                        extra_env=dial_env or None,
                     )
                 else:
                     ref_bias_p = write_fp16_matrix(eff_seed_mat, sd_dir / "refine_bias2d.fp16")
@@ -1290,6 +1469,7 @@ class SteerSession:
                         "AF3_STEER_ADAPT_CAP_PAIRS": str(cap_n),
                         "AF3_STEER_DIAG_JSON": str(trace_p),
                         "AF3_STEER_LIG_ASYM": lig_asym,
+                        **dial_env,
                     }
                     if self.comp_spec:
                         env["AF3_STEER_COMP_SPEC"] = self.comp_spec
@@ -1327,6 +1507,7 @@ class SteerSession:
                             hold_passes=eff_hold,
                             refine_recycles=max(24, eff_hold + 18),
                             lig_asym=lig_asym,
+                            extra_env=dial_env or None,
                         )
                         fb_stop = str(fb_trace.get("stop_reason", "UNKNOWN")).upper()
                         if fb_cifs and fb_stop not in ("ABORT_NOISE", "SNAPBACK"):
@@ -1406,6 +1587,7 @@ class SteerSession:
             "seeds": [int(s) for s in seeds],
             "release_mode": rmode_raw,
             "hold_passes": eff_hold,
+            "dial": round(float(dial), 3),
         })
         self.save()
         return self.diagnose()
@@ -1420,9 +1602,10 @@ class SteerSession:
         release_mode: str = "auto",
         hold_passes: int = 6,
         exclude: Optional[Sequence[Any]] = None,
+        dial: float = 0.0,
         allow_warmup_fallback: bool = True,
     ) -> Dict[str, Any]:
-        """Alias for `self_refine` supporting `--release-mode`, `--hold-passes`, and warmup-only `--exclude`."""
+        """Alias for `self_refine` supporting `--release-mode`, `--hold-passes`, warmup `--exclude`, and `--dial`."""
         return self.self_refine(
             basins=basins,
             seeds=seeds,
@@ -1432,6 +1615,7 @@ class SteerSession:
             release_mode=release_mode,
             hold_passes=hold_passes,
             exclude=exclude,
+            dial=dial,
             allow_warmup_fallback=allow_warmup_fallback,
         )
 
@@ -1658,6 +1842,253 @@ class SteerSession:
             atlas.append(entry)
         return atlas
 
+    def escape_scan(
+        self,
+        dials: Sequence[float] = (0.45, 0.75),
+        rounds: int = 2,
+        samples: int = 5,
+        exclude: Optional[Sequence[Any]] = None,
+        auto_refine_top_k: int = 2,
+        refine_seeds: Sequence[int] = (61, 62),
+        refine_samples: int = 5,
+        hold_passes: int = 6,
+        msa_max_seqs: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """First-class trunk+diffusion perturbation escape scan + 3D pDockQ/enclosure -> unbiased `self_refine`.
+
+        Solves active-perturbation PAE suppression: perturbed escape poses (`arm_tag='scout'`,
+        `stop_reason='ACTIVE_PERTURB_SCOUT'`) are ranked across novel macro-basins by 3D coordinate
+        packing (`pDockQ` for polymer interfaces, `pocket_enclosure` + contacts for ligands) rather
+        than perturbed `ipTM`/`ipSAE`, and the top novel macro-basins are automatically promoted into
+        unbiased clean-tail `self_refine` (`>= 18` zero-bias recycles) so genuine basins recover full
+        unbiased `ipTM`/`ipSAE`/`iLIS` while decoys melt away.
+        """
+        if not self.initialized:
+            self.init_t0()
+
+        compiler = self._get_compiler()
+        warmup_excl = self._compile_warmup_exclude(compiler, exclude)
+        pinned_pairs = self._pinned_exclude_pairs() or None
+        phys_cache = self._get_physics_cache()
+        try:
+            from .physics_metrics import score_interface_physics_cached as _phys_fn  # type: ignore
+        except Exception:
+            _phys_fn = None
+
+        all_recs = self.all_scored_records()
+        t0_recs = [r for r in all_recs if r.get("arm_tag") == "arm0"]
+        t0_top = max(t0_recs, key=lambda r: float(r.get("s_focal", 0.0))) if t0_recs else None
+        rg = float((t0_top or {}).get("focal_rg") or (compute_focal_rg(t0_top) if t0_top else 8.0) or 8.0)
+        r_macro = float(np.clip(0.25 * rg, 1.5, 4.0))
+        is_conf = self.mode == "conformation"
+        has_lig = bool(self.onto.get("steered_ligs"))
+        recycles_esc = DEFAULT_RECYCLES.get(self.model, 10)
+
+        # Seed iterative partner contact mask with T0's dominant pocket/interface contacts
+        accum_mask_pairs: Set[Tuple[int, int]] = set()
+        if t0_top is not None and Path(str(t0_top["cif"])).exists():
+            accum_mask_pairs.update(
+                extract_exact2d_pairs(
+                    Path(str(t0_top["cif"])), self.tok_chains, self.tok_res, self.chain_comp, cutoff=5.0
+                )
+            )
+
+        self.round_idx += 1
+        esc_root = self.out_dir / f"round_{self.round_idx}_escape_scan"
+        esc_root.mkdir(parents=True, exist_ok=True)
+
+        # Write combined pinned + non-permanent exclude matrix if any negative exclusions exist
+        comb_excl_mat: Optional[np.ndarray] = None
+        if self.pinned_excl_mat is not None:
+            comb_excl_mat = self.pinned_excl_mat.astype(np.float32, copy=True)
+        if warmup_excl is not None:
+            comb_excl_mat = (
+                warmup_excl.astype(np.float32, copy=True)
+                if comb_excl_mat is None
+                else np.minimum(comb_excl_mat, warmup_excl)
+            )
+        bias_bin_p: Optional[Path] = None
+        if comb_excl_mat is not None and np.any(comb_excl_mat < -0.5):
+            bias_bin_p = write_fp16_matrix(comb_excl_mat, esc_root / "escape_excl.fp16")
+
+        dial_list = [float(np.clip(float(d), 0.05, 1.0)) for d in (dials or (0.45, 0.75))]
+        escape_recs: List[Dict[str, Any]] = []
+        existing_meta_cifs = {str(m.get("cif", "")) for m in self.records_meta}
+
+        for r_k in range(1, max(1, int(rounds)) + 1):
+            # In Round 1 without explicit --exclude, run pure perturbation first (plus mask on Round >= 2)
+            mask_spec = self._compress_partner_mask_spec(accum_mask_pairs) if r_k >= 2 else ""
+            round_best_cifs: List[Path] = []
+            for d_v in dial_list:
+                arm_tag_dir = f"r{r_k}_d{d_v:.2f}".replace(".", "p")
+                arm_dir = esc_root / arm_tag_dir
+                arm_dir.mkdir(parents=True, exist_ok=True)
+                seed_e = self.next_seed
+                self.next_seed += 1
+                env = self._build_perturbation_escape_env(
+                    dial=d_v,
+                    mask_res_spec=mask_spec,
+                    bias_bin_path=bias_bin_p,
+                    recycles=recycles_esc,
+                )
+                cifs, _ = self._run_arm(
+                    arm_dir,
+                    seeds=[seed_e],
+                    samples=int(samples),
+                    recycles=recycles_esc,
+                    env_vars=env,
+                    msa_max_seqs=msa_max_seqs,
+                )
+                arm_scored: List[Dict[str, Any]] = []
+                for c in cifs:
+                    rec = self._score_cif(c, pinned_exclude_pairs=pinned_pairs)
+                    if _phys_fn is not None and Path(c).exists():
+                        try:
+                            phys = _phys_fn(
+                                c,
+                                self.onto,
+                                chain_comp=self.chain_comp,
+                                tok_chains=self.tok_chains,
+                                tok_res=self.tok_res,
+                                pinned_exclude_pairs=set(pinned_pairs) if pinned_pairs else None,
+                                cache=phys_cache,
+                                cache_root=self.out_dir,
+                            )
+                            for pk in (
+                                "ipsae", "ilis", "pdockq", "pdockq2", "pb_lite_valid",
+                                "pb_lite_minor_pinch", "excl_violation", "pocket_enclosure",
+                                "pae_source", "flags",
+                            ):
+                                if pk in phys:
+                                    rec[pk] = phys[pk]
+                        except Exception:
+                            pass
+                    bid_e = f"escape_r{self.round_idx}_{arm_tag_dir}"
+                    rec["arm_tag"] = "scout"
+                    rec["trunk_id"] = f"esc_r{self.round_idx}_{arm_tag_dir}_s{seed_e}"
+                    rec["basin_id"] = bid_e
+                    rec["is_conv"] = False
+                    rec["reverted_to_peak"] = False
+                    rec["stop_reason"] = "ACTIVE_PERTURB_SCOUT"
+                    rec["_escape_dial"] = d_v
+                    self._scored_cache[str(c)] = rec
+                    if str(c) not in existing_meta_cifs:
+                        self.records_meta.append({
+                            "cif": str(c),
+                            "arm_tag": "scout",
+                            "trunk_id": rec["trunk_id"],
+                            "basin_id": bid_e,
+                            "is_conv": False,
+                            "reverted_to_peak": False,
+                            "stop_reason": "ACTIVE_PERTURB_SCOUT",
+                        })
+                        existing_meta_cifs.add(str(c))
+                    arm_scored.append(rec)
+                    escape_recs.append(rec)
+                cf_arm = [r for r in arm_scored if is_clash_free(r)]
+                if cf_arm:
+                    top_arm = max(cf_arm, key=lambda r: float(r.get("pdockq", 0.0) or 0.0) + float(r.get("s_focal", 0.0)))
+                    round_best_cifs.append(Path(str(top_arm["cif"])))
+
+            for bp in round_best_cifs:
+                if bp.exists():
+                    accum_mask_pairs.update(
+                        extract_exact2d_pairs(bp, self.tok_chains, self.tok_res, self.chain_comp, cutoff=5.0)
+                    )
+
+        self._flush_physics_cache()
+
+        # Rank novel clash-free escape candidates by PAE-suppression-immune 3D coordinate packing
+        def _geom_escape_score(r: Dict[str, Any]) -> float:
+            sf = float(np.clip(float(r.get("s_focal", 0.0) or 0.0), 0.0, 1.0))
+            if is_conf:
+                return sf
+            if has_lig:
+                encl = float(r.get("pocket_enclosure", 0.0) or 0.0)
+                c_norm = min(1.0, float(r.get("c45", 0) or 0) / 25.0)
+                return 0.45 * encl + 0.30 * c_norm + 0.25 * sf
+            pdq = max(float(r.get("pdockq", 0.0) or 0.0), float(r.get("pdockq2", 0.0) or 0.0))
+            c_norm = min(1.0, float(r.get("c45", 0) or 0) / 40.0)
+            return 0.55 * pdq + 0.20 * c_norm + 0.25 * sf
+
+        valid_esc = [
+            r for r in escape_recs
+            if is_clash_free(r)
+            and r.get("pb_lite_valid") is not False
+            and float(r.get("excl_violation", 0.0) or 0.0) <= 0.20
+            and (
+                t0_top is None
+                or focal_rmsd_between_symmetric(r, t0_top, onto=self.onto, is_conf=is_conf) >= r_macro
+            )
+        ]
+        valid_esc.sort(key=_geom_escape_score, reverse=True)
+
+        novel_escape_basins: List[Dict[str, Any]] = []
+        chosen_esc_recs: List[Dict[str, Any]] = []
+        for r in valid_esc:
+            if any(
+                focal_rmsd_between_symmetric(r, prev, onto=self.onto, is_conf=is_conf) < r_macro
+                for prev in chosen_esc_recs
+            ):
+                continue
+            chosen_esc_recs.append(r)
+            b_idx = len(novel_escape_basins) + 1
+            bid_reg = f"escape_b{b_idx}_r{self.round_idx}"
+            self.basin_cifs[bid_reg] = str(r["cif"])
+            rmsd_t0 = (
+                round(focal_rmsd_between_symmetric(r, t0_top, onto=self.onto, is_conf=is_conf), 2)
+                if t0_top is not None
+                else 0.0
+            )
+            novel_escape_basins.append({
+                "basin_id": bid_reg,
+                "cif": str(r["cif"]),
+                "geom_escape_score": round(_geom_escape_score(r), 4),
+                "pdockq": round(float(r.get("pdockq", 0.0) or 0.0), 4),
+                "pocket_enclosure": round(float(r.get("pocket_enclosure", 0.0) or 0.0), 4),
+                "s_focal_perturbed": round(float(r.get("s_focal", 0.0) or 0.0), 4),
+                "rmsd_t0": rmsd_t0,
+                "dial": r.get("_escape_dial", 0.0),
+            })
+            if len(novel_escape_basins) >= 6:
+                break
+
+        self.round_history.append({
+            "round": self.round_idx,
+            "tag": "escape_scan",
+            "dials": dial_list,
+            "rounds": int(rounds),
+            "n_cifs": len(escape_recs),
+            "n_novel_basins": len(novel_escape_basins),
+        })
+        self.save()
+
+        # Automatically promote top-k novel high-pDockQ/enclosure basins into unbiased clean-tail self_refine!
+        promoted_basins = [b["basin_id"] for b in novel_escape_basins[: max(0, int(auto_refine_top_k))]]
+        if promoted_basins:
+            self.self_refine(
+                basins=promoted_basins,
+                seeds=refine_seeds,
+                samples=int(refine_samples),
+                peak=3.0,
+                recycles=max(24, int(hold_passes) + 18),
+                release_mode="warmup_hold",
+                hold_passes=int(hold_passes),
+                exclude=exclude,
+            )
+
+        self.basin_atlas = self._compute_basin_atlas()
+        self.save()
+        diag = self.diagnose()
+        return {
+            "mode": "escape_scan",
+            "n_escape_cifs": len(escape_recs),
+            "novel_escape_basins": novel_escape_basins,
+            "promoted_to_self_refine": promoted_basins,
+            "basin_atlas": self.basin_atlas,
+            "diagnostics": diag,
+        }
+
     def scan_basins(
         self,
         rounds: int = 3,
@@ -1668,19 +2099,59 @@ class SteerSession:
         scout_samples: int = 1,
         refine_samples: int = 5,
         refine_recycles: int = 24,
+        dial: float = 0.0,
+        permanent_exclude: bool = False,
+        auto_full_msa_validate: bool = True,
     ) -> Dict[str, Any]:
-        """Active basin & gravity-well mapper (scoped peeling or PCA octant surface scan)."""
+        """Active basin & gravity-well mapper (scoped peeling, PCA octants, or `--dial > 0` escape scan)."""
         if not self.initialized:
             self.init_t0()
 
+        scan_mode = str(surface_scan or "none").strip().lower()
+        if float(dial) > 1e-6 and scan_mode == "none":
+            esc_res = self.escape_scan(
+                dials=(float(dial),),
+                rounds=max(1, int(rounds)),
+                samples=max(1, int(refine_samples)),
+                exclude=exclude,
+                auto_refine_top_k=2,
+                refine_samples=max(1, int(refine_samples)),
+                hold_passes=max(4, int(hold_passes)),
+                msa_max_seqs=msa_max_seqs,
+            )
+            if permanent_exclude and exclude:
+                compiler = self._get_compiler()
+                p_items = [
+                    {"select": ex, "permanent": True}
+                    if isinstance(ex, str)
+                    else {**dict(ex), "permanent": True}
+                    for ex in exclude
+                ]
+                p_mat = np.zeros((len(self.tok_chains), len(self.tok_chains)), dtype=np.float32)
+                compiler._stamp_exclude_list(p_mat, p_items, pinned_mat=None)
+                if np.any(p_mat < -0.5):
+                    self._update_pinned_excl(p_mat)
+                    self.save()
+            return esc_res
+
+        # Non-permanent by default for exploratory residue/pocket exclusions unless default-permanent or explicit
         excl_items: List[Dict[str, Any]] = []
         for ex in (exclude or []):
             if isinstance(ex, str):
-                excl_items.append({"select": ex, "permanent": True})
+                excl_items.append({
+                    "select": ex,
+                    "permanent": bool(permanent_exclude or _is_default_permanent_selector(ex)),
+                })
             elif isinstance(ex, dict):
-                excl_items.append(dict(ex))
+                item = dict(ex)
+                if "permanent" not in item:
+                    item["permanent"] = bool(
+                        permanent_exclude or _is_default_permanent_selector(item.get("select", ""))
+                    )
+                excl_items.append(item)
 
-        scan_mode = str(surface_scan or "none").strip().lower()
+        pre_cifs = {str(m.get("cif", "")) for m in self.records_meta}
+
         if scan_mode == "pca_octants":
             partner_ch = (self.onto.get("partner_chains") or self.onto.get("focal_chains") or ["A"])[0]
             focal_ch = (self.onto.get("focal_chains") or ["A"])[0]
@@ -1760,11 +2231,115 @@ class SteerSession:
                 }
                 self.step_round(peel_spec, use_cumulative_excl=True)
 
+        # Automatic full-MSA re-validation of top novel shallow-MSA discoveries (eliminates shallow-MSA pTM handicap)
+        full_msa_validated_basins: List[str] = []
+        if auto_full_msa_validate and msa_max_seqs is not None and int(msa_max_seqs) > 0:
+            all_recs = self.all_scored_records()
+            t0_recs = [r for r in all_recs if r.get("arm_tag") == "arm0"]
+            t0_top = max(t0_recs, key=lambda r: float(r.get("s_focal", 0.0))) if t0_recs else None
+            t0_ptm = float(t0_top.get("ptm", 0.0)) if t0_top else 0.0
+            rg = float((t0_top or {}).get("focal_rg") or (compute_focal_rg(t0_top) if t0_top else 8.0) or 8.0)
+            r_macro = float(np.clip(0.25 * rg, 1.5, 4.0))
+            is_conf = self.mode == "conformation"
+
+            new_recs = [
+                r for r in all_recs
+                if str(r.get("cif", "")) not in pre_cifs
+                and is_clash_free(r)
+                and (
+                    float(r.get("ptm", 0.0) or 0.0) >= 0.70
+                    or (t0_ptm > 0.0 and float(r.get("ptm", 0.0) or 0.0) >= 0.85 * t0_ptm)
+                )
+                and (
+                    t0_top is None
+                    or focal_rmsd_between_symmetric(r, t0_top, onto=self.onto, is_conf=is_conf) >= r_macro
+                )
+            ]
+            new_recs.sort(
+                key=lambda r: float(r.get("s_focal", 0.0) or 0.0) + 0.15 * float(r.get("pdockq", 0.0) or 0.0),
+                reverse=True,
+            )
+            chosen_shallow: List[Dict[str, Any]] = []
+            for r in new_recs:
+                if any(
+                    focal_rmsd_between_symmetric(r, prev, onto=self.onto, is_conf=is_conf) < r_macro
+                    for prev in chosen_shallow
+                ):
+                    continue
+                chosen_shallow.append(r)
+                if len(chosen_shallow) >= 2:
+                    break
+
+            if chosen_shallow:
+                compiler = self._get_compiler()
+                non_perm_excl = [it for it in excl_items if not bool(it.get("permanent", False))]
+                warmup_excl = self._compile_warmup_exclude(compiler, non_perm_excl or None)
+                lig_asym = (
+                    ",".join(str(l["id"]) for l in self.onto["steered_ligs"])
+                    if self.onto.get("steered_ligs")
+                    else "NONE"
+                )
+                pinned_pairs = self._pinned_exclude_pairs() or None
+                existing_meta_cifs = {str(m.get("cif", "")) for m in self.records_meta}
+                val_root = self.out_dir / f"round_{self.round_idx}_scan_fullmsa_val"
+                val_root.mkdir(parents=True, exist_ok=True)
+                eff_h = max(4, int(hold_passes))
+                for idx_v, sr in enumerate(chosen_shallow, start=1):
+                    orig_bid = str(sr.get("basin_id") or f"shallow_b{idx_v}")
+                    val_bid = f"{orig_bid}_fullmsa"
+                    s_mat, n_pos_v, _ = build_smooth_gaussian_bias(
+                        Path(str(sr["cif"])), self.tok_chains, self.tok_res, self.chain_comp, peak=3.0
+                    )
+                    eff_mat = self._apply_warmup_excl(self._apply_pinned_excl(s_mat), warmup_excl)
+                    if int(np.sum(np.triu(eff_mat, k=1) > 0.0)) <= 0 and n_pos_v <= 0:
+                        continue
+                    v_seed = self.next_seed
+                    self.next_seed += 1
+                    v_cifs, v_trace = self._run_warmup_hold_refine(
+                        ref_dir=val_root / val_bid,
+                        seed_mat=eff_mat,
+                        seed_b=v_seed,
+                        samples=max(1, min(int(refine_samples), 3)),
+                        hold_passes=eff_h,
+                        refine_recycles=max(24, eff_h + 18),
+                        lig_asym=lig_asym,
+                        msa_max_seqs=None,
+                    )
+                    v_recs: List[Dict[str, Any]] = []
+                    v_stop = str(v_trace.get("stop_reason", "WARMUP_CLEAN_TAIL"))
+                    for vc in v_cifs:
+                        vrec = self._score_cif(vc, pinned_exclude_pairs=pinned_pairs)
+                        vrec["arm_tag"] = "refine"
+                        vrec["trunk_id"] = f"round_{self.round_idx}_{val_bid}_s{v_seed}"
+                        vrec["basin_id"] = val_bid
+                        vrec["is_conv"] = True
+                        vrec["reverted_to_peak"] = False
+                        vrec["stop_reason"] = v_stop
+                        self._scored_cache[str(vc)] = vrec
+                        if str(vc) not in existing_meta_cifs:
+                            self.records_meta.append({
+                                "cif": str(vc),
+                                "arm_tag": "refine",
+                                "trunk_id": vrec["trunk_id"],
+                                "basin_id": val_bid,
+                                "is_conv": True,
+                                "reverted_to_peak": False,
+                                "stop_reason": v_stop,
+                            })
+                            existing_meta_cifs.add(str(vc))
+                        v_recs.append(vrec)
+                    if v_recs:
+                        cf_vr = [vr for vr in v_recs if is_clash_free(vr)]
+                        best_vr = max(cf_vr or v_recs, key=lambda vr: float(vr["s_focal"]))
+                        self.basin_cifs[val_bid] = str(best_vr["cif"])
+                        full_msa_validated_basins.append(val_bid)
+
         self.basin_atlas = self._compute_basin_atlas()
         self.save()
         diag = self.diagnose()
         return {
             "surface_scan": scan_mode,
+            "full_msa_validated_basins": full_msa_validated_basins,
             "basin_atlas": self.basin_atlas,
             "diagnostics": diag,
         }
@@ -2314,6 +2889,39 @@ class SteerSession:
 
         (self.out_dir / "cross_model_consensus.json").write_text(json.dumps(cons, indent=2))
         return cons
+
+    def refine_orthogonal_models(
+        self,
+        top_k: int = 3,
+        seeds: Sequence[int] = (61, 62),
+        samples: int = 3,
+        hold_passes: int = 6,
+    ) -> Dict[str, Any]:
+        """Register and run unbiased clean-tail `self_refine` on top orthogonal external-model basins."""
+        cons = self.cross_model_consensus()
+        orth = list(cons.get("orthogonal_hypotheses") or cons.get("seed_hypotheses") or [])
+        to_refine: List[str] = []
+        for idx, h in enumerate(orth[: max(0, int(top_k))], start=1):
+            scif = str(h.get("seed_cif", ""))
+            if not scif or not Path(scif).exists():
+                continue
+            bid = str(h.get("id") or f"xmod_orth_{idx}")
+            self.basin_cifs[bid] = scif
+            to_refine.append(bid)
+        if to_refine:
+            self.self_refine(
+                basins=to_refine,
+                seeds=seeds,
+                samples=int(samples),
+                peak=3.0,
+                recycles=max(24, int(hold_passes) + 18),
+                release_mode="warmup_hold",
+                hold_passes=int(hold_passes),
+            )
+        return {
+            "refined_orthogonal_basins": to_refine,
+            "consensus": self.cross_model_consensus(),
+        }
 
     def adjudicate(
         self,

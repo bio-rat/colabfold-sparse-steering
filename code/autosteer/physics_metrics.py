@@ -1570,3 +1570,152 @@ def score_interface_physics_cached(
     }
     cache["_dirty"] = True
     return phys
+
+
+def _score_physics_worker_task(
+    args: Tuple[
+        str,
+        Dict[str, Any],
+        Optional[Dict[str, int]],
+        Optional[List[str]],
+        Optional[List[int]],
+        Optional[List[Tuple[int, int]]],
+    ],
+) -> Tuple[str, Dict[str, Any]]:
+    """Top-level multiprocessing worker for parallel cold-cache CIF physics scoring."""
+    cif_s, onto, chain_comp, tok_chains, tok_res, pin_list = args
+    pin_set = set(pin_list) if pin_list else None
+    res = score_interface_physics(
+        Path(cif_s),
+        onto,
+        chain_comp=chain_comp,
+        tok_chains=tok_chains,
+        tok_res=tok_res,
+        pinned_exclude_pairs=pin_set,
+    )
+    return cif_s, res
+
+
+def score_interface_physics_batch_cached(
+    cif_paths: Sequence[Union[str, Path]],
+    onto: Dict[str, Any],
+    chain_comp: Optional[Dict[str, int]] = None,
+    tok_chains: Optional[Sequence[str]] = None,
+    tok_res: Optional[Sequence[int]] = None,
+    pinned_exclude_pairs: Optional[Set[Tuple[int, int]]] = None,
+    cache: Optional[Dict[str, Any]] = None,
+    cache_root: Optional[Path] = None,
+    parallel_threshold: int = 16,
+    max_workers: Optional[int] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Batch-score CIF physics using cache hits first and parallel workers on large cold batches."""
+    import concurrent.futures
+
+    results: Dict[str, Dict[str, Any]] = {}
+    unique_paths: List[Path] = []
+    seen_s: Set[str] = set()
+    for cp in cif_paths:
+        s = str(cp)
+        if s not in seen_s and Path(cp).exists():
+            seen_s.add(s)
+            unique_paths.append(Path(cp))
+
+    if not unique_paths:
+        return results
+
+    if cache is not None and cache.get("version") != PHYSICS_CACHE_VERSION:
+        cache["version"] = PHYSICS_CACHE_VERSION
+        cache["entries"] = {}
+        cache["_dirty"] = True
+
+    entries = cache.setdefault("entries", {}) if cache is not None else None
+    onto_sig, pinned_sig = physics_cache_signatures(
+        onto,
+        pinned_exclude_pairs,
+        chain_comp=chain_comp,
+        n_tokens=len(tok_chains or ()),
+    )
+
+    misses: List[Tuple[Path, str, int, int, int, int]] = []
+    for p in unique_paths:
+        if entries is not None:
+            rel = _physics_cache_relpath(p, cache_root)
+            st = p.stat()
+            mtime_ns, size = int(st.st_mtime_ns), int(st.st_size)
+            cm_ns, c_sz = _companion_conf_stat(p)
+            rec_entry = entries.get(rel)
+            if (
+                isinstance(rec_entry, dict)
+                and rec_entry.get("schema_ver") == PHYSICS_CACHE_VERSION
+                and rec_entry.get("mtime_ns") == mtime_ns
+                and rec_entry.get("size") == size
+                and rec_entry.get("conf_mtime_ns", 0) == cm_ns
+                and rec_entry.get("conf_size", 0) == c_sz
+                and rec_entry.get("onto_sig") == onto_sig
+                and rec_entry.get("pinned_sig") == pinned_sig
+                and isinstance(rec_entry.get("physics"), dict)
+            ):
+                results[str(p)] = dict(rec_entry["physics"])
+                continue
+            misses.append((p, rel, mtime_ns, size, cm_ns, c_sz))
+        else:
+            misses.append((p, str(p), 0, 0, 0, 0))
+
+    if not misses:
+        return results
+
+    is_mocked = hasattr(score_interface_physics, "_mock_name") or hasattr(score_interface_physics, "assert_called")
+    eff_workers = min(int(max_workers or min(8, os.cpu_count() or 4)), len(misses))
+
+    if len(misses) >= max(2, int(parallel_threshold)) and eff_workers >= 2 and not is_mocked:
+        tc_list = list(tok_chains) if tok_chains is not None else None
+        tr_list = [int(x) for x in tok_res] if tok_res is not None else None
+        pin_list = sorted(pinned_exclude_pairs) if pinned_exclude_pairs else None
+        tasks = [
+            (str(m[0]), onto, dict(chain_comp) if chain_comp else None, tc_list, tr_list, pin_list)
+            for m in misses
+        ]
+        computed: Dict[str, Dict[str, Any]] = {}
+        try:
+            with concurrent.futures.ProcessPoolExecutor(max_workers=eff_workers) as ex:
+                for cif_s, phys in ex.map(_score_physics_worker_task, tasks, chunksize=max(1, len(tasks) // (eff_workers * 2))):
+                    computed[cif_s] = phys
+        except Exception:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=eff_workers) as ex:
+                for cif_s, phys in ex.map(_score_physics_worker_task, tasks):
+                    computed[cif_s] = phys
+
+        for p, rel, mtime_ns, size, cm_ns, c_sz in misses:
+            phys = computed.get(str(p))
+            if phys is None:
+                phys = score_interface_physics(
+                    p, onto, chain_comp=chain_comp, tok_chains=tok_chains, tok_res=tok_res,
+                    pinned_exclude_pairs=pinned_exclude_pairs,
+                )
+            results[str(p)] = phys
+            if entries is not None and cache is not None:
+                entries[rel] = {
+                    "schema_ver": PHYSICS_CACHE_VERSION,
+                    "mtime_ns": mtime_ns,
+                    "size": size,
+                    "conf_mtime_ns": cm_ns,
+                    "conf_size": c_sz,
+                    "onto_sig": onto_sig,
+                    "pinned_sig": pinned_sig,
+                    "physics": dict(phys),
+                }
+                cache["_dirty"] = True
+    else:
+        for p, _, _, _, _, _ in misses:
+            results[str(p)] = score_interface_physics_cached(
+                p,
+                onto,
+                chain_comp=chain_comp,
+                tok_chains=tok_chains,
+                tok_res=tok_res,
+                pinned_exclude_pairs=pinned_exclude_pairs,
+                cache=cache,
+                cache_root=cache_root,
+            )
+
+    return results

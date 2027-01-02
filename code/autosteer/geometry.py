@@ -825,6 +825,225 @@ def focal_rmsd_between_symmetric(
     return best
 
 
+def pairwise_focal_rmsd_matrix(
+    recs: Sequence[Dict[str, Any]],
+    onto: Optional[Dict[str, Any]] = None,
+    is_conf: bool = False,
+    anchor_rigid_tol: float = 1.0,
+) -> np.ndarray:
+    """Compute (n, n) symmetric anchor-aligned focal RMSD matrix across scored records.
+
+    For small ensembles (n <= 48), computes exact pairwise `focal_rmsd_between_symmetric`.
+    For large ensembles (n > 48, e.g. M = 300..1000), pre-aligns all rigid-anchor records
+    (`anchor_rmsd <= anchor_rigid_tol` against a common reference anchor core) in O(n) SVDs
+    and evaluates pairwise RMSDs via vectorized BLAS matrix multiplications (including any
+    physical partner/focal symmetry permutations), falling back to exact pairwise
+    `focal_rmsd_between_symmetric` for flexible-anchor or variable-length outliers.
+    """
+    n = len(recs)
+    dist = np.zeros((n, n), dtype=np.float64)
+    if n <= 1:
+        return dist
+
+    if n <= 48:
+        for i in range(n):
+            for j in range(i + 1, n):
+                d = focal_rmsd_between_symmetric(recs[i], recs[j], onto=onto, is_conf=is_conf)
+                dist[i, j] = dist[j, i] = d
+        return dist
+
+    # Identify reference record (highest s_focal / ranking_score with valid anchor & focal coords)
+    ref_idx = max(
+        range(n),
+        key=lambda i: (
+            1 if (float(recs[i].get("has_clash", 0.0) or 0.0) <= 0.5 and int(recs[i].get("n_clash_eff", 0) or 0) == 0) else 0,
+            float(recs[i].get("s_focal", recs[i].get("ranking_score", 0.0)) or 0.0),
+        ),
+    )
+    r_ref = recs[ref_idx]
+
+    # Build common anchor key set & common focal key set (if map-backed)
+    ref_amap = r_ref.get("_anchor_ca_map")
+    common_akeys: Optional[List[Tuple[str, int]]] = None
+    if isinstance(ref_amap, dict) and len(ref_amap) >= 3:
+        core_keys = [k for k, v in ref_amap.items() if float(v[1]) >= 50.0]
+        cand_akeys = core_keys if len(core_keys) >= 5 else list(ref_amap.keys())
+        # Keep keys present in >= 90% of records that carry _anchor_ca_map
+        map_recs = [r["_anchor_ca_map"] for r in recs if isinstance(r.get("_anchor_ca_map"), dict)]
+        if len(map_recs) >= max(2, int(0.8 * n)):
+            min_pres = max(1, int(0.9 * len(map_recs)))
+            kept = [k for k in cand_akeys if sum(1 for m in map_recs if k in m) >= min_pres]
+            if len(kept) >= 3:
+                common_akeys = kept
+
+    ref_fmap = r_ref.get("_focal_ca_map")
+    common_fkeys: Optional[List[Tuple[str, int]]] = None
+    if not is_conf and isinstance(ref_fmap, dict) and len(ref_fmap) >= 1:
+        fcore = [k for k, v in ref_fmap.items() if float(v[1]) >= 50.0]
+        cand_fkeys = fcore if len(fcore) >= 5 else list(ref_fmap.keys())
+        fmap_recs = [r["_focal_ca_map"] for r in recs if isinstance(r.get("_focal_ca_map"), dict)]
+        if len(fmap_recs) >= max(2, int(0.8 * n)):
+            min_fpres = max(1, int(0.9 * len(fmap_recs)))
+            fkept = [k for k in cand_fkeys if sum(1 for m in fmap_recs if k in m) >= min_fpres]
+            if len(fkept) >= 1:
+                common_fkeys = fkept
+
+    def _extract_af(rec: Dict[str, Any]) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        if common_akeys is not None:
+            am = rec.get("_anchor_ca_map")
+            if not isinstance(am, dict) or not all(k in am for k in common_akeys):
+                return None, None
+            A = np.array([am[k][0] for k in common_akeys], dtype=np.float64)
+        else:
+            A = np.asarray(rec.get("_anchor_ca", np.empty((0, 3))), dtype=np.float64)
+            if len(A) < 3:
+                return None, None
+        if is_conf:
+            return A, A
+        if common_fkeys is not None:
+            fm = rec.get("_focal_ca_map")
+            if not isinstance(fm, dict) or not all(k in fm for k in common_fkeys):
+                return None, None
+            F = np.array([fm[k][0] for k in common_fkeys], dtype=np.float64)
+        else:
+            F = np.asarray(rec.get("_focal_xyz", np.empty((0, 3))), dtype=np.float64)
+            if len(F) == 0:
+                return None, None
+        return A, F
+
+    A_ref, F_ref = _extract_af(r_ref)
+    if A_ref is None or F_ref is None or len(A_ref) < 3 or len(F_ref) == 0:
+        for i in range(n):
+            for j in range(i + 1, n):
+                d = focal_rmsd_between_symmetric(recs[i], recs[j], onto=onto, is_conf=is_conf)
+                dist[i, j] = dist[j, i] = d
+        return dist
+
+    n_a = len(A_ref)
+    n_f = len(F_ref)
+    fast_indices: List[int] = []
+    aligned_focal: List[np.ndarray] = []
+    anchor_rmsds: List[float] = []
+
+    for i in range(n):
+        Ai, Fi = _extract_af(recs[i])
+        if Ai is None or Fi is None or len(Ai) != n_a or len(Fi) != n_f:
+            continue
+        Ri, ti = kabsch_transform(Ai, A_ref)
+        a_rmsd = float(np.sqrt(np.mean(np.sum((Ai @ Ri + ti - A_ref) ** 2, axis=-1))))
+        if not is_conf and a_rmsd > anchor_rigid_tol:
+            continue
+        fast_indices.append(i)
+        aligned_focal.append(Fi @ Ri + ti)
+        anchor_rmsds.append(a_rmsd)
+
+    if len(fast_indices) < max(16, n // 2):
+        for i in range(n):
+            for j in range(i + 1, n):
+                d = focal_rmsd_between_symmetric(recs[i], recs[j], onto=onto, is_conf=is_conf)
+                dist[i, j] = dist[j, i] = d
+        return dist
+
+    m_fast = len(fast_indices)
+    X = np.stack(aligned_focal, axis=0)  # (m_fast, n_f, 3)
+    Z = X.reshape(m_fast, n_f * 3)
+    sq = np.sum(Z * Z, axis=1)
+    d2 = np.maximum(0.0, sq[:, None] + sq[None, :] - 2.0 * (Z @ Z.T)) / float(n_f)
+    d_fast = np.sqrt(d2)
+    np.fill_diagonal(d_fast, 0.0)
+
+    # Apply physical partner & focal symmetry permutations in common reference frame if present
+    if not is_conf and onto is not None:
+        perm_maps = _equivalent_partner_chain_maps(onto)
+        focal_maps = _equivalent_focal_chain_maps(onto)
+        if len(perm_maps) > 1 or len(focal_maps) > 1:
+            sym_rts: List[Tuple[np.ndarray, np.ndarray]] = [
+                (np.eye(3, dtype=np.float64), np.zeros(3, dtype=np.float64))
+            ]
+            if len(perm_maps) > 1 and isinstance(ref_amap, dict):
+                base_med = float(np.median(anchor_rmsds)) if anchor_rmsds else 0.2
+                max_sym_a = max(3.0, 1.75 * base_med)
+                for cmap in perm_maps:
+                    if all(k == v for k, v in cmap.items()):
+                        continue
+                    Ap1, Ap2 = _paired_folded_ca_permuted(ref_amap, ref_amap, cmap)
+                    if len(Ap1) >= 3:
+                        Rs, ts = kabsch_transform(Ap1, Ap2)
+                        pa_rmsd = float(np.sqrt(np.mean(np.sum((Ap1 @ Rs + ts - Ap2) ** 2, axis=-1))))
+                        if pa_rmsd <= max_sym_a:
+                            sym_rts.append((Rs, ts))
+
+            # Build focal row-index permutations matching focal_maps
+            focal_row_perms: List[Optional[np.ndarray]] = [None]
+            if len(focal_maps) > 1:
+                if common_fkeys is not None:
+                    key_to_row = {k: idx for idx, k in enumerate(common_fkeys)}
+                    for fmap in focal_maps:
+                        if all(k == v for k, v in fmap.items()):
+                            continue
+                        perm_rows = [key_to_row.get((fmap.get(c, c), r), -1) for c, r in common_fkeys]
+                        if all(pr >= 0 for pr in perm_rows):
+                            focal_row_perms.append(np.asarray(perm_rows, dtype=np.int32))
+                elif isinstance(r_ref.get("_focal_lig_map"), dict):
+                    lm_ref = r_ref["_focal_lig_map"]
+                    f_order = [c for c in (r_ref.get("focal_chains") or list(lm_ref.keys())) if c in lm_ref]
+                    offsets: Dict[str, Tuple[int, int]] = {}
+                    cur = 0
+                    ok_off = True
+                    for c in f_order:
+                        ln = len(lm_ref[c])
+                        offsets[c] = (cur, cur + ln)
+                        cur += ln
+                    if cur == n_f:
+                        for fmap in focal_maps:
+                            if all(k == v for k, v in fmap.items()):
+                                continue
+                            rows_l: List[int] = []
+                            for c1 in f_order:
+                                c2 = fmap.get(c1, c1)
+                                s2, e2 = offsets.get(c2, (0, 0))
+                                s1, e1 = offsets[c1]
+                                if (e2 - s2) != (e1 - s1):
+                                    ok_off = False
+                                    break
+                                rows_l.extend(range(s2, e2))
+                            if ok_off and len(rows_l) == n_f:
+                                focal_row_perms.append(np.asarray(rows_l, dtype=np.int32))
+
+            for Rs, ts in sym_rts:
+                is_id_rt = np.allclose(Rs, np.eye(3)) and np.allclose(ts, 0.0)
+                X_rt = X if is_id_rt else (np.einsum("mfi,ij->mfj", X, Rs) + ts[None, None, :])
+                for rperm in focal_row_perms:
+                    if is_id_rt and rperm is None:
+                        continue
+                    X_sym = X[:, rperm, :] if rperm is not None else X
+                    Z_rt = X_rt.reshape(m_fast, n_f * 3)
+                    Z_sym = X_sym.reshape(m_fast, n_f * 3)
+                    sq_rt = np.sum(Z_rt * Z_rt, axis=1)
+                    sq_sym = np.sum(Z_sym * Z_sym, axis=1)
+                    d2_s = np.maximum(0.0, sq_rt[:, None] + sq_sym[None, :] - 2.0 * (Z_rt @ Z_sym.T)) / float(n_f)
+                    d_s = np.sqrt(d2_s)
+                    d_sym_mat = np.minimum(d_s, d_s.T)
+                    np.fill_diagonal(d_sym_mat, 0.0)
+                    d_fast = np.minimum(d_fast, d_sym_mat)
+
+    idx_arr = np.asarray(fast_indices, dtype=np.int32)
+    dist[np.ix_(idx_arr, idx_arr)] = d_fast
+
+    fast_set = set(fast_indices)
+    outliers = [i for i in range(n) if i not in fast_set]
+    for oi in outliers:
+        for j in range(n):
+            if oi == j:
+                continue
+            if j in outliers and j < oi:
+                continue
+            d = focal_rmsd_between_symmetric(recs[oi], recs[j], onto=onto, is_conf=is_conf)
+            dist[oi, j] = dist[j, oi] = d
+
+    return dist
+
+
 def compute_focal_rg(rec: Dict[str, Any]) -> float:
     """Compute focal Radius of Gyration (A)."""
     if rec.get("focal_rg") is not None:
@@ -840,26 +1059,43 @@ def compute_focal_rg(rec: Dict[str, Any]) -> float:
 
 
 def average_linkage_clusters(dist_mat: np.ndarray, threshold: float) -> List[List[int]]:
-    n = dist_mat.shape[0]
+    """Exact UPGMA average-linkage clustering in O(n^2) vectorized sum-matrix updates."""
+    n = int(dist_mat.shape[0])
     if n == 0:
         return []
-    clusters = [[i] for i in range(n)]
-    while len(clusters) > 1:
-        best_d = 1e18
-        best_pair = (-1, -1)
-        for a in range(len(clusters)):
-            for b in range(a + 1, len(clusters)):
-                sub = dist_mat[np.ix_(clusters[a], clusters[b])]
-                d = float(np.mean(sub))
-                if d < best_d:
-                    best_d = d
-                    best_pair = (a, b)
-        if best_d > threshold:
+    if n == 1:
+        return [[0]]
+
+    clusters: List[Optional[List[int]]] = [[i] for i in range(n)]
+    sum_mat = np.array(dist_mat, dtype=np.float64, copy=True)
+    sizes = np.ones(n, dtype=np.float64)
+    active = np.ones(n, dtype=bool)
+    inf_mask = np.tri(n, n, k=0, dtype=bool)  # lower triangle + diagonal masked to +inf
+
+    n_active = n
+    while n_active > 1:
+        denom = sizes[:, None] * sizes[None, :]
+        avg_mat = sum_mat / np.maximum(denom, 1.0)
+        inactive_2d = (~active[:, None]) | (~active[None, :]) | inf_mask
+        avg_mat[inactive_2d] = np.inf
+
+        flat_idx = int(np.argmin(avg_mat))
+        a, b = divmod(flat_idx, n)
+        best_d = float(avg_mat[a, b])
+        if not math.isfinite(best_d) or best_d > threshold:
             break
-        a, b = best_pair
-        clusters[a] = clusters[a] + clusters[b]
-        clusters.pop(b)
-    return clusters
+
+        # Merge cluster b into cluster a (a < b guaranteed by inf_mask)
+        assert clusters[a] is not None and clusters[b] is not None
+        clusters[a].extend(clusters[b])
+        clusters[b] = None
+        sum_mat[a, :] += sum_mat[b, :]
+        sum_mat[:, a] = sum_mat[a, :]
+        sizes[a] += sizes[b]
+        active[b] = False
+        n_active -= 1
+
+    return [c for c in clusters if c is not None]
 
 
 def infer_rigid_components(top_cif: Path, onto: Dict[str, Any]) -> Tuple[List[List[str]], str, float]:

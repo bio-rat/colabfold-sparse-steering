@@ -980,10 +980,13 @@ def audit_t0_biophysics(
         return {
             "has_conflict": False,
             "conflicts": [],
+            "advisories": [],
             "n_contact_pairs": 0,
             "framework_contact_frac": 0.0,
             "tm_contact_frac": 0.0,
             "precursor_contact_frac": 0.0,
+            "signal_contact_frac": 0.0,
+            "propeptide_contact_frac": 0.0,
         }
 
     ch_res_to_toks: Dict[Tuple[str, int], List[int]] = {}
@@ -991,6 +994,8 @@ def audit_t0_biophysics(
         ch_res_to_toks.setdefault((c, int(r)), []).append(idx)
     fw_toks: Set[int] = set()
     tm_toks: Set[int] = set()
+    sig_toks: Set[int] = set()
+    pro_toks: Set[int] = set()
     prec_toks: Set[int] = set()
 
     for cid, feat in (chain_features or {}).items():
@@ -1010,19 +1015,28 @@ def audit_t0_biophysics(
         if isinstance(feat.get("tm"), dict):
             sig_list.extend(feat["tm"].get("signal_peptide", []) or [])
         pro_list = list(feat.get("propeptide", []) or [])
+        for r in sig_list:
+            sig_toks.update(ch_res_to_toks.get((cid, int(r)), ()))
+        for r in pro_list:
+            pro_toks.update(ch_res_to_toks.get((cid, int(r)), ()))
         for r in sig_list + pro_list:
             prec_toks.update(ch_res_to_toks.get((cid, int(r)), ()))
 
     n_pairs = len(pairs)
     n_fw = sum(1 for i, j in pairs if i in fw_toks or j in fw_toks)
     n_tm = sum(1 for i, j in pairs if i in tm_toks or j in tm_toks)
+    n_sig = sum(1 for i, j in pairs if i in sig_toks or j in sig_toks)
+    n_pro = sum(1 for i, j in pairs if i in pro_toks or j in pro_toks)
     n_prec = sum(1 for i, j in pairs if i in prec_toks or j in prec_toks)
 
     fw_frac = n_fw / float(n_pairs)
     tm_frac = n_tm / float(n_pairs)
+    sig_frac = n_sig / float(n_pairs)
+    pro_frac = n_pro / float(n_pairs)
     prec_frac = n_prec / float(n_pairs)
 
     conflicts: List[str] = []
+    advisories: List[str] = []
     if fw_frac > 0.25:
         conflicts.append(
             f"FRAMEWORK_CONTACT: {fw_frac:.1%} of T0 interface contacts touch Ig framework (>25%)"
@@ -1031,18 +1045,26 @@ def audit_t0_biophysics(
         conflicts.append(
             f"TM_CORE_CONTACT: {tm_frac:.1%} of T0 interface contacts touch transmembrane core (>15%)"
         )
-    if prec_frac > 0.10:
+    if sig_frac > 0.10:
         conflicts.append(
-            f"PRECURSOR_CONTACT: {prec_frac:.1%} of T0 interface contacts touch signal/propeptide (>10%)"
+            f"PRECURSOR_CONTACT: {sig_frac:.1%} of T0 interface contacts touch cleaved signal peptide (>10%)"
+        )
+    if pro_frac > 0.10:
+        advisories.append(
+            f"PROPEPTIDE_ADVISORY: {pro_frac:.1%} of T0 interface contacts touch putative propeptide (>10%); "
+            f"verify whether binder targets pro-form before excluding (non-permanent)"
         )
 
     return {
         "has_conflict": bool(conflicts),
         "conflicts": conflicts,
+        "advisories": advisories,
         "n_contact_pairs": n_pairs,
         "framework_contact_frac": round(fw_frac, 4),
         "tm_contact_frac": round(tm_frac, 4),
         "precursor_contact_frac": round(prec_frac, 4),
+        "signal_contact_frac": round(sig_frac, 4),
+        "propeptide_contact_frac": round(pro_frac, 4),
     }
 
 
@@ -1446,21 +1468,23 @@ def _build_suggestions(
     pca_patches: Dict[str, Dict[str, List[int]]],
     msa_info: Dict[str, Any],
     has_t0: bool,
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Synthesize general SteerSpec-ready permanent exclusions and hypothesis branches."""
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Synthesize general SteerSpec-ready permanent exclusions, soft advisories, and hypothesis branches."""
     exclusions: List[Dict[str, Any]] = []
+    advisory_exclusions: List[Dict[str, Any]] = []
     hypotheses: List[Dict[str, Any]] = []
 
     focal_chains = list(onto.get("focal_chains", []))
     partner_chains = list(onto.get("partner_chains", []))
     ab_chains = list(onto.get("ab_chains", []))
 
-    # 1. Permanent biophysical exclusions
+    # 1. Permanent biophysical exclusions (hard violations only: Ig framework, TM core, cleaved signal peptide)
     if ab_chains:
         exclusions.append({
             "select": f"framework({', '.join(ab_chains)})",
             "weight": -10.0,
             "sustained": True,
+            "permanent": True,
             "reason": "Exclude Ig V-domain framework from antigen contacts",
         })
 
@@ -1472,6 +1496,7 @@ def _build_suggestions(
                 "select": sel,
                 "weight": -10.0,
                 "sustained": True,
+                "permanent": True,
                 "reason": f"Exclude trimmed transmembrane core of chain {cid} (rims left open)",
             })
         sig = feat.get("signal_peptide") or []
@@ -1480,22 +1505,28 @@ def _build_suggestions(
                 "select": f"{cid}:{sig[0]}-{sig[-1]}",
                 "weight": -10.0,
                 "sustained": True,
-                "reason": f"Exclude N-terminal signal peptide of chain {cid}",
+                "permanent": True,
+                "reason": f"Exclude cleaved N-terminal signal peptide of chain {cid}",
             })
         pro = feat.get("propeptide") or []
         if pro:
-            exclusions.append({
+            advisory_exclusions.append({
                 "select": f"{cid}:{pro[0]}-{pro[-1]}",
-                "weight": -10.0,
-                "sustained": True,
-                "reason": f"Exclude zymogen pro-peptide of chain {cid}",
+                "weight": -8.0,
+                "sustained": False,
+                "permanent": False,
+                "reason": (
+                    f"Putative pro-peptide of chain {cid} (soft per-round advisory only; "
+                    f"antibodies/binders may legitimately recognize pro-form epitopes)"
+                ),
             })
         if has_t0 and feat.get("has_low_plddt_tails"):
-            exclusions.append({
+            advisory_exclusions.append({
                 "select": f"low_plddt_tails({cid}, lt=55)",
                 "weight": -8.0,
-                "sustained": True,
-                "reason": f"Exclude disordered low-pLDDT termini of chain {cid}",
+                "sustained": False,
+                "permanent": False,
+                "reason": f"Disordered low-pLDDT termini of chain {cid} (per-round advisory; do not permanently pin)",
             })
 
     # 2. Category-driven concrete SteerSpec hypothesis branches
@@ -1520,6 +1551,18 @@ def _build_suggestions(
                 if len(hypotheses) >= 6:
                     break
     elif category == "small_molecule_ligand":
+        if has_t0:
+            subsite_hyp: Dict[str, Any] = {
+                "id": "hyp_subsite_shift_core4a",
+                "exclude": [{"select": 'pocket_of("t0_m1", radius=4.0, core_only=True)', "weight": -8.0, "permanent": False}],
+                "rationale": (
+                    "Core-only 4.0 A inner pocket floor exclusion leaving peripheral subsite rim loops "
+                    "(rel_sasa >= 0.35) open for subsite/orientation shift within the same pocket"
+                ),
+            }
+            if pockets:
+                subsite_hyp["attract"] = [{"between": ["focal", pockets[0]["select"]], "weight": 2.4}]
+            hypotheses.append(subsite_hyp)
         for p in pockets[:3]:
             hypotheses.append({
                 "id": f"hyp_{p['id']}",
@@ -1576,7 +1619,7 @@ def _build_suggestions(
                         "rationale": f"PCA surface hemisphere {hem} on chain {first_ch} for symmetric/orphan scan",
                     })
 
-    return exclusions, hypotheses
+    return exclusions, advisory_exclusions, hypotheses
 
 
 def probe_biology(
@@ -1777,7 +1820,7 @@ def probe_biology(
             is_conf=(category == "conformation"),
         )
 
-    suggested_exclusions, suggested_hypotheses = _build_suggestions(
+    suggested_exclusions, suggested_advisory_exclusions, suggested_hypotheses = _build_suggestions(
         category=category,
         onto=onto,
         chain_features=chain_features,
@@ -1800,6 +1843,7 @@ def probe_biology(
         "t0_contact_audit": t0_contact_audit,
         "regime_analysis": regime_analysis,
         "suggested_permanent_exclusions": suggested_exclusions,
+        "suggested_advisory_exclusions": suggested_advisory_exclusions,
         "suggested_hypotheses": suggested_hypotheses,
         "online_annotations": online_annotations,
     }

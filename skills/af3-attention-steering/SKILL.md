@@ -65,9 +65,12 @@ and `next_actions` in `steer_diagnostics.json`:
 
 #### A. Pin Permanent Physical Exclusions & Branch Competing Hypotheses
 List mutually exclusive biological hypotheses under `hypotheses: [H1, H2, ...]`.
-Exclusions using `framework(...)`, `tm_belt(...)`, `signal_peptide(...)`, or
-`propeptide(...)` default to `permanent: true` and persist automatically into
-Stage-2 `refine`, `self_refine`, and `adjudicate` (`pinned_excl.fp16`):
+Hard biophysical violations — `framework(...)`, `tm_belt(...)`, and cleaved
+`signal_peptide(...)` — default to `permanent: true` and persist automatically
+into Stage-2 `refine`, `self_refine`, and `adjudicate` (`pinned_excl.fp16`).
+Putative `propeptide(...)` and `low_plddt_tails(...)` are **soft per-round
+advisories** (`permanent: false` by default, since binders/antibodies may
+legitimately recognize pro-form epitopes or flexible termini):
 
 ```yaml
 round_tag: r1_bio_branch
@@ -75,7 +78,7 @@ provenance: "Sequence motifs, conserved surface patches, and pre-existing functi
 exclude:
   - {select: 'pocket_of("t0_m1", radius=10.0)', weight: -10.0}
   - {select: 'signal_peptide("A")'}
-  - {select: 'propeptide("A")'}
+  - {select: 'propeptide("A")', permanent: false}
 hypotheses:
   - id: H1_cofactor_cleft
     attract: [{between: ["focal", 'cofactor_shell("ZN", radius=8.0)'], peak: 2.8}]
@@ -98,13 +101,17 @@ python3 code/steer_af3.py steer-hypotheses --out run_dir --spec r1.yaml
   `ABORT_NOISE` or `SNAPBACK`, and every clash-free novel scout is registered as
   `scout_<id>` in `basin_cifs`.
 
-#### B. Map Basins & Probe Knob Sensitivity
+#### B. Map Basins, Perturbation Escape & Probe Knob Sensitivity
 ```bash
-# Scoped basin peeling with permanent exclusions pinned:
+# Scoped basin peeling (`--exclude` is non-permanent by default unless framework/tm_belt/signal_peptide or --permanent-exclude):
 python3 code/steer_af3.py scan-basins --out run_dir --rounds 3 --exclude 'tm_belt("A")'
 
-# Orphan-MSA / homomer PCA octant surface scan (symmetric C2 + antiparallel):
-python3 code/steer_af3.py scan-basins --out run_dir --rounds 4 --surface-scan pca_octants
+# Orphan-MSA / homomer PCA octant surface scan (novel shallow-MSA hits auto-validate on FULL MSA!):
+python3 code/steer_af3.py scan-basins --out run_dir --rounds 4 --surface-scan pca_octants --msa-max-seqs 32
+
+# First-class trunk+diffusion perturbation escape (ranks novel basins by PAE-immune 3D pDockQ / pocket_enclosure
+# and automatically promotes top novel basins into unbiased >=18-clean-pass self-refine!):
+python3 code/steer_af3.py escape-scan --out run_dir --dials 0.45,0.75 --rounds 2 --auto-refine-top-k 2
 
 # Fast micro-probe sensitivity scan (auto-validates shallow-MSA winners on FULL MSA):
 python3 code/steer_af3.py scan-knobs --out run_dir --basin scout_H2_conserved_loop \
@@ -115,7 +122,10 @@ python3 code/steer_af3.py scan-knobs --out run_dir --basin scout_H2_conserved_lo
 ```bash
 python3 code/steer_af3.py exclude-region --out run_dir --select 'framework("H","L")' --weight -10.0
 python3 code/steer_af3.py steer-conformation --out run_dir --dial 0.6 --domains A:1-140,A:141-290
-python3 code/steer_af3.py cross-model --out run_dir --probe --import-model boltz2=/path/to/boltz_preds
+# Import orthogonal models (3D pDockQ+ipSAE-ranked across model families) & auto-refine top orthogonal basins:
+python3 code/steer_af3.py cross-model --out run_dir --probe \
+  --import-model boltz2=/path/to/boltz_preds --import-model protenix2=/path/to/ptx_preds \
+  --refine-orthogonal
 ```
 
 ### Step 4 — Read Causal Telemetry (`why.code`) and Iterate
@@ -139,7 +149,7 @@ cross-model consensus):
 
 ```bash
 python3 code/steer_af3.py refine --out run_dir --basins H2_conserved_loop --seeds 61,62,63 --samples 5 \
-  --release-mode auto --hold-passes 6
+  --release-mode auto --hold-passes 6 --dial 0.0
 python3 code/steer_af3.py adjudicate --out run_dir --auto-match-seeds
 ```
 
@@ -156,11 +166,15 @@ python3 code/steer_af3.py adjudicate --out run_dir --auto-match-seeds
    `soluble_loops("A", "extra")` vs. `soluble_loops("A", "intra")` or target
    named loops (`loop("A", "ICL3")`, `loop("A", "ECL2")`).
 3. **`small_molecule_ligand`:** Protect physiological cofactors (`MG`, `ZN`,
-   `HEM`, `ATP`) automatically. For active-site rescue, attract cleft-floor
-   selectors (`cofactor_shell`, `pocket_patches`, `motif`, which use relaxed
-   cleft-floor SASA weighting on ligands) while excluding `signal_peptide` /
-   `propeptide`. For allosteric escape ("orthostery burnout"), exclude
-   `pocket_of("t0_m1", radius=10.0)` with `sustained: true` if recaptured.
+   `HEM`, `ATP`) automatically. Use **two-tier pocket exclusion**: for subsite
+   or pose-flip rescue within the same pocket, exclude only the inner contact
+   floor via `pocket_of("t0_m1", radius=4.0, core_only=True)` (leaving solvent-
+   exposed peripheral subsite rim loops `rel_sasa >= 0.35` open!) while
+   attracting cleft-floor selectors (`cofactor_shell`, `pocket_patches`, `motif`).
+   For distant allosteric escape ("orthostery burnout"), use `escape-scan` or
+   `pocket_of("t0_m1", radius=10.0)` (`sustained: true` if recaptured). `B5`
+   adjudication automatically preserves a `T0`/subsite-adjacent slot whenever
+   distant escapes fill slots `#1–#4`.
 4. **`protein_nucleic_acid`:** Nucleic acid chains (`rna`/`dna`) are strictly
    assigned as `focal` against all protein subunits (`partner`), never merged
    with a protein subunit. Attract basic/RRM/motif patches while excluding
@@ -193,14 +207,14 @@ python3 code/steer_af3.py adjudicate --out run_dir --auto-match-seeds
    recycles.
 4. **`<35%` exposed-surface circuit breaker:** Cumulative exclusions are guarded
    at `<= 35%` of exposed partner surface.
-5. **Biophysical vetting, tiered PB-lite & multi-seed EVT:** Single-seed steered
-   basins must beat `T0 + delta_EVT`; multi-seed verified clusters (`>= 3`
-   independent clean trunks, `excl_violation <= 0.15`) attenuate EVT, while
-   permanent exclusion violations (`excl_violation > 0.20`) and gross PB-lite
-   clashes (backbone/NA-core `< 2.0 Å`, heavy `< 1.2 Å`, non-polar/carbon
-   `< 1.5 Å`, `C–C < 1.60 Å`, aromatic/covalent `"RING_PENETRATION"`, `>= 3`
-   contacts `< 1.5 Å`, chain breaks, or clashing/exploded ligand -> `-0.25`,
-   `pb_lite_valid=False`) are deterministically demoted in `adjudicate` (minor
-   1–2 strictly non-backbone polar `N/O/S` pinches in `1.20–1.50 Å` receive a
-   gentle `-0.03` penalty and `"MINOR_POLAR_PINCH_RESAMPLE"` flag; per-CIF
-   physics scores persist in versioned `physics_cache.json`).
+5. **Biophysical vetting, snapback-immune `T0` clustering, biased-scout demotion
+   & strict multi-basin `B5`:** Failed steering trunks that snap back into `T0`'s
+   cluster are excluded from inflating `T0`'s cluster size or trunk count;
+   unrefined active-bias scouts (`arm_tag="scout"`) incur `-0.20`
+   (`"DEMOTED_BIASED_SCOUT"`) and cannot outrank clash-free clean-tail models;
+   `B5` enforces strict `>= r_macro` cluster + distinct partner-surface patch
+   diversity (`< 0.25` partner Jaccard priority) with `T0`/subsite-edge slot `#5`
+   protection; and permanent exclusion violations (`excl_violation > 0.20`) plus
+   gross PB-lite clashes (`-0.25`, `pb_lite_valid=False`) vs. minor non-backbone
+   polar pinches (`-0.03`, `"MINOR_POLAR_PINCH_RESAMPLE"`) are deterministically
+   adjudicated using cached `physics_cache.json`.

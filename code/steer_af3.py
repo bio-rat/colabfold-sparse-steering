@@ -837,6 +837,7 @@ SUBCOMMANDS = (
     "search-lit",
     "expand-t0",
     "scan-basins",
+    "escape-scan",
     "scan-knobs",
     "steer-hypotheses",
     "exclude-region",
@@ -945,6 +946,12 @@ def _run_subcommand(argv: List[str]) -> None:
         default=[],
         help="Optional warmup-only exclusion selector expression (auto-zeroed in >=12 clean tail; repeatable)",
     )
+    p_ref.add_argument(
+        "--dial",
+        type=float,
+        default=0.0,
+        help="Optional warmup-only perturbation dial in [0, 1] (active only on passes 0:hold_passes; clean tail untouched)",
+    )
 
     # 5. rank
     p_rank = sub.add_parser("rank", help="Run universal ranker and write clusters.json + steer_summary.json")
@@ -978,13 +985,29 @@ def _run_subcommand(argv: List[str]) -> None:
     p_exp.add_argument("--recycles", type=int, default=0, help="Trunk recycles (0 = model default)")
 
     # 9. scan-basins
-    p_sb = sub.add_parser("scan-basins", help="Active basin & gravity-well scan (scoped peeling or PCA octants)")
+    p_sb = sub.add_parser("scan-basins", help="Active basin & gravity-well scan (scoped peeling, PCA octants, or --dial escape)")
     p_sb.add_argument("--out", required=True, help="Initialized session directory")
     p_sb.add_argument("--rounds", type=int, default=3, help="Number of scan rounds (default: 3)")
-    p_sb.add_argument("--exclude", action="append", default=[], help="Exclusion selector expression (repeatable)")
+    p_sb.add_argument("--exclude", action="append", default=[], help="Exclusion selector expression (non-permanent by default unless framework/tm_belt/signal_peptide or --permanent-exclude)")
+    p_sb.add_argument("--permanent-exclude", action="store_true", help="Pin --exclude selectors permanently into session pinned_excl.fp16")
     p_sb.add_argument("--surface-scan", default="none", choices=("none", "pca_octants"), help="Surface scan mode")
-    p_sb.add_argument("--msa-max-seqs", type=int, default=0, help="Optional shallow MSA cap (0 = full MSA)")
-    p_sb.add_argument("--hold-passes", type=int, default=4, help="Warmup hold passes for PCA scouts (default: 4)")
+    p_sb.add_argument("--msa-max-seqs", type=int, default=0, help="Optional shallow MSA cap (0 = full MSA; novel shallow basins auto-validate on full MSA)")
+    p_sb.add_argument("--no-auto-full-msa", action="store_true", help="Skip automatic full-MSA re-validation of novel shallow-MSA discoveries")
+    p_sb.add_argument("--hold-passes", type=int, default=4, help="Warmup hold passes for PCA / escape refine (default: 4)")
+    p_sb.add_argument("--dial", type=float, default=0.0, help="Optional perturbation escape dial in [0, 1] (auto-promotes top 3D pDockQ/enclosure novel basins to unbiased self_refine)")
+
+    # 9b. escape-scan
+    p_es = sub.add_parser("escape-scan", help="First-class trunk+diffusion perturbation escape scan + 3D pDockQ/enclosure -> unbiased self-refine")
+    p_es.add_argument("--out", required=True, help="Initialized session directory")
+    p_es.add_argument("--dials", default="0.45,0.75", help="Comma-separated perturbation dials (default: 0.45,0.75)")
+    p_es.add_argument("--rounds", type=int, default=2, help="Iterative contact-masked escape rounds (default: 2)")
+    p_es.add_argument("--samples", type=int, default=5, help="Diffusion samples per escape arm (default: 5)")
+    p_es.add_argument("--exclude", action="append", default=[], help="Optional non-permanent exclusion selector expression (repeatable)")
+    p_es.add_argument("--auto-refine-top-k", type=int, default=2, help="Auto-promote top-k novel 3D pDockQ/enclosure basins to unbiased self-refine (default: 2)")
+    p_es.add_argument("--refine-seeds", default="61,62", help="Seeds for automatic unbiased self-refine (default: 61,62)")
+    p_es.add_argument("--refine-samples", type=int, default=5, help="Samples per seed during automatic unbiased self-refine (default: 5)")
+    p_es.add_argument("--hold-passes", type=int, default=6, help="Warmup hold passes during automatic unbiased self-refine (default: 6)")
+    p_es.add_argument("--msa-max-seqs", type=int, default=0, help="Optional shallow MSA cap during escape arms (0 = full MSA)")
 
     # 10. scan-knobs
     p_sk = sub.add_parser("scan-knobs", help="Fast micro-probe sensitivity scan across MSA/release/dial/peak knobs")
@@ -1038,6 +1061,9 @@ def _run_subcommand(argv: List[str]) -> None:
     p_xm.add_argument("--out", default="", help="Initialized session directory (required unless --probe only)")
     p_xm.add_argument("--probe", action="store_true", help="Probe locally installed AF3-tier models/bundles")
     p_xm.add_argument("--import-model", action="append", default=[], help="Import external predictions as <model_name>=<path> (repeatable)")
+    p_xm.add_argument("--refine-orthogonal", action="store_true", help="Automatically self-refine top orthogonal external-model macro-basins on primary engine")
+    p_xm.add_argument("--refine-top-k", type=int, default=3, help="Max orthogonal basins to self-refine with --refine-orthogonal (default: 3)")
+    p_xm.add_argument("--refine-seeds", default="61,62", help="Seeds for --refine-orthogonal (default: 61,62)")
     p_xm.add_argument("--binary", default="", help="Optional engine binary hint for --probe")
     p_xm.add_argument("--bundle-root", default="", help="Optional bundle cache directory hint for --probe")
 
@@ -1151,7 +1177,15 @@ def _run_subcommand(argv: List[str]) -> None:
                 imported.append(sess.import_cross_model(mname.strip(), mpath.strip()))
             if imported:
                 out_payload["imported"] = imported
-            out_payload["consensus"] = sess.cross_model_consensus()
+            if args.refine_orthogonal:
+                ref_orth = sess.refine_orthogonal_models(
+                    top_k=args.refine_top_k,
+                    seeds=parse_seeds(args.refine_seeds),
+                )
+                out_payload["refined_orthogonal_basins"] = ref_orth["refined_orthogonal_basins"]
+                out_payload["consensus"] = ref_orth["consensus"]
+            else:
+                out_payload["consensus"] = sess.cross_model_consensus()
         elif not args.probe:
             ap.error("cross-model requires --probe and/or --out")
         print(json.dumps(out_payload, indent=2))
@@ -1244,6 +1278,7 @@ def _run_subcommand(argv: List[str]) -> None:
             release_mode=args.release_mode,
             hold_passes=args.hold_passes,
             exclude=args.exclude or None,
+            dial=args.dial,
         )
         print(json.dumps(diag, indent=2))
     elif args.cmd == "rank":
@@ -1270,6 +1305,23 @@ def _run_subcommand(argv: List[str]) -> None:
             surface_scan=args.surface_scan,
             msa_max_seqs=(args.msa_max_seqs if args.msa_max_seqs > 0 else None),
             hold_passes=args.hold_passes,
+            dial=args.dial,
+            permanent_exclude=args.permanent_exclude,
+            auto_full_msa_validate=(not args.no_auto_full_msa),
+        )
+        print(json.dumps(res, indent=2))
+    elif args.cmd == "escape-scan":
+        dials = [float(x) for x in _parse_csv_list(args.dials)] or [0.45, 0.75]
+        res = sess.escape_scan(
+            dials=dials,
+            rounds=args.rounds,
+            samples=args.samples,
+            exclude=args.exclude or None,
+            auto_refine_top_k=args.auto_refine_top_k,
+            refine_seeds=parse_seeds(args.refine_seeds),
+            refine_samples=args.refine_samples,
+            hold_passes=args.hold_passes,
+            msa_max_seqs=(args.msa_max_seqs if args.msa_max_seqs > 0 else None),
         )
         print(json.dumps(res, indent=2))
     elif args.cmd == "scan-knobs":
@@ -1327,9 +1379,18 @@ def _run_subcommand(argv: List[str]) -> None:
         }, indent=2))
 
 
-def main() -> None:
-    if len(sys.argv) > 1 and sys.argv[1] in SUBCOMMANDS:
-        _run_subcommand(sys.argv[1:])
+def main(argv: Optional[List[str]] = None) -> None:
+    eff_argv = list(argv) if argv is not None else sys.argv[1:]
+    if eff_argv and eff_argv[0] in SUBCOMMANDS:
+        _run_subcommand(eff_argv)
+        return
+    if argv is not None:
+        old_argv = sys.argv
+        try:
+            sys.argv = ["steer_af3.py"] + eff_argv
+            _legacy_main()
+        finally:
+            sys.argv = old_argv
         return
     _legacy_main()
 

@@ -11,12 +11,12 @@ focal chains are isolated separately).
 
 | Selector | What It Resolves | Default Persistence | Typical Primitive |
 | :--- | :--- | :---: | :--- |
-| `pocket_of("t0_m1", radius=5.0\|10.0)` | Partner residues within `radius` Å of focal heavy atoms in `t0_m1` (or any basin ID) | per-round | `exclude` |
+| `pocket_of("t0_m1", radius=4.0\|5.0\|10.0, core_only=False)` | Partner residues within `radius` Å of focal heavy atoms (`core_only=True` restricts to `<= 4.0 Å` inner pocket floor & `rel_sasa < 0.35`, leaving peripheral subsite rim loops open) | per-round | `exclude` |
 | `cdr("H", "L")` / `framework("H", "L")` | Sequence-only IMGT/Chothia CDR1/2/3 vs. non-CDR Ig framework | `framework`: **permanent** | `attract` / `exclude` |
 | `tm_belt("A", core_only=True)` | Kyte–Doolittle hydrophobic TM core (trims 3 rim residues per helix end by default so loop entrances stay open) | **permanent** | `exclude` |
 | `loop("A", "ICL3")` / `soluble_loops("A", "extra"\|"intra")` | Individual named loops (`N_term`, `ECL1..k`, `ICL1..k`, `C_term`) or all loops on one membrane face | per-round | `attract` |
 | `signal_peptide("A")` | N-terminal hydrophobic cleaved signal peptide (`residues 1..30`) | **permanent** | `exclude` |
-| `propeptide("A")` | N-terminal cleaved zymogen pro-peptide (protease catalytic motif + secretory signal/furin site + `T0` pLDDT `<70` or UniProt `Propeptide`; never pins folded globular domains) | **permanent** | `exclude` |
+| `propeptide("A")` | N-terminal putative zymogen pro-peptide (soft advisory `PROPEPTIDE_ADVISORY` in `probe-bio`; per-round by default so pro-form epitopes are never accidentally pinned permanently; pass `permanent: true` only when confirmed cleaved) | per-round | `exclude` |
 | `low_plddt_tails("A", lt=55)` | Terminal contiguous disordered tails with `T0` `pLDDT < lt` | per-round | `exclude` |
 | `cofactor_shell("ZN", radius=8.0)` | Partner residues within `radius` Å of a cofactor chain/CCD (`ZN`, `MG`, `HEM`, `ATP`) in `T0` (cleft-floor SASA on ligands) | per-round | `attract` / `exclude` |
 | `pocket_patches("A", top_k=2)` | Top-`k` concave surface pockets ranked by heavy-atom enclosure & accessibility (cleft-floor SASA on ligands) | per-round | `attract` |
@@ -56,13 +56,15 @@ focal chains are isolated separately).
 ### `small_molecule_ligand`
 - **Cofactor protection:** Ions and physiological cofactors (`ZN`, `MG`, `HEM`,
   `ATP`, etc.) are automatically protected when a non-cofactor ligand is present.
-- **Active-site rescue:** Exclude `signal_peptide("A")` / `propeptide("A")` /
-  `pocket_of("t0_m1", radius=5.0)` and attract `cofactor_shell`, `pocket_patches`,
-  or catalytic `motif` (all three use relaxed cleft-floor SASA weighting when a
-  small-molecule ligand is steered).
-- **Allosteric escape ("orthostery burnout"):** Exclude
-  `pocket_of("t0_m1", radius=10.0)` with `sustained: true` if `SNAPBACK` reports
-  `RECAPTURED_BY_MASKED_TRAP`.
+- **Two-tier pocket escape (subsite shift vs. distant allostery):**
+  1. *Subsite / pose-flip rescue within the active cleft:* Exclude only the inner
+     contact floor via `pocket_of("t0_m1", radius=4.0, core_only=True)` so
+     solvent-exposed peripheral subsite rim loops (`rel_sasa >= 0.35`) remain
+     open, while attracting `cofactor_shell`, `pocket_patches`, or `motif`.
+  2. *Distant allosteric / cryptic escape ("orthostery burnout"):* Run
+     `escape-scan --dials 0.45,0.75` (auto-promoting high-`pocket_enclosure`
+     novel cavities into unbiased `self_refine`) or exclude
+     `pocket_of("t0_m1", radius=10.0)` (`sustained: true` if recaptured).
 
 ### `protein_nucleic_acid`
 - **Canonical cut:** When both nucleic acid (`rna`/`dna`) and protein polymers

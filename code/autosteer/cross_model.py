@@ -500,6 +500,21 @@ def _rec_sort_key(r: Dict[str, Any]) -> Tuple[float, float, float]:
     )
 
 
+def _orthogonal_geom_score(r: Dict[str, Any], is_conf: bool = False) -> float:
+    """3D-geometry + PAE-aware score for ranking orthogonal external-model seed hypotheses.
+
+    Prevents an external model with inflated raw ipTM (`conf_score`) on a non-physical
+    surface from shadowing another orthogonal model family with superior 3D interface
+    packing (`pDockQ` / `pDockQ2`) and `ipSAE`.
+    """
+    conf_c = float(np.clip(float(r.get("conf_score", r.get("s_focal", 0.0)) or 0.0), 0.0, 1.0))
+    if is_conf:
+        return conf_c
+    pdq = max(float(r.get("pdockq", 0.0) or 0.0), float(r.get("pdockq2", 0.0) or 0.0))
+    ips = float(r.get("ipsae", 0.0) or 0.0)
+    return 0.40 * pdq + 0.35 * ips + 0.25 * conf_c
+
+
 def cross_model_consensus(
     records_by_model: Dict[str, Sequence[Dict[str, Any]]],
     onto: Dict[str, Any],
@@ -678,19 +693,26 @@ def cross_model_consensus(
         alt_members = [i for i in members if pooled[i]["_xmod_name"] != primary_model]
         has_primary_ref = any(i in primary_ref_indices for i in members)
         if alt_members and primary_ref_indices and not has_primary_ref:
-            best_alt_i = max(alt_members, key=lambda i: _rec_sort_key(pooled[i]))
+            best_alt_i = max(
+                alt_members,
+                key=lambda i: (_orthogonal_geom_score(pooled[i], is_conf=is_conf), _rec_sort_key(pooled[i])),
+            )
             min_d_prim = min(float(dist[best_alt_i, pi]) for pi in primary_ref_indices)
             if min_d_prim >= r_macro:
                 alt_rec = pooled[best_alt_i]
+                orth_sc = _orthogonal_geom_score(alt_rec, is_conf=is_conf)
                 orthogonal_raw.append({
                     "model_source": alt_rec["_xmod_name"],
+                    "family": alt_rec["_xmod_family"],
                     "seed_cif": alt_rec["cif"],
                     "peak": 3.0,
                     "rmsd_to_primary": round(min_d_prim, 3),
                     "n_models_agree": int(n_agree),
                     "supporting_models": list(models),
+                    "orthogonal_score": round(float(orth_sc), 5),
                     "ipsae": round(float(alt_rec.get("ipsae", 0.0)), 5),
                     "pdockq": round(float(alt_rec.get("pdockq", 0.0)), 5),
+                    "pdockq2": round(float(alt_rec.get("pdockq2", 0.0)), 5),
                     "conf_score": round(float(alt_rec.get("conf_score", 0.0)), 5),
                 })
 
@@ -703,11 +725,33 @@ def cross_model_consensus(
         reverse=True,
     )
     orthogonal_raw.sort(
-        key=lambda h: (h["n_models_agree"], h["conf_score"], h["ipsae"], h["pdockq"]),
+        key=lambda h: (h["n_models_agree"], h["orthogonal_score"], h["pdockq"], h["ipsae"], h["conf_score"]),
         reverse=True,
     )
+    # Guarantee multi-model-agreed orthogonal basins first, then top-1 distinct basin per external
+    # model family (so one high-ipTM model never shadows an orthogonal family's top physical face),
+    # followed by remaining distinct macro-basins sorted by orthogonal_score.
+    ordered_orth: List[Dict[str, Any]] = []
+    seen_seeds: Set[str] = set()
+    seen_fams: Set[str] = set()
+    for h in orthogonal_raw:
+        if h["n_models_agree"] >= 2 and h["seed_cif"] not in seen_seeds:
+            ordered_orth.append(h)
+            seen_seeds.add(h["seed_cif"])
+            seen_fams.add(str(h.get("family", h["model_source"])))
+    for h in orthogonal_raw:
+        fam_k = str(h.get("family", h["model_source"]))
+        if h["seed_cif"] not in seen_seeds and fam_k not in seen_fams:
+            ordered_orth.append(h)
+            seen_seeds.add(h["seed_cif"])
+            seen_fams.add(fam_k)
+    for h in orthogonal_raw:
+        if h["seed_cif"] not in seen_seeds:
+            ordered_orth.append(h)
+            seen_seeds.add(h["seed_cif"])
+
     orthogonal_hypotheses: List[Dict[str, Any]] = []
-    for k, h in enumerate(orthogonal_raw, start=1):
+    for k, h in enumerate(ordered_orth, start=1):
         entry = {"id": f"xmod_{h['model_source']}_b{k}"}
         entry.update(h)
         orthogonal_hypotheses.append(entry)

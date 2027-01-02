@@ -31,6 +31,7 @@ from .geometry import (
     contact_jaccard,
     extract_exact2d_pairs,
     focal_rmsd_between,
+    pairwise_focal_rmsd_matrix,
     parse_cif_atoms,
 )
 
@@ -452,11 +453,7 @@ class UniversalRanker:
         if dist_matrix is not None and dist_matrix.shape == (n, n):
             dist = np.asarray(dist_matrix, dtype=np.float64)
         else:
-            dist = np.zeros((n, n), dtype=np.float64)
-            for i in range(n):
-                for j in range(i + 1, n):
-                    d = focal_rmsd_between(recs[i], recs[j], is_conf=is_conf)
-                    dist[i, j] = dist[j, i] = d
+            dist = pairwise_focal_rmsd_matrix(recs, onto=None, is_conf=is_conf)
 
         clusters = average_linkage_clusters(dist, r_clust)
 
@@ -748,20 +745,51 @@ class UniversalRanker:
 
         # Enrich real CIF records with physics_metrics / pinned_exclude_pairs when available
         phys_fn = None
+        batch_phys_fn = None
         cur_pin_sig = "none"
         pin_set = set(pinned_exclude_pairs) if pinned_exclude_pairs else None
         try:
             from .physics_metrics import (  # type: ignore
                 physics_cache_signatures,
+                score_interface_physics_batch_cached,
                 score_interface_physics_cached,
             )
 
             phys_fn = score_interface_physics_cached
+            batch_phys_fn = score_interface_physics_batch_cached
             _, cur_pin_sig = physics_cache_signatures(
                 onto, pin_set, chain_comp=chain_comp, n_tokens=len(tok_chains or ())
             )
         except Exception:
             phys_fn = None
+            batch_phys_fn = None
+
+        needs_phys_recs: List[Dict[str, Any]] = []
+        for r in recs:
+            cif_p = Path(str(r.get("cif", "")))
+            if cif_p.exists():
+                needs_phys = (
+                    r.get("ipsae") is None
+                    or r.get("_pinned_sig", "none") != cur_pin_sig
+                )
+                if phys_fn is not None and needs_phys:
+                    needs_phys_recs.append(r)
+
+        batch_phys_map: Dict[str, Dict[str, Any]] = {}
+        if batch_phys_fn is not None and len(needs_phys_recs) >= 16:
+            try:
+                batch_phys_map = batch_phys_fn(
+                    [Path(str(r["cif"])) for r in needs_phys_recs],
+                    onto,
+                    chain_comp=chain_comp,
+                    tok_chains=tok_chains,
+                    tok_res=tok_res,
+                    pinned_exclude_pairs=pin_set,
+                    cache=physics_cache,
+                    cache_root=physics_cache_root,
+                )
+            except Exception:
+                batch_phys_map = {}
 
         for r in recs:
             cif_p = Path(str(r.get("cif", "")))
@@ -772,16 +800,18 @@ class UniversalRanker:
                 )
                 if phys_fn is not None and needs_phys:
                     try:
-                        phys = phys_fn(
-                            cif_p,
-                            onto,
-                            chain_comp=chain_comp,
-                            tok_chains=tok_chains,
-                            tok_res=tok_res,
-                            pinned_exclude_pairs=pin_set,
-                            cache=physics_cache,
-                            cache_root=physics_cache_root,
-                        )
+                        phys = batch_phys_map.get(str(cif_p))
+                        if phys is None:
+                            phys = phys_fn(
+                                cif_p,
+                                onto,
+                                chain_comp=chain_comp,
+                                tok_chains=tok_chains,
+                                tok_res=tok_res,
+                                pinned_exclude_pairs=pin_set,
+                                cache=physics_cache,
+                                cache_root=physics_cache_root,
+                            )
                         if isinstance(phys, dict):
                             for k in (
                                 "ipsae", "ipsae_min", "ilis", "lis", "pdockq", "pdockq2",
@@ -825,13 +855,16 @@ class UniversalRanker:
         if dist_matrix is not None and dist_matrix.shape == (n, n):
             dist = np.asarray(dist_matrix, dtype=np.float64)
         else:
-            dist = np.zeros((n, n), dtype=np.float64)
-            for i in range(n):
-                for j in range(i + 1, n):
-                    d = focal_rmsd_between(recs[i], recs[j], is_conf=is_conf)
-                    dist[i, j] = dist[j, i] = d
+            dist = pairwise_focal_rmsd_matrix(recs, onto=onto, is_conf=is_conf)
 
         clusters = average_linkage_clusters(dist, r_clust)
+
+        def _is_unverified_scout(rec: Dict[str, Any]) -> bool:
+            atag = str(rec.get("arm_tag", "") or "").lower()
+            sreas = str(rec.get("stop_reason", "") or "").upper()
+            return atag.startswith("scout") or sreas in ("SCOUT", "ACTIVE_PERTURB_SCOUT")
+
+        t0_indices = [i for i, r in enumerate(recs) if r.get("arm_tag") == "arm0"]
 
         s_adj = np.empty(n, dtype=np.float64)
         c_size = np.ones(n, dtype=np.int32)
@@ -843,23 +876,48 @@ class UniversalRanker:
 
         for cid, members in enumerate(clusters):
             sz = len(members)
-            cb = 0.0015 * math.log1p(sz)
+            t0_members = [mi for mi in members if recs[mi].get("arm_tag") == "arm0"]
+            # Check if this cluster is T0's basin (contains arm0 or sits within r_clust of arm0)
+            is_t0_cluster = bool(t0_members)
+            if not is_t0_cluster and t0_indices:
+                min_d_t0 = float(np.min(dist[np.ix_(members, t0_indices)]))
+                if min_d_t0 < r_clust:
+                    is_t0_cluster = True
+
             all_trunks = {recs[mi]["_trunk_id"] for mi in members}
-            conv_steered_trunks = {
-                recs[mi]["_trunk_id"]
-                for mi in members
-                if recs[mi].get("arm_tag") != "arm0"
-                and bool(recs[mi].get("is_conv", False))
-                and float(recs[mi].get("excl_violation", 0.0) or 0.0) <= 0.15
-                and is_clash_free(recs[mi])
-            }
-            n_verified_trunks = len(conv_steered_trunks)
+            t0_trunks = {recs[mi]["_trunk_id"] for mi in t0_members}
+            snapback_trunks = (all_trunks - t0_trunks) if is_t0_cluster else set()
+
+            # Prevent recaptured snapback trunks from inflating T0's cluster size or trunk count!
+            if is_t0_cluster:
+                eff_sz = len(t0_members) if t0_members else 1
+                eff_trunks_n = len(t0_trunks) if t0_trunks else 1
+                n_verified_trunks = 0
+            else:
+                non_scout_members = [mi for mi in members if not _is_unverified_scout(recs[mi])]
+                eff_sz = len(non_scout_members) if non_scout_members else 1
+                eff_trunks_n = len(
+                    {recs[mi]["_trunk_id"] for mi in non_scout_members}
+                ) or 1
+                conv_steered_trunks = {
+                    recs[mi]["_trunk_id"]
+                    for mi in members
+                    if recs[mi].get("arm_tag") != "arm0"
+                    and not _is_unverified_scout(recs[mi])
+                    and bool(recs[mi].get("is_conv", False))
+                    and float(recs[mi].get("excl_violation", 0.0) or 0.0) <= 0.15
+                    and is_clash_free(recs[mi])
+                }
+                n_verified_trunks = len(conv_steered_trunks)
+
+            # Cap cluster-volume bonus at 15 samples (+0.00416 max) so volume never drowns physics
+            cb = 0.0015 * math.log1p(min(eff_sz, 15))
 
             for mi in members:
                 r = recs[mi]
-                c_size[mi] = sz
+                c_size[mi] = eff_sz
                 c_id_of[mi] = cid
-                c_trunks_of[mi] = len(all_trunks)
+                c_trunks_of[mi] = eff_trunks_n
 
                 excl_v = float(r.get("excl_violation", 0.0) or 0.0)
                 pb_ok = r.get("pb_lite_valid")
@@ -868,30 +926,49 @@ class UniversalRanker:
 
                 score = float(r["_s_rank_base"]) + cb
 
-                # In adjudicate, matched multi-seed clusters (>=3 independent clean trunks) cancel EVT penalty
+                # In adjudicate, matched multi-seed clusters (>=3 independent clean trunks outside T0) cancel EVT penalty
                 if (
-                    delta_evt > 0.0
+                    not is_t0_cluster
+                    and delta_evt > 0.0
                     and n_verified_trunks >= 3
                     and r.get("arm_tag") != "arm0"
+                    and not _is_unverified_scout(r)
                     and bool(r.get("is_conv", False))
                     and excl_v <= 0.15
                 ):
                     score += delta_evt
 
-                # Interface-specific physics blend
+                # Interface-specific physics blend (ipSAE + iLIS + 3D pDockQ2/pDockQ)
                 if not is_conf:
                     if r.get("pae_source") == "full_2d" and r.get("ipsae") is not None:
-                        score += 0.12 * float(r["ipsae"]) + 0.06 * float(r.get("ilis", 0.0) or 0.0)
+                        pdq_v = (
+                            float(r["pdockq2"])
+                            if r.get("pdockq2") is not None
+                            else float(r.get("pdockq", 0.0) or 0.0)
+                        )
+                        score += (
+                            0.14 * float(r["ipsae"])
+                            + 0.07 * float(r.get("ilis", 0.0) or 0.0)
+                            + 0.05 * pdq_v
+                        )
                     elif r.get("pdockq") is not None:
-                        score += 0.08 * float(r["pdockq"])
+                        score += 0.10 * float(r["pdockq"])
 
-                # Deterministic biophysical constraint penalties
+                # Deterministic biophysical constraint penalties & unverified active-bias scout demotion
+                if _is_unverified_scout(r):
+                    score -= 0.20
+                    cur_flags = list(r.get("flags") or [])
+                    if "BIASED_SCOUT_UNVERIFIED" not in cur_flags:
+                        cur_flags.append("BIASED_SCOUT_UNVERIFIED")
+                    r["flags"] = cur_flags
                 if excl_v > 0.20:
                     score -= 0.35 * excl_v
                 if pb_ok is False:
                     score -= 0.25
                 elif bool(r.get("pb_lite_minor_pinch", False)):
                     score -= 0.03
+                elif "HEAVY_CLASH" in (r.get("flags") or ()):
+                    score -= 0.02
 
                 # Cross-model consensus bonus
                 xmb, xmn = cls._extract_cross_model_bonus(r, cross_model_support)
@@ -905,8 +982,11 @@ class UniversalRanker:
             rep = members_sorted[0]
             cluster_objs.append({
                 "cluster_id": cid,
-                "size": sz,
-                "n_trunks": len(all_trunks),
+                "size": eff_sz,
+                "raw_size": sz,
+                "n_trunks": eff_trunks_n,
+                "n_snapback_trunks": len(snapback_trunks),
+                "is_t0_cluster": is_t0_cluster,
                 "n_verified_steered_trunks": n_verified_trunks,
                 "rep_idx": rep,
                 "basin_id": str(recs[rep].get("basin_id") or recs[rep].get("arm_tag") or f"cluster_{cid}"),
@@ -917,11 +997,22 @@ class UniversalRanker:
         cluster_objs.sort(key=lambda c: c["medoid_score"], reverse=True)
 
         all_order = sorted(range(n), key=lambda i: float(s_adj[i]), reverse=True)
+        cf_non_scout = [
+            i for i in all_order
+            if is_clash_free(recs[i]) and not _is_unverified_scout(recs[i])
+        ]
         cf_order = [i for i in all_order if is_clash_free(recs[i])]
-        pool_order = cf_order if cf_order else all_order
+        pool_order = cf_non_scout if cf_non_scout else (cf_order if cf_order else all_order)
 
         cp_cache: Dict[int, Set[Tuple[int, int]]] = {}
+        ptok_cache: Dict[int, Set[int]] = {}
         has_grid = bool(tok_chains and tok_res and chain_comp)
+        focal_chain_set = set((onto or {}).get("focal_chains") or [])
+        focal_tok_set: Set[int] = (
+            {ti for ti, ch in enumerate(tok_chains or ()) if ch in focal_chain_set}
+            if has_grid and focal_chain_set
+            else set()
+        )
 
         def _get_pairs(i: int) -> Set[Tuple[int, int]]:
             if i not in cp_cache:
@@ -936,14 +1027,52 @@ class UniversalRanker:
                     cp_cache[i] = set()
             return cp_cache[i]
 
-        def _is_macro_distinct(i: int, chosen: List[int]) -> bool:
+        def _get_partner_toks(i: int) -> Set[int]:
+            if i not in ptok_cache:
+                prs = _get_pairs(i)
+                if not prs:
+                    ptok_cache[i] = set()
+                elif focal_tok_set:
+                    ptoks: Set[int] = set()
+                    for a, b in prs:
+                        if a in focal_tok_set and b not in focal_tok_set:
+                            ptoks.add(b)
+                        elif b in focal_tok_set and a not in focal_tok_set:
+                            ptoks.add(a)
+                    ptok_cache[i] = ptoks
+                elif chain_comp and tok_chains:
+                    ptok_cache[i] = {
+                        t for pair in prs for t in pair
+                        if t < len(tok_chains) and chain_comp.get(tok_chains[t], 0) == 0
+                    }
+                else:
+                    ptok_cache[i] = set()
+            return ptok_cache[i]
+
+        def _is_strict_macro_distinct(
+            i: int,
+            chosen: List[int],
+            max_partner_jaccard: float = 1.0,
+        ) -> bool:
+            for ci in chosen:
+                if c_id_of[i] == c_id_of[ci]:
+                    return False
+                if dist[i, ci] < r_macro:
+                    return False
+                if max_partner_jaccard < 1.0 and has_grid:
+                    pi = _get_partner_toks(i)
+                    pci = _get_partner_toks(ci)
+                    if pi and pci and contact_jaccard(pi, pci) >= max_partner_jaccard:
+                        return False
+            return True
+
+        def _is_contact_distinct(i: int, chosen: List[int]) -> bool:
             for ci in chosen:
                 d = dist[i, ci]
                 if d >= r_macro:
                     continue
-                if d >= r_fine and has_grid:
-                    if contact_jaccard(_get_pairs(i), _get_pairs(ci)) < 0.55:
-                        continue
+                if d >= r_fine and has_grid and contact_jaccard(_get_pairs(i), _get_pairs(ci)) < 0.55:
+                    continue
                 return False
             return True
 
@@ -955,13 +1084,48 @@ class UniversalRanker:
         chosen_i: List[int] = [m1_i]
         chosen_trunks: Set[str] = {recs[m1_i]["_trunk_id"]}
 
-        # Select macro-distinct B5
+        # Pass 1A: Strict macro-basins (>= r_macro, distinct cluster) across distinct partner patches (<0.25 Jaccard)
+        for max_pj in (0.25, 0.55, 1.0):
+            if len(chosen_i) >= 5:
+                break
+            for i in pool_order:
+                if len(chosen_i) >= 5:
+                    break
+                if i in chosen_i:
+                    continue
+                if _is_strict_macro_distinct(i, chosen_i, max_partner_jaccard=max_pj):
+                    chosen_i.append(i)
+                    chosen_trunks.add(recs[i]["_trunk_id"])
+
+        # Subsite / T0-proximity diversity safeguard: if slots #1..#4+ are ALL distant escapes
+        # (> max(3.5*r_macro, 12 A) from T0), reserve slot #5 for the best valid T0/subsite-edge macro-basin
+        if t0_indices and len(chosen_i) >= 4 and not is_conf:
+            t0_cf_pool = [ti for ti in t0_indices if is_clash_free(recs[ti])]
+            t0_ref = max(t0_cf_pool if t0_cf_pool else t0_indices, key=lambda ti: float(s_adj[ti]))
+            far_horizon = max(3.5 * r_macro, 12.0)
+            subsite_horizon = max(3.0 * r_macro, 10.0)
+            if all(dist[ci, t0_ref] > far_horizon for ci in chosen_i[:4]) and (
+                len(chosen_i) < 5 or dist[chosen_i[4], t0_ref] > far_horizon
+            ):
+                for sub_i in pool_order:
+                    if sub_i in chosen_i[:4]:
+                        continue
+                    if dist[sub_i, t0_ref] <= subsite_horizon:
+                        sub_excl = float(recs[sub_i].get("excl_violation", 0.0) or 0.0)
+                        sub_pb = recs[sub_i].get("pb_lite_valid")
+                        if sub_excl <= 0.20 and sub_pb is not False and _is_strict_macro_distinct(sub_i, chosen_i[:4]):
+                            if len(chosen_i) >= 5:
+                                chosen_i[4] = sub_i
+                            else:
+                                chosen_i.append(sub_i)
+                            chosen_trunks.add(recs[sub_i]["_trunk_id"])
+                            break
+
+        # Pass 2: Contact-distinct / fine-distinct backfill ONLY after all >= r_macro macro-basins are exhausted
         for i in pool_order:
             if len(chosen_i) >= 5:
                 break
-            if i in chosen_i:
-                continue
-            if _is_macro_distinct(i, chosen_i):
+            if i not in chosen_i and _is_contact_distinct(i, chosen_i):
                 chosen_i.append(i)
                 chosen_trunks.add(recs[i]["_trunk_id"])
         for i in all_order:
@@ -975,12 +1139,14 @@ class UniversalRanker:
             if i not in chosen_i:
                 chosen_i.append(i)
 
-        # Check trunk-count balance across top-3 macro-distinct clusters
+        # Check trunk-count balance across top-3 strict macro-distinct clusters
         top_macro_clusters: List[Dict[str, Any]] = []
         top_macro_reps: List[int] = []
         for cobj in cluster_objs:
             ri = int(cobj["rep_idx"])
-            if not top_macro_reps or _is_macro_distinct(ri, top_macro_reps):
+            if _is_unverified_scout(recs[ri]):
+                continue
+            if not top_macro_reps or all(dist[ri, prev] >= r_macro for prev in top_macro_reps):
                 top_macro_clusters.append(cobj)
                 top_macro_reps.append(ri)
             if len(top_macro_clusters) >= 3:
@@ -990,7 +1156,9 @@ class UniversalRanker:
         for cobj in top_macro_clusters:
             ri = int(cobj["rep_idx"])
             bid = str(cobj["basin_id"])
-            if int(cobj["n_trunks"]) <= 1 and float(s_adj[ri]) >= m1_score - 0.08:
+            # Evaluate single-trunk potential after cancelling its single-seed delta_evt handicap
+            potential_ri = float(s_adj[ri]) + (float(delta_evt) if float(delta_evt) > 0.0 else 0.0)
+            if int(cobj["n_trunks"]) <= 1 and potential_ri >= m1_score - 0.08:
                 if recs[ri].get("arm_tag") != "arm0" and bid not in recommend_self_refine:
                     recommend_self_refine.append(bid)
 
@@ -1016,7 +1184,9 @@ class UniversalRanker:
             n_tr = int(entry.get("n_cluster_trunks", 1))
             xm_n = int(entry.get("cross_model_n", 1))
             bid = str(entry.get("basin_id") or entry.get("arm_tag") or f"b{rank_k}")
-            if excl_v > 0.20:
+            if "BIASED_SCOUT_UNVERIFIED" in (entry.get("flags") or ()):
+                verdict = "DEMOTED_BIASED_SCOUT"
+            elif excl_v > 0.20:
                 verdict = "DEMOTED_EXCL_VIOLATION"
             elif pb_ok is False:
                 verdict = "DEMOTED_PB_LITE"
