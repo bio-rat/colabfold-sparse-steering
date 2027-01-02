@@ -23,6 +23,7 @@ from .geometry import (
     contact_jaccard,
     extract_exact2d_pairs,
     focal_rmsd_between,
+    focal_rmsd_between_symmetric,
     map_atoms_to_tokens,
     parse_cif_atoms,
     compute_token_rep_xyz,
@@ -246,6 +247,7 @@ def diagnose_branch(
     seed_rec: Optional[Dict[str, Any]] = None,
     r_macro: Optional[float] = None,
     is_conf: bool = False,
+    onto: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Produce compact `when` and `why` telemetry for one steering branch."""
     ch_res_to_tok = {(c, r): idx for idx, (c, r) in enumerate(zip(tok_chains, tok_res))}
@@ -452,6 +454,7 @@ def diagnose_branch(
         rmsd_vs_seed: Optional[float] = None
         seed_jacc: Optional[float] = None
         rmsd_vs_t0: Optional[float] = None
+        seed_vs_t0: Optional[float] = None
         seed_retained = True
         if best_rec is not None and seed_rec is not None:
             r_macro_eff = (
@@ -467,9 +470,24 @@ def diagnose_branch(
                 best_rec.get("_anchor_ca_map")
                 or (best_rec.get("_anchor_ca") is not None and len(best_rec["_anchor_ca"]) >= 3)
             )
+            has_t0_coords = bool(
+                t0_rec is not None
+                and (
+                    t0_rec.get("_anchor_ca_map")
+                    or (t0_rec.get("_anchor_ca") is not None and len(t0_rec["_anchor_ca"]) >= 3)
+                )
+            )
             if has_seed_coords and has_best_coords:
-                rmsd_vs_seed = round(focal_rmsd_between(best_rec, seed_rec, is_conf=is_conf), 2)
+                rmsd_vs_seed = round(
+                    focal_rmsd_between_symmetric(best_rec, seed_rec, onto=onto, is_conf=is_conf), 2
+                )
                 why_obj["rmsd_vs_seed"] = rmsd_vs_seed
+            if has_t0_coords and has_best_coords and t0_rec is not None:
+                rmsd_vs_t0 = round(
+                    focal_rmsd_between_symmetric(best_rec, t0_rec, onto=onto, is_conf=is_conf), 2
+                )
+            if has_t0_coords and has_seed_coords and t0_rec is not None:
+                seed_vs_t0 = focal_rmsd_between_symmetric(seed_rec, t0_rec, onto=onto, is_conf=is_conf)
 
             seed_cif_str = str(seed_rec.get("cif", "") or "")
             if seed_cif_str and Path(seed_cif_str).exists() and Path(str(best_rec.get("cif", ""))).exists():
@@ -481,18 +499,28 @@ def diagnose_branch(
                     why_obj["seed_contact_jaccard"] = seed_jacc
 
             if rmsd_vs_seed is not None or seed_jacc is not None:
-                rmsd_ok = (rmsd_vs_seed is not None and rmsd_vs_seed <= 2.0 * r_macro_eff)
-                jacc_ok = (seed_jacc is not None and seed_jacc >= 0.35)
-                seed_retained = bool(rmsd_ok or jacc_ok)
-
-            if not seed_retained and t0_rec is not None:
-                has_t0_coords = bool(
-                    t0_rec.get("_anchor_ca_map")
-                    or (t0_rec.get("_anchor_ca") is not None and len(t0_rec["_anchor_ca"]) >= 3)
+                snapped_onto_t0 = bool(
+                    seed_vs_t0 is not None
+                    and seed_vs_t0 > 1.5 * r_macro_eff
+                    and rmsd_vs_t0 is not None
+                    and rmsd_vs_seed is not None
+                    and rmsd_vs_seed > 2.0 * r_macro_eff
+                    and (
+                        rmsd_vs_t0 <= r_macro_eff
+                        or (rmsd_vs_t0 <= 1.5 * r_macro_eff and rmsd_vs_t0 < 0.5 * rmsd_vs_seed)
+                    )
                 )
-                if has_t0_coords and has_best_coords:
-                    rmsd_vs_t0 = round(focal_rmsd_between(best_rec, t0_rec, is_conf=is_conf), 2)
-                    why_obj["rmsd_vs_t0"] = rmsd_vs_t0
+                rmsd_ok = (rmsd_vs_seed is not None and rmsd_vs_seed <= 2.0 * r_macro_eff)
+                # Contact Jaccard rescues moderate hinge/domain flex (<= 3.5*r_macro), never large rotations onto T0
+                jacc_ok = (
+                    seed_jacc is not None
+                    and seed_jacc >= 0.35
+                    and (rmsd_vs_seed is None or rmsd_vs_seed <= 3.5 * r_macro_eff)
+                )
+                seed_retained = bool((rmsd_ok or jacc_ok) and not snapped_onto_t0)
+
+            if not seed_retained and rmsd_vs_t0 is not None:
+                why_obj["rmsd_vs_t0"] = rmsd_vs_t0
 
         if (trunk_diff_jacc is not None and trunk_diff_jacc < 0.30) or (intra_rmsd is not None and intra_rmsd > 4.0) or has_clash:
             why_obj["code"] = "DIFFUSION_DRIFT"
@@ -504,14 +532,10 @@ def diagnose_branch(
                 if r_macro is not None
                 else float(np.clip(0.25 * compute_focal_rg(best_rec), 1.5, 4.0))
             )
-            seed_vs_t0 = (
-                focal_rmsd_between(seed_rec, t0_rec, is_conf=is_conf)
-                if (seed_rec is not None and t0_rec is not None)
-                else 99.0
-            )
+            eff_seed_vs_t0 = seed_vs_t0 if seed_vs_t0 is not None else 99.0
             if (
                 rmsd_vs_t0 is not None
-                and seed_vs_t0 > r_macro_eff
+                and eff_seed_vs_t0 > r_macro_eff
                 and (rmsd_vs_t0 <= 1.5 * r_macro_eff or (rmsd_vs_seed is not None and rmsd_vs_t0 <= 3.5 and rmsd_vs_t0 < 0.5 * rmsd_vs_seed))
             ):
                 why_obj["code"] = "RECAPTURED_BY_T0"

@@ -91,12 +91,14 @@ pairs at keyframes `{0, p_star, r_stop}`, and final `stop_reason`
    is available (`pae_source == "full_2d"`), or `+ 0.08 * pdockq` fallback.
 4. **Deterministic biophysical vetting & tiered PB-lite:** `- 0.35 * excl_violation`
    whenever `excl_violation > 0.20` (against pinned `framework`, `tm_belt`,
-   `signal_peptide`, `propeptide` exclusions); gross PB-lite failures (backbone/CA
-   `< 2.0 Å`, heavy-heavy `< 1.2 Å`, `>= 3` contacts `< 1.5 Å`, chain breaks, or
+   `signal_peptide`, `propeptide` exclusions); gross PB-lite failures
+   (backbone/NA-core `< 2.0 Å`, heavy-heavy `< 1.2 Å`, non-polar/carbon
+   `< 1.5 Å`, `C–C < 1.60 Å`, aromatic/covalent `"RING_PENETRATION"`, `>= 3`
+   contacts `< 1.5 Å`, `>= 4` contacts `< 1.75 Å`, chain breaks, or
    exploded/clashing ligand) incur `- 0.25` (`pb_lite_valid=False`), while minor
-   1–2 non-backbone polar diffusion pinches in `1.20–1.50 Å` incur `- 0.03`
-   (`pb_lite_minor_pinch=True`, flag `"MINOR_POLAR_PINCH_RESAMPLE"`). Per-CIF
-   physics results are cached in `<session>/physics_cache.json`.
+   1–2 strictly non-backbone polar (`N/O/S`) diffusion pinches in `1.20–1.50 Å`
+   incur `- 0.03` (`pb_lite_minor_pinch=True`, flag `"MINOR_POLAR_PINCH_RESAMPLE"`).
+   Per-CIF physics results are cached in versioned `<session>/physics_cache.json`.
 5. **Cross-model consensus:** `+ cross_model_bonus` when `>= 2` independent
    AF3-tier models converge on the same macro-basin.
 6. **Trunk-count balance check:** Emits `recommend_self_refine` for any

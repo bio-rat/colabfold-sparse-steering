@@ -462,7 +462,12 @@ def parse_cif_atoms(cif_path: Path) -> List[Dict[str, Any]]:
             chain = toks[idx["label_asym_id"]] if "label_asym_id" in idx else toks[idx["auth_asym_id"]]
             seq_s = toks[idx["label_seq_id"]] if "label_seq_id" in idx else toks[idx.get("auth_seq_id", 0)]
             seq = int(seq_s) if seq_s.lstrip("-").isdigit() else 0
-            aname = toks[idx["label_atom_id"]].strip("\"'") if "label_atom_id" in idx else ""
+            raw_an = toks[idx["label_atom_id"]] if "label_atom_id" in idx else ""
+            aname = (
+                raw_an[1:-1]
+                if (len(raw_an) >= 2 and raw_an[0] == raw_an[-1] and raw_an[0] in ("\"", "'"))
+                else raw_an
+            )
             x = float(toks[idx["Cartn_x"]])
             y = float(toks[idx["Cartn_y"]])
             z = float(toks[idx["Cartn_z"]])

@@ -1186,21 +1186,18 @@ def _extract_acc_from_msa_header(header: str) -> Optional[str]:
     h = (header or "").lstrip(">").strip()
     if not h:
         return None
-    # 1. UniRef100_<ACC> / UniRef90_<ACC> / UniRef50_<ACC>
-    m_ur = re.search(r"UniRef(?:100|90|50)_([A-Za-z0-9]+)", h, re.IGNORECASE)
-    if m_ur:
+    # 1. UniRef100_<ACC> / UniRef90_<ACC> / UniRef50_<ACC> (scan all tokens so UPI doesn't mask sp|<ACC>|)
+    for m_ur in re.finditer(r"UniRef(?:100|90|50)_([A-Za-z0-9]+)", h, re.IGNORECASE):
         cand = m_ur.group(1).upper()
         if not cand.startswith("UPI") and _UNIPROT_ACC_RE.fullmatch(cand):
             return cand
-        return None
     # 2. Swiss-Prot / TrEMBL pipe format: sp|<ACC>|... or tr|<ACC>|...
-    m_pipe = re.search(r"(?:^|\s)(?:sp|tr)\|([A-Za-z0-9]+)\|", h, re.IGNORECASE)
-    if m_pipe:
+    for m_pipe in re.finditer(r"(?:^|[\s,;])(?:sp|tr)\|([A-Za-z0-9]+)\|", h, re.IGNORECASE):
         cand = m_pipe.group(1).upper()
-        if _UNIPROT_ACC_RE.fullmatch(cand):
+        if not cand.startswith("UPI") and _UNIPROT_ACC_RE.fullmatch(cand):
             return cand
-    # 3. Leading token is a bare UniProtKB accession (e.g. >P12345/1-200)
-    lead = re.split(r"[\s/|,;]+", h, maxsplit=1)[0].upper()
+    # 3. Leading token is a bare UniProtKB accession (e.g. >P12345/1-200 or >P12345-2/1-200)
+    lead = re.split(r"[\s/|,;-]+", h, maxsplit=1)[0].upper()
     if lead and not lead.startswith("UPI") and _UNIPROT_ACC_RE.fullmatch(lead):
         return lead
     return None
@@ -1212,7 +1209,7 @@ def _extract_uniprot_accessions_from_msa(
     top_k: int = 2,
     scan_limit: int = 30,
 ) -> Dict[str, List[str]]:
-    """Extract top UniProtKB accessions per protein chain from precomputed `unpairedMsa` headers."""
+    """Extract top UniProtKB accessions per protein chain from precomputed `unpairedMsa`/`pairedMsa` headers."""
     if job_path is None or not Path(job_path).exists():
         return {}
     try:
@@ -1228,10 +1225,14 @@ def _extract_uniprot_accessions_from_msa(
             ids = p["id"] if isinstance(p["id"], list) else [p["id"]]
             query_seq = str(p.get("sequence", "") or "").upper()
             q_len = len(query_seq)
-            msa = str(p.get("unpairedMsa", "") or "")
             candidates: List[Tuple[float, int, str]] = []
             seen_acc: Set[str] = set()
-            if msa:
+            query_hdr_acc: Optional[str] = None
+
+            for msa_field in ("unpairedMsa", "pairedMsa"):
+                msa = str(p.get(msa_field, "") or "")
+                if not msa or len(candidates) >= scan_limit:
+                    continue
                 hdr_idx = -1
                 cur_acc: Optional[str] = None
                 cur_seq_parts: List[str] = []
@@ -1248,7 +1249,7 @@ def _extract_uniprot_accessions_from_msa(
                         matches = sum(1 for a, b in zip(query_seq, aligned) if a == b and b != "-")
                         ident = matches / float(q_len)
                     seen_acc.add(cur_acc)
-                    candidates.append((ident, hdr_idx, cur_acc))
+                    candidates.append((ident, len(candidates), cur_acc))
                     cur_acc = None
                     cur_seq_parts = []
 
@@ -1257,7 +1258,9 @@ def _extract_uniprot_accessions_from_msa(
                         _flush()
                         hdr_idx += 1
                         if hdr_idx == 0:
-                            # First MSA entry is the query sequence itself
+                            # First MSA entry is the query sequence itself; keep only as fallback if explicit UniProt
+                            if query_hdr_acc is None and re.search(r"(?:UniRef(?:100|90|50)_|(?:sp|tr)\|)", ln, re.I):
+                                query_hdr_acc = _extract_acc_from_msa_header(ln)
                             continue
                         if len(candidates) >= scan_limit:
                             break
@@ -1265,6 +1268,9 @@ def _extract_uniprot_accessions_from_msa(
                     elif cur_acc is not None:
                         cur_seq_parts.append(ln.strip())
                 _flush()
+
+            if not candidates and query_hdr_acc:
+                candidates.append((1.0, 0, query_hdr_acc))
 
             # Prefer highest sequence identity among top MSA hits, breaking ties by MSA order
             candidates.sort(key=lambda t: (-t[0], t[1]))
@@ -1310,6 +1316,9 @@ def _fetch_online_sequence_annotations(
     out: Dict[str, Any] = {
         "enabled": True,
         "blind_eval": bool(blind_eval),
+        "cutoff_date": cutoff_date if blind_eval else None,
+        "excluded_ids": list(norm_excl),
+        "stripped_pdb_xrefs": 0,
         "chains": {},
         "mapped_features": [],
         "warnings": [],
@@ -1340,14 +1349,16 @@ def _fetch_online_sequence_annotations(
             out["chains"][cid] = []
             continue
 
-        entries, _ = _fetch_uniprot_entries(
+        entries, n_strip = _fetch_uniprot_entries(
             query="",
             uniprot_ids=accs,
             blind_eval=bool(blind_eval),
             exclude_ids=norm_excl,
             getter=getter,
             warnings=out["warnings"],
+            cutoff_date=cutoff_date,
         )
+        out["stripped_pdb_xrefs"] += int(n_strip)
         hits: List[Dict[str, Any]] = []
         for ent in entries:
             hits.append({

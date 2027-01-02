@@ -84,14 +84,26 @@ def _default_http_get(url: str, timeout: float = 8.0) -> str:
 def _normalize_exclude_ids(exclude_ids: Sequence[str]) -> List[str]:
     seen: Set[str] = set()
     out: List[str] = []
+
+    def _add(k: str) -> None:
+        ku = k.strip().upper()
+        if ku and ku not in seen:
+            seen.add(ku)
+            out.append(ku)
+
     for raw in exclude_ids or ():
         tok = str(raw).strip()
         if not tok:
             continue
         key = tok.upper()
-        if key not in seen:
-            seen.add(key)
-            out.append(key)
+        _add(key)
+        # Also extract base 4-char / extended PDB IDs from target tags like "9xyz-assembly1", "1abc_A", "pdb_00001abc"
+        m_ext = re.match(r"^PDB_0*([0-9][A-Z0-9]{3})(?:[-_.:].*)?$", key)
+        if m_ext:
+            _add(m_ext.group(1))
+        m_pdb = re.match(r"^([0-9][A-Z0-9]{3})(?:[-_.:].+)$", key)
+        if m_pdb:
+            _add(m_pdb.group(1))
     return out
 
 
@@ -390,13 +402,18 @@ def _parse_uniprot_entry(
     raw_entry: Dict[str, Any],
     blind_eval: bool,
     exclude_ids: Sequence[str],
+    cutoff_date: Optional[str] = None,
 ) -> Tuple[Optional[Dict[str, Any]], int]:
-    """Parse one UniProtKB JSON object, stripping PDB xrefs when `blind_eval=True`."""
+    """Parse one UniProtKB JSON object, enforcing `cutoff_date` and stripping PDB xrefs when `blind_eval=True`."""
     acc = str(raw_entry.get("primaryAccession") or "")
     if not acc:
         return None, 0
     if blind_eval and _text_mentions_excluded(acc, exclude_ids):
         return None, 0
+    if blind_eval and cutoff_date:
+        first_pub = str((raw_entry.get("entryAudit") or {}).get("firstPublicDate") or "")
+        if first_pub and _is_after_cutoff(first_pub, None, cutoff_date):
+            return None, 0
 
     pname = (
         (raw_entry.get("proteinDescription") or {})
@@ -423,16 +440,21 @@ def _parse_uniprot_entry(
         if s_val is None:
             continue
         desc = str(ft.get("description") or "")
-        cites: List[str] = []
+        raw_cites: List[str] = []
         for ev in ft.get("evidences") or []:
             if isinstance(ev, dict) and ev.get("id"):
                 src = str(ev.get("source") or "REF")
-                cites.append(f"{src}:{ev['id']}")
+                raw_cites.append(f"{src}:{ev['id']}")
         if blind_eval and (
             _text_mentions_excluded(desc, exclude_ids)
-            or any(_text_mentions_excluded(c, exclude_ids) for c in cites)
+            or any(_text_mentions_excluded(c, exclude_ids) for c in raw_cites)
         ):
             continue
+        cites = (
+            [c for c in raw_cites if not c.upper().startswith("PDB:")]
+            if blind_eval
+            else raw_cites
+        )
         features.append({
             "type": ft_type,
             "start": int(s_val),
@@ -472,6 +494,7 @@ def _fetch_uniprot_entries(
     exclude_ids: Sequence[str],
     getter: Callable[[str], str],
     warnings: List[str],
+    cutoff_date: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], int]:
     entries: List[Dict[str, Any]] = []
     stripped_total = 0
@@ -486,7 +509,9 @@ def _fetch_uniprot_entries(
             url = f"https://rest.uniprot.org/uniprotkb/{urllib.parse.quote(acc)}.json"
             try:
                 data = json.loads(getter(url))
-                parsed, n_strip = _parse_uniprot_entry(data, blind_eval, exclude_ids)
+                parsed, n_strip = _parse_uniprot_entry(
+                    data, blind_eval, exclude_ids, cutoff_date=cutoff_date
+                )
                 stripped_total += n_strip
                 if parsed is not None:
                     entries.append(parsed)
@@ -498,7 +523,9 @@ def _fetch_uniprot_entries(
         try:
             data = json.loads(getter(url))
             for raw_item in data.get("results") or []:
-                parsed, n_strip = _parse_uniprot_entry(raw_item, blind_eval, exclude_ids)
+                parsed, n_strip = _parse_uniprot_entry(
+                    raw_item, blind_eval, exclude_ids, cutoff_date=cutoff_date
+                )
                 stripped_total += n_strip
                 if parsed is not None:
                     entries.append(parsed)
@@ -579,6 +606,7 @@ def search_literature(
         exclude_ids=norm_excl,
         getter=getter,
         warnings=warnings,
+        cutoff_date=cutoff_date,
     )
 
     mapped_job_selectors = map_uniprot_features_to_chains(

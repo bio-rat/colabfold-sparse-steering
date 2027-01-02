@@ -43,8 +43,43 @@ _TWO_LETTER_ELEMS: Set[str] = {
     "SE", "NA", "AL", "SI", "LI", "BE", "HG", "CD", "PT", "AU",
 }
 
-_BACKBONE_ATOMS: Set[str] = {"N", "CA", "C", "O"}
+_BACKBONE_ATOMS: Set[str] = {
+    "N", "CA", "C", "O",
+    "P", "O5'", "C5'", "C4'", "C3'", "O3'", "O4'", "C1'", "C2'",
+}
+_POLAR_PINCH_ELEMS: Set[str] = {"N", "O", "S"}
 _REP_ATOM_PRIO: Dict[str, int] = {"CB": 4, "C4'": 3, "C2": 2, "CA": 1}
+PHYSICS_CACHE_VERSION: int = 2
+
+_CANONICAL_RINGS: Dict[str, Tuple[Tuple[str, ...], ...]] = {
+    "PHE": (("CG", "CD1", "CE1", "CZ", "CE2", "CD2"),),
+    "TYR": (("CG", "CD1", "CE1", "CZ", "CE2", "CD2"),),
+    "TRP": (
+        ("CD2", "CE2", "CZ2", "CH2", "CZ3", "CE3"),
+        ("CG", "CD1", "NE1", "CE2", "CD2"),
+    ),
+    "HIS": (("CG", "ND1", "CE1", "NE2", "CD2"),),
+    "PRO": (("N", "CA", "CB", "CG", "CD"),),
+    "A": (("N1", "C2", "N3", "C4", "C5", "C6"), ("C4", "C5", "N7", "C8", "N9")),
+    "DA": (("N1", "C2", "N3", "C4", "C5", "C6"), ("C4", "C5", "N7", "C8", "N9")),
+    "G": (("N1", "C2", "N3", "C4", "C5", "C6"), ("C4", "C5", "N7", "C8", "N9")),
+    "DG": (("N1", "C2", "N3", "C4", "C5", "C6"), ("C4", "C5", "N7", "C8", "N9")),
+    "C": (("N1", "C2", "N3", "C4", "C5", "C6"),),
+    "DC": (("N1", "C2", "N3", "C4", "C5", "C6"),),
+    "U": (("N1", "C2", "N3", "C4", "C5", "C6"),),
+    "T": (("N1", "C2", "N3", "C4", "C5", "C6"),),
+    "DT": (("N1", "C2", "N3", "C4", "C5", "C6"),),
+}
+
+
+def _atom_elem(a: Dict[str, Any]) -> str:
+    raw = str(a.get("elem", "") or "").strip().upper()
+    if raw:
+        return raw
+    cleaned = "".join(ch for ch in str(a.get("name", "") or "") if ch.isalpha()).upper()
+    if len(cleaned) >= 2 and cleaned[:2] in _TWO_LETTER_ELEMS:
+        return cleaned[:2]
+    return cleaned[0] if cleaned else ""
 
 
 def parse_pdb_atoms(pdb_path: Union[str, Path]) -> List[Dict[str, Any]]:
@@ -875,6 +910,154 @@ def _compute_pocket_enclosure(
     return float(np.mean(occluded))
 
 
+def _extract_residue_rings(res_atoms: Sequence[Dict[str, Any]], comp: str) -> List[np.ndarray]:
+    """Extract 5/6-membered heavy-atom ring coordinates for canonical residues or ligand cycles."""
+    rings: List[np.ndarray] = []
+    comp_u = (comp or "").upper()
+    if comp_u in _CANONICAL_RINGS:
+        by_name = {str(a.get("name", "")): np.asarray(a["xyz"], dtype=np.float64) for a in res_atoms}
+        for rnames in _CANONICAL_RINGS[comp_u]:
+            if all(nm in by_name for nm in rnames):
+                rings.append(np.stack([by_name[nm] for nm in rnames], axis=0))
+        return rings
+
+    n = len(res_atoms)
+    if n < 5 or n > 80:
+        return rings
+    xyz = np.array([a["xyz"] for a in res_atoms], dtype=np.float64)
+    d2 = np.sum((xyz[:, None, :] - xyz[None, :, :]) ** 2, axis=-1)
+    adj: List[List[int]] = [
+        [j for j in range(n) if j != i and 0.90 <= d2[i, j] <= 2.90]
+        for i in range(n)
+    ]
+    seen_sets: Set[Tuple[int, ...]] = set()
+    for start in range(n):
+        if len(adj[start]) < 2:
+            continue
+        stack: List[Tuple[int, List[int]]] = [(nb, [start, nb]) for nb in adj[start] if nb > start]
+        while stack:
+            cur, path = stack.pop()
+            plen = len(path)
+            for nb in adj[cur]:
+                if nb == start and plen in (5, 6):
+                    if path[-1] > path[1]:
+                        key = tuple(sorted(path))
+                        if key not in seen_sets:
+                            # Reject non-chordless cycles
+                            aset = set(path)
+                            deg_ok = all(sum(1 for x in adj[v] if x in aset) == 2 for v in path)
+                            if deg_ok:
+                                seen_sets.add(key)
+                                rings.append(xyz[path])
+                elif nb > start and nb not in path and plen < 6:
+                    stack.append((nb, path + [nb]))
+    return rings
+
+
+def _count_directed_ring_penetrations(
+    ring_side_atoms: Sequence[Dict[str, Any]],
+    other_side_atoms: Sequence[Dict[str, Any]],
+) -> int:
+    """Count aromatic/covalent 5- or 6-membered rings on `ring_side` pierced by `other_side` atoms/bonds."""
+    if len(ring_side_atoms) < 5 or not other_side_atoms:
+        return 0
+    other_xyz = np.array([a["xyz"] for a in other_side_atoms], dtype=np.float64)
+
+    # Group ring_side atoms by residue and filter to residues near other_side
+    by_res: Dict[Tuple[str, int, str], List[Dict[str, Any]]] = {}
+    for a in ring_side_atoms:
+        by_res.setdefault((str(a["chain"]), int(a.get("seq", 0)), str(a.get("comp", ""))), []).append(a)
+
+    candidate_rings: List[np.ndarray] = []
+    for (_ch, _sq, comp), ratoms in by_res.items():
+        if len(ratoms) < 5:
+            continue
+        r_xyz = np.array([a["xyz"] for a in ratoms], dtype=np.float64)
+        if float(np.min(np.sum((r_xyz[:, None, :] - other_xyz[None, :, :]) ** 2, axis=-1))) > 16.0:
+            continue
+        candidate_rings.extend(_extract_residue_rings(ratoms, comp))
+
+    if not candidate_rings:
+        return 0
+
+    # Precompute intra-residue covalent bond segments on other_side near candidate rings
+    other_by_res: Dict[Tuple[str, int], List[np.ndarray]] = {}
+    for a in other_side_atoms:
+        other_by_res.setdefault((str(a["chain"]), int(a.get("seq", 0))), []).append(
+            np.asarray(a["xyz"], dtype=np.float64)
+        )
+    bonds_u: List[np.ndarray] = []
+    bonds_v: List[np.ndarray] = []
+    for pts in other_by_res.values():
+        m = len(pts)
+        if m < 2 or m > 120:
+            continue
+        arr = np.stack(pts, axis=0)
+        d2 = np.sum((arr[:, None, :] - arr[None, :, :]) ** 2, axis=-1)
+        ii, jj = np.where(np.triu((d2 >= 0.85) & (d2 <= 3.61), k=1))
+        for i_b, j_b in zip(ii.tolist(), jj.tolist()):
+            bonds_u.append(arr[i_b])
+            bonds_v.append(arr[j_b])
+    bu_arr = np.stack(bonds_u, axis=0) if bonds_u else np.empty((0, 3), dtype=np.float64)
+    bv_arr = np.stack(bonds_v, axis=0) if bonds_v else np.empty((0, 3), dtype=np.float64)
+
+    n_pierced = 0
+    for ring_xyz in candidate_rings:
+        center = np.mean(ring_xyz, axis=0)
+        rel = ring_xyz - center[None, :]
+        radii = np.sqrt(np.sum(rel * rel, axis=-1))
+        r_ring = float(np.mean(radii))
+        if not (0.95 <= r_ring <= 1.85):
+            continue
+
+        # 1. Atom sitting directly inside ring cavity (< 0.82 * r_ring, ~1.14 A for benzene)
+        d_center = np.sqrt(np.sum((other_xyz - center[None, :]) ** 2, axis=-1))
+        if float(np.min(d_center)) < min(1.25, 0.85 * r_ring):
+            n_pierced += 1
+            continue
+
+        if bu_arr.shape[0] == 0:
+            continue
+
+        # 2. Covalent bond segment spearing through the ring plane interior
+        cov = rel.T @ rel
+        try:
+            eigvals, eigvecs = np.linalg.eigh(cov)
+            normal = eigvecs[:, int(np.argmin(eigvals))]
+        except np.linalg.LinAlgError:
+            continue
+        n_norm = float(np.linalg.norm(normal))
+        if n_norm < 1e-8:
+            continue
+        normal = normal / n_norm
+
+        du = bu_arr - center[None, :]
+        dv = bv_arr - center[None, :]
+        hu = du @ normal
+        hv = dv @ normal
+        # Bond straddles ring plane (opposite signs) or passes through plane within 0.25 A
+        crosses = (hu * hv <= 0.0) | (np.minimum(np.abs(hu), np.abs(hv)) < 0.25)
+        if not np.any(crosses):
+            continue
+        bu_c = bu_arr[crosses]
+        bv_c = bv_arr[crosses]
+        hu_c = hu[crosses]
+        hv_c = hv[crosses]
+        denom = hu_c - hv_c
+        valid_d = np.abs(denom) > 1e-6
+        safe_denom = np.where(valid_d, denom, 1.0)
+        t = np.where(valid_d, hu_c / safe_denom, 0.5)
+        t = np.clip(t, 0.0, 1.0)
+        hit_pts = bu_c + t[:, None] * (bv_c - bu_c)
+        in_plane_vec = hit_pts - center[None, :]
+        perp_dist = np.abs(in_plane_vec @ normal)
+        radial_dist = np.sqrt(np.maximum(0.0, np.sum(in_plane_vec * in_plane_vec, axis=-1) - perp_dist * perp_dist))
+        if np.any((perp_dist <= 0.45) & (radial_dist < 0.78 * r_ring)):
+            n_pierced += 1
+
+    return n_pierced
+
+
 def check_pose_geometry(
     cif_path: Union[str, Path],
     onto: Dict[str, Any],
@@ -895,10 +1078,14 @@ def check_pose_geometry(
 
     flags: List[str] = []
 
-    # 1. Cross-interface backbone, heavy-atom clash, severe overlap & min_inter_dist
+    # 1. Cross-interface backbone, heavy-atom clash, severe overlap, chemistry & ring penetration
     n_bb_clash_20a = 0
     n_bb_clash_21a = 0
     n_bb_any_15a = 0
+    n_nonpolar_overlap_15a = 0
+    n_cc_steric_160a = 0
+    n_clash_175a = 0
+    n_ring_penetrations = 0
     n_heavy_clash_2a = 0
     n_severe_overlap_15a = 0
     n_gross_overlap_12a = 0
@@ -915,6 +1102,12 @@ def check_pose_geometry(
         )
         f_is_bb = np.array([a.get("name") in _BACKBONE_ATOMS for a in f_atoms], dtype=bool)
         p_is_bb = np.array([a.get("name") in _BACKBONE_ATOMS for a in p_atoms], dtype=bool)
+        f_elems = [_atom_elem(a) for a in f_atoms]
+        p_elems = [_atom_elem(a) for a in p_atoms]
+        f_is_polar = np.array([e in _POLAR_PINCH_ELEMS for e in f_elems], dtype=bool)
+        p_is_polar = np.array([e in _POLAR_PINCH_ELEMS for e in p_elems], dtype=bool)
+        f_is_c = np.array([e == "C" for e in f_elems], dtype=bool)
+        p_is_c = np.array([e == "C" for e in p_elems], dtype=bool)
         f_bb = f_xyz[f_is_bb] if f_atoms else np.empty((0, 3), dtype=np.float64)
         p_bb = p_xyz[p_is_bb] if p_atoms else np.empty((0, 3), dtype=np.float64)
         if f_bb.shape[0] > 0 and p_bb.shape[0] > 0:
@@ -923,15 +1116,29 @@ def check_pose_geometry(
                 d2_bb = np.sum((fc[:, None, :] - p_bb[None, :, :]) ** 2, axis=-1)
                 n_bb_clash_20a += int(np.sum(d2_bb < 2.0 * 2.0))
                 n_bb_clash_21a += int(np.sum(d2_bb < 2.1 * 2.1))
-        if n_severe_overlap_15a > 0 and f_xyz.shape[0] > 0 and p_xyz.shape[0] > 0:
+        if min_inter_dist < 1.75 and f_xyz.shape[0] > 0 and p_xyz.shape[0] > 0:
             for s0 in range(0, f_xyz.shape[0], 512):
                 fc = f_xyz[s0 : s0 + 512]
                 fb = f_is_bb[s0 : s0 + 512]
+                fp = f_is_polar[s0 : s0 + 512]
+                fc_c = f_is_c[s0 : s0 + 512]
                 d2_all = np.sum((fc[:, None, :] - p_xyz[None, :, :]) ** 2, axis=-1)
+                n_clash_175a += int(np.sum(d2_all < 1.75 * 1.75))
+                hit16 = d2_all < 1.60 * 1.60
+                if np.any(hit16):
+                    cc_mask = fc_c[:, None] & p_is_c[None, :]
+                    n_cc_steric_160a += int(np.sum(hit16 & cc_mask))
                 hit15 = d2_all < 2.25
                 if np.any(hit15):
                     bb_mask = fb[:, None] | p_is_bb[None, :]
                     n_bb_any_15a += int(np.sum(hit15 & bb_mask))
+                    polar_pair = fp[:, None] & p_is_polar[None, :]
+                    n_nonpolar_overlap_15a += int(np.sum(hit15 & (~polar_pair)))
+        if min_inter_dist < 2.25 and f_atoms and p_atoms:
+            n_ring_penetrations = (
+                _count_directed_ring_penetrations(f_atoms, p_atoms)
+                + _count_directed_ring_penetrations(p_atoms, f_atoms)
+            )
 
     # 2. Polymer peptide bond continuity: C(i) -> N(i+1) >= 1.65 A
     prot_chains = {p["id"] for p in onto.get("polymers", []) if p.get("kind", "protein") == "protein"}
@@ -1047,19 +1254,34 @@ def check_pose_geometry(
                 flags.append("EXCL_VIOLATION")
 
     # Tiered clash severity:
-    # - Gross clash: backbone/CA < 2.0 A, any heavy-heavy < 1.2 A, backbone involvement < 1.5 A,
-    #   >= 3 severe < 1.5 A contacts, chain breaks, or exploded/clashing ligand -> pb_lite_valid=False
-    # - Minor diffusion pinch: 1-2 non-backbone contacts in 1.20-1.50 A with zero gross clashes
-    #   -> pb_lite_valid=True, pb_lite_minor_pinch=True, flag="MINOR_POLAR_PINCH_RESAMPLE"
+    # - Gross clash: backbone/NA-core < 2.0 A, any heavy-heavy < 1.2 A, backbone involvement < 1.5 A,
+    #   any non-polar (carbon/phosphorus) contact < 1.5 A, C-C steric collision < 1.60 A,
+    #   aromatic/covalent ring penetration, >= 3 contacts < 1.5 A, >= 4 contacts < 1.75 A,
+    #   chain breaks, or exploded/clashing ligand -> pb_lite_valid=False
+    # - Minor diffusion pinch: 1-2 strictly non-backbone polar (N/O/S) contacts in 1.20-1.50 A
+    #   with zero gross/ring/nonpolar clashes -> pb_lite_valid=True, pb_lite_minor_pinch=True
     has_gross_overlap = (
         n_bb_clash_20a > 0
         or n_gross_overlap_12a > 0
         or n_bb_any_15a > 0
+        or n_nonpolar_overlap_15a > 0
+        or n_cc_steric_160a > 0
         or n_severe_overlap_15a >= 3
+        or n_clash_175a >= 4
+        or n_ring_penetrations > 0
     )
     if n_bb_clash_20a > 0:
         flags.append("POLYMER_BB_CLASH")
-    if n_gross_overlap_12a > 0 or n_bb_any_15a > 0 or n_severe_overlap_15a >= 3:
+    if n_ring_penetrations > 0:
+        flags.append("RING_PENETRATION")
+    if (
+        n_gross_overlap_12a > 0
+        or n_bb_any_15a > 0
+        or n_nonpolar_overlap_15a > 0
+        or n_cc_steric_160a > 0
+        or n_severe_overlap_15a >= 3
+        or n_clash_175a >= 4
+    ):
         flags.append("SEVERE_OVERLAP")
     if n_heavy_clash_2a > 0:
         flags.append("HEAVY_CLASH")
@@ -1078,6 +1300,8 @@ def check_pose_geometry(
         and 1 <= n_severe_overlap_15a <= 2
         and n_gross_overlap_12a == 0
         and n_bb_any_15a == 0
+        and n_nonpolar_overlap_15a == 0
+        and n_ring_penetrations == 0
     )
     if pb_lite_minor_pinch:
         flags.append("MINOR_POLAR_PINCH_RESAMPLE")
@@ -1086,8 +1310,13 @@ def check_pose_geometry(
         "min_inter_dist": round(float(min_inter_dist), 4),
         "n_bb_clash_20a": int(n_bb_clash_20a),
         "n_bb_clash_21a": int(n_bb_clash_21a),
+        "n_bb_any_15a": int(n_bb_any_15a),
         "n_heavy_clash_2a": int(n_heavy_clash_2a),
+        "n_clash_175a": int(n_clash_175a),
         "n_severe_overlap_15a": int(n_severe_overlap_15a),
+        "n_nonpolar_overlap_15a": int(n_nonpolar_overlap_15a),
+        "n_cc_steric_160a": int(n_cc_steric_160a),
+        "n_ring_penetrations": int(n_ring_penetrations),
         "n_gross_overlap_12a": int(n_gross_overlap_12a),
         "n_contacts_45a": int(n_contacts_45a),
         "n_chain_breaks": int(n_chain_breaks),
@@ -1101,6 +1330,7 @@ def check_pose_geometry(
         "excl_violation": round(float(excl_violation), 5),
         "n_obs_5a_pairs": int(n_obs_5a_pairs),
         "geometry_valid": bool(geometry_valid),
+        "has_inter_gross_clash": bool(has_gross_overlap),
         "pb_lite_valid": bool(pb_lite_valid),
         "pb_lite_minor_pinch": bool(pb_lite_minor_pinch),
         "flags": flags,
@@ -1228,14 +1458,19 @@ def score_interface_physics(
 def physics_cache_signatures(
     onto: Dict[str, Any],
     pinned_exclude_pairs: Optional[Iterable[Tuple[int, int]]] = None,
+    chain_comp: Optional[Dict[str, int]] = None,
+    n_tokens: int = 0,
 ) -> Tuple[str, str]:
-    """Compute compact deterministic signatures for ontology roles & pinned exclusions."""
+    """Compute compact deterministic signatures for schema/ontology roles & pinned exclusions."""
     onto_blob = json.dumps(
         {
+            "schema": PHYSICS_CACHE_VERSION,
             "focal": list(onto.get("focal_chains") or []),
             "partner": list(onto.get("partner_chains") or []),
             "ligs": [str(l.get("id", "")) for l in (onto.get("steered_ligs") or [])],
             "has_nucleic": bool(onto.get("has_nucleic", False)),
+            "chain_comp": sorted((str(k), int(v)) for k, v in (chain_comp or {}).items()),
+            "n_tok": int(n_tokens),
         },
         sort_keys=True,
     )
@@ -1249,6 +1484,19 @@ def physics_cache_signatures(
     return onto_sig, pinned_sig
 
 
+def _companion_conf_stat(cif_path: Path) -> Tuple[int, int]:
+    """Return `(mtime_ns, size)` of the primary sibling confidences file if present."""
+    for suffix in ("_confidences.json", "_full_data_0.json", "_pae.npz", "_summary_confidences.json"):
+        cp = cif_path.with_name(cif_path.stem + suffix)
+        if cp.exists():
+            try:
+                st = cp.stat()
+                return int(st.st_mtime_ns), int(st.st_size)
+            except OSError:
+                pass
+    return 0, 0
+
+
 def _physics_cache_relpath(cif_path: Path, cache_root: Optional[Path]) -> str:
     p = Path(cif_path).resolve()
     if cache_root is not None:
@@ -1260,17 +1508,21 @@ def _physics_cache_relpath(cif_path: Path, cache_root: Optional[Path]) -> str:
 
 
 def load_physics_cache(cache_path: Union[str, Path]) -> Dict[str, Any]:
-    """Load persisted `<session>/physics_cache.json` safely (returns empty dict on missing/corrupt)."""
+    """Load persisted `<session>/physics_cache.json` safely (auto-invalidates on version bump)."""
     p = Path(cache_path)
     if not p.exists():
-        return {"version": 1, "entries": {}}
+        return {"version": PHYSICS_CACHE_VERSION, "entries": {}}
     try:
         data = json.loads(p.read_text())
-        if isinstance(data, dict) and isinstance(data.get("entries"), dict):
+        if (
+            isinstance(data, dict)
+            and data.get("version") == PHYSICS_CACHE_VERSION
+            and isinstance(data.get("entries"), dict)
+        ):
             return data
     except Exception:
         pass
-    return {"version": 1, "entries": {}}
+    return {"version": PHYSICS_CACHE_VERSION, "entries": {}}
 
 
 def save_physics_cache(cache_path: Union[str, Path], cache: Dict[str, Any]) -> None:
@@ -1278,7 +1530,7 @@ def save_physics_cache(cache_path: Union[str, Path], cache: Dict[str, Any]) -> N
     p = Path(cache_path)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp_p = p.with_name(p.name + ".tmp")
-    payload = {"version": 1, "entries": cache.get("entries", {})}
+    payload = {"version": PHYSICS_CACHE_VERSION, "entries": cache.get("entries", {})}
     tmp_p.write_text(json.dumps(payload, separators=(",", ":")))
     os.replace(tmp_p, p)
 
@@ -1293,7 +1545,7 @@ def score_interface_physics_cached(
     cache: Optional[Dict[str, Any]] = None,
     cache_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Compute or retrieve `score_interface_physics` keyed by `(relpath, mtime_ns, size)`."""
+    """Compute or retrieve `score_interface_physics` keyed by `(relpath, mtime_ns, size)` & schema sigs."""
     p = Path(cif_path)
     if cache is None or not p.exists():
         return score_interface_physics(
@@ -1305,18 +1557,32 @@ def score_interface_physics_cached(
             pinned_exclude_pairs=pinned_exclude_pairs,
         )
 
+    if cache.get("version") != PHYSICS_CACHE_VERSION:
+        cache["version"] = PHYSICS_CACHE_VERSION
+        cache["entries"] = {}
+        cache["_dirty"] = True
+
     entries = cache.setdefault("entries", {})
     rel = _physics_cache_relpath(p, cache_root)
     st = p.stat()
     mtime_ns = int(st.st_mtime_ns)
     size = int(st.st_size)
-    onto_sig, pinned_sig = physics_cache_signatures(onto, pinned_exclude_pairs)
+    conf_mtime_ns, conf_size = _companion_conf_stat(p)
+    onto_sig, pinned_sig = physics_cache_signatures(
+        onto,
+        pinned_exclude_pairs,
+        chain_comp=chain_comp,
+        n_tokens=len(tok_chains or ()),
+    )
 
     rec_entry = entries.get(rel)
     if (
         isinstance(rec_entry, dict)
+        and rec_entry.get("schema_ver") == PHYSICS_CACHE_VERSION
         and rec_entry.get("mtime_ns") == mtime_ns
         and rec_entry.get("size") == size
+        and rec_entry.get("conf_mtime_ns", 0) == conf_mtime_ns
+        and rec_entry.get("conf_size", 0) == conf_size
         and rec_entry.get("onto_sig") == onto_sig
         and rec_entry.get("pinned_sig") == pinned_sig
         and isinstance(rec_entry.get("physics"), dict)
@@ -1332,8 +1598,11 @@ def score_interface_physics_cached(
         pinned_exclude_pairs=pinned_exclude_pairs,
     )
     entries[rel] = {
+        "schema_ver": PHYSICS_CACHE_VERSION,
         "mtime_ns": mtime_ns,
         "size": size,
+        "conf_mtime_ns": conf_mtime_ns,
+        "conf_size": conf_size,
         "onto_sig": onto_sig,
         "pinned_sig": pinned_sig,
         "physics": dict(phys),

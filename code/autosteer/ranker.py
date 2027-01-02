@@ -242,8 +242,13 @@ def score_model_record(
     anchor_ca = _folded_ca(anchor_chains_eff)
     if onto.get("steered_ligs"):
         focal_ca_map = None
+        focal_lig_map = {
+            fc: np.array([a["xyz"] for a in atoms if a["chain"] == fc], dtype=np.float64)
+            for fc in focal_chains
+        }
         focal_xyz = np.array([a["xyz"] for a in atoms if a["chain"] in set(focal_chains)], dtype=np.float64)
     else:
+        focal_lig_map = None
         focal_ca_map = {
             (a["chain"], a["seq"]): (a["xyz"], a["b"])
             for ch in focal_chains
@@ -288,6 +293,7 @@ def score_model_record(
         "_anchor_ca_map": anchor_ca_map,
         "_focal_xyz": focal_xyz,
         "_focal_ca_map": focal_ca_map,
+        "_focal_lig_map": focal_lig_map,
     }
 
     # Enrich with deterministic interface physics metrics when sibling module is available
@@ -317,13 +323,24 @@ def score_model_record(
             ):
                 if k in phys:
                     rec[k] = phys[k]
-            _, pin_sig = physics_cache_signatures(onto, pin_set)
+            _, pin_sig = physics_cache_signatures(
+                onto, pin_set, chain_comp=cmap, n_tokens=len(tok_chains or ())
+            )
             rec["_pinned_sig"] = pin_sig
-            # Minor single-sidechain/polar diffusion pinch (1-2 non-backbone contacts in 1.20-1.50 A):
+            # Minor single-sidechain/polar diffusion pinch (1-2 non-backbone polar contacts in 1.20-1.50 A):
             # keep eligible for clash-free pool & apply gentle -0.03 penalty in adjudicate instead of hard burial
             if phys.get("pb_lite_minor_pinch") and phys.get("pb_lite_valid") and not poly_clash:
                 rec["n_clash_eff"] = 0
                 rec["s_focal"] = round(conf_score - 100.0 * has_clash, 5)
+            elif bool(phys.get("has_inter_gross_clash", False)) and not is_conf:
+                rec["n_clash_eff"] = max(int(rec.get("n_clash_eff", 0)), 1)
+                rec["s_focal"] = round(
+                    conf_score
+                    - 100.0 * has_clash
+                    - 0.05 * float(rec["n_clash_eff"])
+                    - (100.0 if poly_clash else 0.0),
+                    5,
+                )
             phys_enriched = True
     except Exception:
         phys_enriched = False
@@ -740,7 +757,9 @@ class UniversalRanker:
             )
 
             phys_fn = score_interface_physics_cached
-            _, cur_pin_sig = physics_cache_signatures(onto, pin_set)
+            _, cur_pin_sig = physics_cache_signatures(
+                onto, pin_set, chain_comp=chain_comp, n_tokens=len(tok_chains or ())
+            )
         except Exception:
             phys_fn = None
 
@@ -749,7 +768,7 @@ class UniversalRanker:
             if cif_p.exists():
                 needs_phys = (
                     r.get("ipsae") is None
-                    or (pinned_exclude_pairs is not None and r.get("_pinned_sig") != cur_pin_sig)
+                    or r.get("_pinned_sig", "none") != cur_pin_sig
                 )
                 if phys_fn is not None and needs_phys:
                     try:
@@ -774,6 +793,8 @@ class UniversalRanker:
                             r["_pinned_sig"] = cur_pin_sig
                             if phys.get("pb_lite_minor_pinch") and phys.get("pb_lite_valid") and not bool(r.get("poly_clash", False)):
                                 r["n_clash_eff"] = 0
+                            elif bool(phys.get("has_inter_gross_clash", False)) and not is_conf:
+                                r["n_clash_eff"] = max(int(r.get("n_clash_eff", 0)), 1)
                     except Exception:
                         pass
                 elif pinned_exclude_pairs and r.get("excl_violation") is None:

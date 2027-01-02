@@ -197,7 +197,10 @@ python3 code/steer_af3.py adjudicate --out run_dir --auto-match-seeds
    basins must beat `T0 + delta_EVT`; multi-seed verified clusters (`>= 3`
    independent clean trunks, `excl_violation <= 0.15`) attenuate EVT, while
    permanent exclusion violations (`excl_violation > 0.20`) and gross PB-lite
-   clashes (`-0.25`) are deterministically demoted in `adjudicate` (minor 1–2
-   non-backbone polar pinches in `1.20–1.50 Å` receive a gentle `-0.03` penalty
-   and `"MINOR_POLAR_PINCH_RESAMPLE"` flag; per-CIF physics scores persist in
-   `physics_cache.json`).
+   clashes (backbone/NA-core `< 2.0 Å`, heavy `< 1.2 Å`, non-polar/carbon
+   `< 1.5 Å`, `C–C < 1.60 Å`, aromatic/covalent `"RING_PENETRATION"`, `>= 3`
+   contacts `< 1.5 Å`, chain breaks, or clashing/exploded ligand -> `-0.25`,
+   `pb_lite_valid=False`) are deterministically demoted in `adjudicate` (minor
+   1–2 strictly non-backbone polar `N/O/S` pinches in `1.20–1.50 Å` receive a
+   gentle `-0.03` penalty and `"MINOR_POLAR_PINCH_RESAMPLE"` flag; per-CIF
+   physics scores persist in versioned `physics_cache.json`).

@@ -301,7 +301,12 @@ def parse_cif_atoms(cif_path: Path) -> List[Dict[str, Any]]:
             seq_s = toks[idx["label_seq_id"]] if "label_seq_id" in idx else toks[idx.get("auth_seq_id", 0)]
             seq = int(seq_s) if seq_s.lstrip("-").isdigit() else 0
             comp = toks[idx["label_comp_id"]].upper() if "label_comp_id" in idx else ""
-            aname = toks[idx["label_atom_id"]].strip("\"'") if "label_atom_id" in idx else ""
+            raw_an = toks[idx["label_atom_id"]] if "label_atom_id" in idx else ""
+            aname = (
+                raw_an[1:-1]
+                if (len(raw_an) >= 2 and raw_an[0] == raw_an[-1] and raw_an[0] in ("\"", "'"))
+                else raw_an
+            )
             x = float(toks[idx["Cartn_x"]])
             y = float(toks[idx["Cartn_y"]])
             z = float(toks[idx["Cartn_z"]])
@@ -402,6 +407,79 @@ def _paired_folded_ca_permuted(
     )
 
 
+def _bounded_index_perms(k: int, max_perms: int = 24) -> List[Tuple[int, ...]]:
+    idx = list(range(k))
+    if k <= 4:
+        return list(itertools.permutations(idx))[:max_perms]
+    perms: List[Tuple[int, ...]] = [tuple(idx)]
+    for sh in range(1, k):
+        perms.append(tuple(idx[sh:] + idx[:sh]))
+    for i in range(k):
+        for j in range(i + 1, k):
+            if len(perms) >= max_perms:
+                break
+            sw = list(idx)
+            sw[i], sw[j] = sw[j], sw[i]
+            t_sw = tuple(sw)
+            if t_sw not in perms:
+                perms.append(t_sw)
+    return perms[:max_perms]
+
+
+def _build_chain_group_maps(
+    chains: Sequence[str],
+    sym_groups: Sequence[Sequence[str]],
+    max_perms: int = 24,
+) -> List[Dict[str, str]]:
+    """Build chain-label permutations prioritizing synchronized lockstep rotations across equal-size groups."""
+    if not sym_groups:
+        return []
+    maps: List[Dict[str, str]] = []
+    seen_sigs: Set[Tuple[Tuple[str, str], ...]] = set()
+
+    def _add_map(cmap: Dict[str, str]) -> None:
+        sig = tuple(sorted(cmap.items()))
+        if sig not in seen_sigs and len(maps) < max_perms:
+            seen_sigs.add(sig)
+            maps.append(cmap)
+
+    # 1. Identity first
+    _add_map({ch: ch for ch in chains})
+
+    # 2. Lockstep permutations across equal-cardinality groups (captures C_k / D_k on A_k B_k heterooligomers)
+    by_size: Dict[int, List[Sequence[str]]] = {}
+    for grp in sym_groups:
+        by_size.setdefault(len(grp), []).append(grp)
+    size_perm_lists: List[Tuple[List[Sequence[str]], List[Tuple[int, ...]]]] = [
+        (grps, _bounded_index_perms(sz, max_perms=max_perms))
+        for sz, grps in sorted(by_size.items())
+    ]
+    for idx_combo in itertools.product(*(plist for _, plist in size_perm_lists)):
+        cmap = {ch: ch for ch in chains}
+        for (grps, _), perm_idx in zip(size_perm_lists, idx_combo):
+            for grp in grps:
+                for src, p_i in zip(grp, perm_idx):
+                    cmap[src] = grp[p_i]
+        _add_map(cmap)
+        if len(maps) >= max_perms:
+            return maps
+
+    # 3. Remaining independent group cross-products up to max_perms
+    group_perms: List[List[Tuple[str, ...]]] = [
+        [tuple(grp[i] for i in p_idx) for p_idx in _bounded_index_perms(len(grp), max_perms=max_perms)]
+        for grp in sym_groups
+    ]
+    for combo in itertools.product(*group_perms):
+        cmap = {ch: ch for ch in chains}
+        for grp, perm in zip(sym_groups, combo):
+            for src, dst in zip(grp, perm):
+                cmap[src] = dst
+        _add_map(cmap)
+        if len(maps) >= max_perms:
+            break
+    return maps
+
+
 def _equivalent_partner_chain_maps(
     onto: Optional[Dict[str, Any]],
     max_perms: int = 24,
@@ -424,40 +502,90 @@ def _equivalent_partner_chain_maps(
         if sq:
             groups_by_seq.setdefault(sq, []).append(ch)
     sym_groups = [chs for chs in groups_by_seq.values() if len(chs) >= 2]
-    if not sym_groups:
+    return _build_chain_group_maps(partner_chains, sym_groups, max_perms=max_perms)
+
+
+def _equivalent_focal_chain_maps(
+    onto: Optional[Dict[str, Any]],
+    max_perms: int = 24,
+) -> List[Dict[str, str]]:
+    """Generate chain-label permutations across identical-sequence focal polymers or identical ligands."""
+    if not onto:
+        return []
+    focal_chains = list(onto.get("focal_chains") or [])
+    if len(focal_chains) < 2:
         return []
 
-    # Build bounded per-group permutations (full permutations for <=4, cyclic+swaps for larger)
-    group_perms: List[List[Tuple[str, ...]]] = []
-    for grp in sym_groups:
-        if len(grp) <= 4:
-            group_perms.append(list(itertools.permutations(grp)))
-        else:
-            perms_g: List[Tuple[str, ...]] = [tuple(grp)]
-            n_g = len(grp)
-            for sh in range(1, n_g):
-                perms_g.append(tuple(grp[sh:] + grp[:sh]))
-            for i in range(n_g):
-                for j in range(i + 1, n_g):
-                    if len(perms_g) >= max_perms:
-                        break
-                    sw = list(grp)
-                    sw[i], sw[j] = sw[j], sw[i]
-                    t_sw = tuple(sw)
-                    if t_sw not in perms_g:
-                        perms_g.append(t_sw)
-            group_perms.append(perms_g[:max_perms])
+    steered_ligs = list(onto.get("steered_ligs") or [])
+    if steered_ligs:
+        groups_by_lig: Dict[Tuple[Any, str], List[str]] = {}
+        for l in steered_ligs:
+            lid = str(l.get("id", ""))
+            if lid in focal_chains:
+                sig = (tuple(l.get("ccd") or ()), str(l.get("smiles") or ""))
+                groups_by_lig.setdefault(sig, []).append(lid)
+        sym_groups = [chs for chs in groups_by_lig.values() if len(chs) >= 2]
+        return _build_chain_group_maps(focal_chains, sym_groups, max_perms=max_perms)
 
-    maps: List[Dict[str, str]] = []
-    for combo in itertools.product(*group_perms):
-        cmap = {ch: ch for ch in partner_chains}
-        for grp, perm in zip(sym_groups, combo):
-            for src, dst in zip(grp, perm):
-                cmap[src] = dst
-        maps.append(cmap)
-        if len(maps) >= max_perms:
-            break
-    return maps
+    seq_map: Dict[str, str] = dict(onto.get("poly_seq_map") or {})
+    if not seq_map:
+        for p in onto.get("polymers") or []:
+            if p.get("id") and p.get("seq"):
+                seq_map[str(p["id"])] = str(p["seq"])
+    groups_by_seq: Dict[str, List[str]] = {}
+    for ch in focal_chains:
+        sq = seq_map.get(ch, "")
+        if sq:
+            groups_by_seq.setdefault(sq, []).append(ch)
+    sym_groups = [chs for chs in groups_by_seq.values() if len(chs) >= 2]
+    return _build_chain_group_maps(focal_chains, sym_groups, max_perms=max_perms)
+
+
+def _focal_pairs_for_maps(
+    r1: Dict[str, Any],
+    r2: Dict[str, Any],
+    focal_maps: Sequence[Dict[str, str]],
+) -> List[Tuple[np.ndarray, np.ndarray]]:
+    """Build `(F1, F2)` coordinate pairs across equivalent focal chain permutations."""
+    out: List[Tuple[np.ndarray, np.ndarray]] = []
+    fm1 = r1.get("_focal_ca_map")
+    fm2 = r2.get("_focal_ca_map")
+    lm1 = r1.get("_focal_lig_map")
+    lm2 = r2.get("_focal_lig_map")
+
+    if fm1 is not None and fm2 is not None:
+        maps_eff = list(focal_maps) if focal_maps else [{}]
+        for fmap in maps_eff:
+            F1, F2 = (_paired_folded_ca_permuted(fm1, fm2, fmap) if fmap else _paired_folded_ca(fm1, fm2))
+            if len(F1) > 0 and len(F1) == len(F2):
+                out.append((F1, F2))
+        return out
+
+    if isinstance(lm1, dict) and isinstance(lm2, dict) and lm1 and lm2 and focal_maps:
+        f_order = [c for c in (r1.get("focal_chains") or list(lm1.keys())) if c in lm1]
+        for fmap in focal_maps:
+            p1_list: List[np.ndarray] = []
+            p2_list: List[np.ndarray] = []
+            ok = True
+            for c1 in f_order:
+                c2 = fmap.get(c1, c1)
+                arr1 = lm1.get(c1)
+                arr2 = lm2.get(c2)
+                if arr1 is None or arr2 is None or len(arr1) != len(arr2) or len(arr1) == 0:
+                    ok = False
+                    break
+                p1_list.append(np.asarray(arr1, dtype=np.float64))
+                p2_list.append(np.asarray(arr2, dtype=np.float64))
+            if ok and p1_list:
+                out.append((np.concatenate(p1_list, axis=0), np.concatenate(p2_list, axis=0)))
+        if out:
+            return out
+
+    F1 = np.asarray(r1.get("_focal_xyz", np.empty((0, 3))), dtype=np.float64)
+    F2 = np.asarray(r2.get("_focal_xyz", np.empty((0, 3))), dtype=np.float64)
+    if len(F1) > 0 and len(F1) == len(F2):
+        out.append((F1, F2))
+    return out
 
 
 def focal_rmsd_between_symmetric(
@@ -466,27 +594,43 @@ def focal_rmsd_between_symmetric(
     onto: Optional[Dict[str, Any]] = None,
     is_conf: bool = False,
 ) -> float:
-    """Symmetry-aware anchor-aligned focal RMSD across identical-sequence partner chains."""
+    """Symmetry-aware anchor-aligned focal RMSD across physically symmetric partner & focal copies."""
     base = focal_rmsd_between(r1, r2, is_conf=is_conf)
     if is_conf or onto is None:
         return base
     m1 = r1.get("_anchor_ca_map")
     m2 = r2.get("_anchor_ca_map")
-    if not m1 or not m2:
-        return base
     perm_maps = _equivalent_partner_chain_maps(onto)
-    if len(perm_maps) <= 1:
+    focal_maps = _equivalent_focal_chain_maps(onto)
+    if len(perm_maps) <= 1 and len(focal_maps) <= 1:
         return base
 
-    if r1.get("_focal_ca_map") is not None and r2.get("_focal_ca_map") is not None:
-        F1, F2 = _paired_folded_ca(r1["_focal_ca_map"], r2["_focal_ca_map"])
-    else:
-        F1 = np.asarray(r1.get("_focal_xyz", np.empty((0, 3))), dtype=np.float64)
-        F2 = np.asarray(r2.get("_focal_xyz", np.empty((0, 3))), dtype=np.float64)
-    if len(F1) == 0 or len(F1) != len(F2):
+    focal_coord_pairs = _focal_pairs_for_maps(r1, r2, focal_maps)
+    if not focal_coord_pairs:
         return base
+
+    # Compute baseline identity anchor alignment & anchor self-RMSD
+    if m1 and m2:
+        A1_id, A2_id = _paired_folded_ca(m1, m2)
+    else:
+        A1_id = np.asarray(r1.get("_anchor_ca", np.empty((0, 3))), dtype=np.float64)
+        A2_id = np.asarray(r2.get("_anchor_ca", np.empty((0, 3))), dtype=np.float64)
+    if len(A1_id) < 3 or len(A1_id) != len(A2_id):
+        return base
+    R_id, t_id = kabsch_transform(A1_id, A2_id)
+    base_anchor_rmsd = float(np.sqrt(np.mean(np.sum((A1_id @ R_id + t_id - A2_id) ** 2, axis=-1))))
+    # Physical symmetry gate: reject partner permutations that break quaternary assembly geometry
+    max_sym_anchor_rmsd = max(3.0, 1.75 * base_anchor_rmsd)
 
     best = base
+    for F1, F2 in focal_coord_pairs:
+        d_id = float(np.sqrt(np.mean(np.sum((F1 @ R_id + t_id - F2) ** 2, axis=-1))))
+        if d_id < best:
+            best = d_id
+
+    if not m1 or not m2 or len(perm_maps) <= 1:
+        return best
+
     for cmap in perm_maps:
         if all(k == v for k, v in cmap.items()):
             continue
@@ -494,9 +638,13 @@ def focal_rmsd_between_symmetric(
         if len(A1) < 3:
             continue
         R, t = kabsch_transform(A1, A2)
-        d = float(np.sqrt(np.mean(np.sum((F1 @ R + t - F2) ** 2, axis=-1))))
-        if d < best:
-            best = d
+        perm_anchor_rmsd = float(np.sqrt(np.mean(np.sum((A1 @ R + t - A2) ** 2, axis=-1))))
+        if perm_anchor_rmsd > max_sym_anchor_rmsd:
+            continue
+        for F1, F2 in focal_coord_pairs:
+            d = float(np.sqrt(np.mean(np.sum((F1 @ R + t - F2) ** 2, axis=-1))))
+            if d < best:
+                best = d
     return best
 
 

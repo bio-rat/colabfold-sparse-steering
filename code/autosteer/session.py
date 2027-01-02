@@ -395,15 +395,48 @@ class SteerSession:
         self._scored_cache.clear()
 
     def _apply_pinned_excl(self, seed_mat: np.ndarray) -> np.ndarray:
-        """Overlay permanent physical exclusions onto any positive seed bias matrix."""
+        """Overlay permanent physical exclusions onto any positive seed bias matrix (exclusions win)."""
         if self.pinned_excl_mat is not None and self.pinned_excl_mat.shape == seed_mat.shape:
-            if np.any(self.pinned_excl_mat < -0.5):
+            pin_mask = self.pinned_excl_mat < -0.5
+            if np.any(pin_mask):
                 return np.where(
-                    seed_mat > 0.0,
-                    seed_mat,
+                    pin_mask,
                     np.minimum(seed_mat, self.pinned_excl_mat),
+                    seed_mat,
                 ).astype(np.float32)
         return seed_mat
+
+    def _apply_warmup_excl(
+        self,
+        seed_mat: np.ndarray,
+        warmup_excl: Optional[np.ndarray],
+    ) -> np.ndarray:
+        """Overlay warmup-only exclusions onto a Gaussian seed matrix (masking 8 A spillover)."""
+        if warmup_excl is None or warmup_excl.shape != seed_mat.shape:
+            return seed_mat
+        w_mask = warmup_excl < -0.5
+        if not np.any(w_mask):
+            return seed_mat
+        out = np.where(w_mask, np.minimum(seed_mat, warmup_excl), seed_mat).astype(np.float32)
+        # Defensive guard: if user's warmup_excl overlapped 100% of positive seed pairs, retain tight <4.5 A core
+        if np.any(np.triu(seed_mat, k=1) > 0.0) and not np.any(np.triu(out, k=1) > 0.0):
+            out = np.where(seed_mat >= 2.0, seed_mat, out).astype(np.float32)
+        return out
+
+    def _current_pinned_sig(self) -> str:
+        pin_pairs = self._pinned_exclude_pairs()
+        try:
+            from .physics_metrics import physics_cache_signatures  # type: ignore
+
+            _, sig = physics_cache_signatures(
+                self.onto,
+                pin_pairs or None,
+                chain_comp=self.chain_comp,
+                n_tokens=len(self.tok_chains),
+            )
+            return sig
+        except Exception:
+            return "pinned" if pin_pairs else "none"
 
     def _get_physics_cache(self) -> Optional[Dict[str, Any]]:
         if self._physics_cache is None:
@@ -412,7 +445,7 @@ class SteerSession:
 
                 self._physics_cache = load_physics_cache(self.out_dir / self.PHYSICS_CACHE_FILE)
             except Exception:
-                self._physics_cache = {"version": 1, "entries": {}}
+                self._physics_cache = {"version": 2, "entries": {}}
         return self._physics_cache
 
     def _flush_physics_cache(self) -> None:
@@ -445,7 +478,9 @@ class SteerSession:
 
     def _score_cached(self, meta: Dict[str, Any]) -> Dict[str, Any]:
         cif = str(meta["cif"])
-        if cif not in self._scored_cache:
+        cur_pin_sig = self._current_pinned_sig()
+        cached = self._scored_cache.get(cif)
+        if cached is None or cached.get("_pinned_sig", "none") != cur_pin_sig:
             rec = self._score_cif(
                 Path(cif),
                 pinned_exclude_pairs=self._pinned_exclude_pairs() or None,
@@ -858,13 +893,15 @@ class SteerSession:
                     if n_pos_g > 0:
                         seed_mat = br.bias_matrix.astype(np.float32, copy=True)
                     else:
-                        seed_mat, n_pos_g, _ = build_smooth_gaussian_bias(
+                        raw_g, n_pos_g, _ = build_smooth_gaussian_bias(
                             sc_path,
                             self.tok_chains,
                             self.tok_res,
                             self.chain_comp,
                             peak=refine_peak,
                         )
+                        seed_mat = self._apply_warmup_excl(raw_g, np.minimum(br.bias_matrix, 0.0))
+                        n_pos_g = int(np.sum(np.triu(seed_mat, k=1) > 0.0))
                 else:
                     scout_recs: List[Dict[str, Any]] = []
                     bias_p = write_fp16_matrix(br.bias_matrix, b_dir / "scout_bias2d.fp16")
@@ -1120,6 +1157,7 @@ class SteerSession:
                 focal_tokens=compiler.focal_tokens,
                 seed_rec=seed_rec_for_diag,
                 is_conf=(self.mode == "conformation"),
+                onto=self.onto,
             )
             branch_diags.append(b_diag)
             round_summary_branches.append({
@@ -1221,13 +1259,7 @@ class SteerSession:
                 continue
             eff_rmode = ("warmup_hold" if n_pos > 150 else "adaptive") if rmode_raw == "auto" else rmode_raw
             cap_n = compiler._compute_cap_pairs(list(zip(*np.where(np.triu(seed_mat, k=1) > 0.0))))
-            eff_seed_mat = self._apply_pinned_excl(seed_mat)
-            if warmup_excl is not None and warmup_excl.shape == eff_seed_mat.shape:
-                eff_seed_mat = np.where(
-                    eff_seed_mat > 0.0,
-                    eff_seed_mat,
-                    np.minimum(eff_seed_mat, warmup_excl),
-                ).astype(np.float32)
+            eff_seed_mat = self._apply_warmup_excl(self._apply_pinned_excl(seed_mat), warmup_excl)
 
             for sd in seeds:
                 sd_dir = r_dir / f"{Path(str(bid)).stem}_seed{sd}"
@@ -1266,20 +1298,62 @@ class SteerSession:
                     )
                     trace = load_thermostat_trace(trace_p, sd_dir / "fold.log")
                     stop_init = str(trace.get("stop_reason", "CAP")).upper()
-                    if allow_warmup_fallback and stop_init in ("ABORT_NOISE", "SNAPBACK"):
+                    geom_snapped = False
+                    if allow_warmup_fallback and cifs and stop_init not in ("ABORT_NOISE", "SNAPBACK"):
+                        probe_recs = [self._score_cif(c, pinned_exclude_pairs=pinned_pairs) for c in cifs]
+                        probe_diag = diagnose_branch(
+                            branch_id=f"{bid}_s{sd}_probe",
+                            trace=trace,
+                            compiled=None,
+                            branch_recs=probe_recs,
+                            tok_chains=self.tok_chains,
+                            tok_res=self.tok_res,
+                            chain_comp=self.chain_comp,
+                            t0_rec=t0_top,
+                            known_basin_pairs=known_pairs,
+                            t0_rep_xyz=compiler.t0_rep_xyz,
+                            focal_tokens=compiler.focal_tokens,
+                            seed_rec=seed_rec,
+                            is_conf=(self.mode == "conformation"),
+                            onto=self.onto,
+                        )
+                        geom_snapped = probe_diag["why"].get("code") in ("RECAPTURED_BY_T0", "DRIFTED_OFF_SEED")
+                    if allow_warmup_fallback and (stop_init in ("ABORT_NOISE", "SNAPBACK") or geom_snapped):
                         fb_cifs, fb_trace = self._run_warmup_hold_refine(
                             ref_dir=sd_dir / "warmup_fallback",
                             seed_mat=eff_seed_mat,
                             seed_b=int(sd),
                             samples=int(samples),
-                            hold_passes=min(eff_hold, 4),
-                            refine_recycles=24,
+                            hold_passes=eff_hold,
+                            refine_recycles=max(24, eff_hold + 18),
                             lig_asym=lig_asym,
                         )
                         fb_stop = str(fb_trace.get("stop_reason", "UNKNOWN")).upper()
                         if fb_cifs and fb_stop not in ("ABORT_NOISE", "SNAPBACK"):
-                            cifs = fb_cifs
-                            trace = fb_trace
+                            if geom_snapped:
+                                fb_recs = [self._score_cif(c, pinned_exclude_pairs=pinned_pairs) for c in fb_cifs]
+                                fb_diag = diagnose_branch(
+                                    branch_id=f"{bid}_s{sd}_fb",
+                                    trace=fb_trace,
+                                    compiled=None,
+                                    branch_recs=fb_recs,
+                                    tok_chains=self.tok_chains,
+                                    tok_res=self.tok_res,
+                                    chain_comp=self.chain_comp,
+                                    t0_rec=t0_top,
+                                    known_basin_pairs=known_pairs,
+                                    t0_rep_xyz=compiler.t0_rep_xyz,
+                                    focal_tokens=compiler.focal_tokens,
+                                    seed_rec=seed_rec,
+                                    is_conf=(self.mode == "conformation"),
+                                    onto=self.onto,
+                                )
+                                if fb_diag["why"].get("code") not in ("RECAPTURED_BY_T0", "DRIFTED_OFF_SEED"):
+                                    cifs = fb_cifs
+                                    trace = fb_trace
+                            else:
+                                cifs = fb_cifs
+                                trace = fb_trace
 
                 stop_r = str(trace.get("stop_reason", "CAP")).upper()
                 is_rev = bool(trace.get("reverted_to_peak", False))
@@ -1320,6 +1394,7 @@ class SteerSession:
                         focal_tokens=compiler.focal_tokens,
                         seed_rec=seed_rec,
                         is_conf=(self.mode == "conformation"),
+                        onto=self.onto,
                     )
                 )
 
@@ -1778,22 +1853,25 @@ class SteerSession:
             br = compiled.branches[0]
             seed_p = self.next_seed
             self.next_seed += 1
-            eff_mat = self._apply_pinned_excl(br.bias_matrix)
-            if warmup_excl is not None and warmup_excl.shape == eff_mat.shape:
-                eff_mat = np.where(
-                    eff_mat > 0.0,
-                    eff_mat,
-                    np.minimum(eff_mat, warmup_excl),
-                ).astype(np.float32)
+            eff_mat = self._apply_warmup_excl(self._apply_pinned_excl(br.bias_matrix), warmup_excl)
             extra_env: Dict[str, str] = {}
             if dial_v > 1e-6:
                 if has_ligand:
+                    extra_env["AF3_STEER_WHERE"] = "3"
+                    extra_env["AF3_STEER_UNTIL_SIGMA"] = "2.8"
+                    extra_env["AF3_STEER_MID_SIGMA"] = "8.2"
                     extra_env["AF3_STEER_TRUNK_TEMP"] = f"{1.0 + 0.6 * dial_v:.3f}"
+                    extra_env["AF3_STEER_DIFF_TEMP"] = f"{1.0 + 2.4 * dial_v:.3f}"
                     extra_env["AF3_STEER_PL_TOP_SUPPRESS"] = f"{0.15 * dial_v:.3f}"
-                    extra_env["AF3_STEER_PL_DROP"] = f"{0.20 * dial_v:.3f}"
+                    extra_env["AF3_STEER_TOP_CAP"] = "1"
+                    extra_env["AF3_STEER_HEAD_CAP"] = "4.5"
+                    if dial_v >= 0.5 - 1e-9:
+                        extra_env["AF3_STEER_PL_DROP"] = f"{0.20 * dial_v:.3f}"
                     extra_env["AF3_STEER_TRUNK_MAXPASS"] = str(
                         max(1, br.hold_passes if br.release_mode == "warmup_hold" else 5)
                     )
+                    if self.model == "rosettafold3":
+                        extra_env["AF3_STEER_CHIRAL_FIX"] = "0"
                 else:
                     extra_env["AF3_STEER_PP_TEMP"] = f"{1.0 + 1.5 * dial_v:.3f}"
 
@@ -1949,6 +2027,8 @@ class SteerSession:
             seed_mat_w, n_pos_w, _ = build_smooth_gaussian_bias(
                 Path(best_p["cif"]), self.tok_chains, self.tok_res, self.chain_comp, peak=3.0
             )
+            seed_mat_w = self._apply_warmup_excl(self._apply_pinned_excl(seed_mat_w), warmup_excl)
+            n_pos_w = int(np.sum(np.triu(seed_mat_w, k=1) > 0.0))
             if n_pos_w > 0:
                 val_dir = scan_dir / "full_msa_validation"
                 val_seed = self.next_seed
