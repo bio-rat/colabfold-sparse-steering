@@ -15,6 +15,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Un
 import numpy as np
 
 from .geometry import (
+    build_token_grid_from_atoms as _geom_build_token_grid_from_atoms,
     compute_token_plddt,
     compute_token_rep_xyz,
     map_atoms_to_tokens,
@@ -157,48 +158,8 @@ def build_token_grid_from_atoms(
     atoms: Sequence[Dict[str, Any]],
     onto: Dict[str, Any],
 ) -> Tuple[List[str], List[int], List[str]]:
-    """Build AF3 token grid from pre-parsed atoms (works for both mmCIF and PDB)."""
-    poly_map = {p["id"]: p for p in onto.get("polymers", [])}
-    atoms_by_chain: Dict[str, List[Dict[str, Any]]] = {}
-    for a in atoms:
-        atoms_by_chain.setdefault(a["chain"], []).append(a)
-
-    chain_order = list(onto.get("chain_order") or [])
-    if not chain_order:
-        seen: Set[str] = set()
-        for a in atoms:
-            if a["chain"] not in seen:
-                seen.add(a["chain"])
-                chain_order.append(a["chain"])
-
-    tok_chains: List[str] = []
-    tok_res: List[int] = []
-    tok_comps: List[str] = []
-
-    for cid in chain_order:
-        if cid in poly_map:
-            p = poly_map[cid]
-            ch_atoms = atoms_by_chain.get(cid, [])
-            res_comp = {a["seq"]: a.get("comp", "") for a in ch_atoms if a["seq"] > 0}
-            seq_str = p.get("seq", "")
-            L = max(int(p.get("length", 0)), max(res_comp.keys(), default=0))
-            for r in range(1, L + 1):
-                tok_chains.append(cid)
-                tok_res.append(r)
-                comp = res_comp.get(r) or (seq_str[r - 1] if 0 <= r - 1 < len(seq_str) else "UNK")
-                tok_comps.append(comp)
-        else:
-            ch_atoms = atoms_by_chain.get(cid, [])
-            if ch_atoms:
-                for idx_a, a in enumerate(ch_atoms, start=1):
-                    tok_chains.append(cid)
-                    tok_res.append(idx_a)
-                    tok_comps.append(a.get("comp", "LIG"))
-            else:
-                tok_chains.append(cid)
-                tok_res.append(1)
-                tok_comps.append("LIG")
-    return tok_chains, tok_res, tok_comps
+    """Build PTM-aware AF3 token grid from pre-parsed atoms (works for both mmCIF and PDB)."""
+    return _geom_build_token_grid_from_atoms(atoms, onto)
 
 
 def extract_contacts_from_atoms(

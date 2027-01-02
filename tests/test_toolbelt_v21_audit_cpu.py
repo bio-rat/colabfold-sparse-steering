@@ -29,13 +29,18 @@ CODE_DIR = Path(__file__).resolve().parents[1] / "code"
 if str(CODE_DIR) not in sys.path:
     sys.path.insert(0, str(CODE_DIR))
 
-from autosteer.bio_tools import _extract_acc_from_msa_header, probe_biology
+from autosteer.bio_tools import _extract_acc_from_msa_header, detect_propeptide, probe_biology
 from autosteer.diagnostics import diagnose_branch
 from autosteer.geometry import (
     build_chain_component_map,
     build_smooth_gaussian_bias,
     build_token_grid,
+    compute_relative_sasa,
+    compute_token_plddt,
+    compute_token_rep_xyz,
     focal_rmsd_between_symmetric,
+    map_atoms_to_tokens,
+    parse_cif_atoms,
     parse_job_ontology,
     read_fp16_matrix,
 )
@@ -46,6 +51,7 @@ from autosteer.physics_metrics import (
     load_physics_cache,
     score_interface_physics_cached,
 )
+from autosteer.priors import BioPriorCompiler
 from autosteer.ranker import UniversalRanker, is_clash_free, score_model_record
 from autosteer.session import SteerSession
 
@@ -723,6 +729,200 @@ class TestToolbeltV21ArchitectAudit(unittest.TestCase):
         d_ref = sess.refine(["H_rot_seed"], seeds=[61], samples=1, release_mode="auto", hold_passes=6)
         self.assertEqual(d_ref["branches"][0]["why"]["code"], "VALIDATED_BY_UNBIASED_TRUNK")
         self.assertEqual(d_ref["branches"][0]["when"]["stop"], "WARMUP_CLEAN_TAIL")
+
+    # ------------------------------------------------------------------
+    # Audit 8: PTM (`modifications`) per-atom token grid & selector expansion
+    # ------------------------------------------------------------------
+    def test_audit8_ptm_per_atom_token_grid_and_selector_expansion(self) -> None:
+        seq_a = "AEQDNSTVLAASEEQDNSTVLAAEQDNTAVLAAEQDNSTV"  # 40 aa (S at 12, T at 28)
+        seq_b = "MVLSPADKTNVKAAYGKVGAHAGEYGAEAL"            # 30 aa (Y at 15)
+        job_p = self.tmp / "ptm_complex.json"
+        job_p.write_text(
+            json.dumps(
+                {
+                    "name": "ptm_complex",
+                    "sequences": [
+                        {
+                            "protein": {
+                                "id": "A",
+                                "sequence": seq_a,
+                                "modifications": [
+                                    {"ptmType": "SEP", "ptmPosition": 12},
+                                    {"ptmType": "TPO", "ptmPosition": 28},
+                                ],
+                            }
+                        },
+                        {
+                            "protein": {
+                                "id": "B",
+                                "sequence": seq_b,
+                                "modifications": [
+                                    {"ptmType": "CCD_PTR", "ptmPosition": 15},
+                                ],
+                            }
+                        },
+                        {"ligand": {"id": "C", "ccdCodes": ["ZN"]}},
+                        {"ligand": {"id": "D", "ccdCodes": ["ATP"]}},
+                    ],
+                }
+            )
+        )
+        onto = parse_job_ontology(job_p)
+        # Chain A: 40 + (10-1) + (11-1) = 59 tokens; Chain B: 30 + (16-1) = 45 tokens; ZN=1; ATP=31 -> 136 total!
+        self.assertEqual(onto["polymers"][0]["token_count"], 59)
+        self.assertEqual(onto["polymers"][1]["token_count"], 45)
+        self.assertEqual(onto["total_tokens"], 136)
+
+        # Pre-flight token grid (even before T0 CIF exists!) must also equal 136 tokens
+        tc_pre, tr_pre, tcomp_pre = build_token_grid(self.tmp / "nonexistent.cif", onto)
+        self.assertEqual(len(tc_pre), 136)
+        self.assertEqual(sum(1 for c, r in zip(tc_pre, tr_pre) if (c, r) == ("A", 12)), 10)
+        self.assertEqual(sum(1 for c, r in zip(tc_pre, tr_pre) if (c, r) == ("A", 28)), 11)
+        self.assertEqual(sum(1 for c, r in zip(tc_pre, tr_pre) if (c, r) == ("B", 15)), 16)
+
+        # Now build a realistic T0 mmCIF with exact heavy-atom counts on SEP (10), TPO (11), PTR (16), ZN (1), ATP (31)
+        ca_a = _helix_coords(40, (0.0, 0.0, 0.0))
+        ca_b = _helix_coords(30, (22.0, 0.0, 0.0))
+        # Write standard residues via _write_cif, then replace A:12, A:28, B:15 with exact PTM heavy-atom records
+        base_cif = _write_cif(
+            self.tmp / "ptm_base.cif",
+            {"A": (seq_a, ca_a, np.full(40, 88.0)), "B": (seq_b, ca_b, np.full(30, 86.0))},
+            {
+                "C": ("ZN", np.array([[5.0, 5.0, 5.0]]), 92.0),
+                "D": ("ATP", np.array([[8.0 + 0.4 * k, 6.0 + 0.3 * (k % 4), 4.0] for k in range(31)]), 85.0),
+            },
+        )
+        filtered_lines = []
+        for ln in base_cif.read_text().splitlines():
+            toks = ln.split()
+            if len(toks) >= 11 and toks[0] == "ATOM":
+                ch_l, sq_l = toks[5], int(toks[6])
+                if (ch_l == "A" and sq_l in (12, 28)) or (ch_l == "B" and sq_l == 15):
+                    continue
+            filtered_lines.append(ln)
+        aid = 5000
+        sep_names = ("N", "CA", "C", "O", "CB", "OG", "P", "O1P", "O2P", "O3P")
+        for k, nm in enumerate(sep_names):
+            pt = ca_a[11] + np.array([1.5 + 0.45 * k, 0.2 * (k % 3), 0.0])
+            el = "P" if nm == "P" else nm[0]
+            filtered_lines.append(f"HETATM {aid} {el} {nm} SEP A 12 {pt[0]:.3f} {pt[1]:.3f} {pt[2]:.3f} 91.00")
+            aid += 1
+        tpo_names = ("N", "CA", "C", "O", "CB", "OG1", "CG2", "P", "O1P", "O2P", "O3P")
+        for k, nm in enumerate(tpo_names):
+            pt = ca_a[27] + np.array([1.5 + 0.45 * k, 0.2 * (k % 3), 0.0])
+            el = "P" if nm == "P" else nm[0]
+            filtered_lines.append(f"HETATM {aid} {el} {nm} TPO A 28 {pt[0]:.3f} {pt[1]:.3f} {pt[2]:.3f} 89.00")
+            aid += 1
+        ptr_names = ("N", "CA", "C", "O", "CB", "CG", "CD1", "CD2", "CE1", "CE2", "CZ", "OH", "P", "O1P", "O2P", "O3P")
+        for k, nm in enumerate(ptr_names):
+            pt = ca_b[14] + np.array([-1.5 - 0.45 * k, 0.2 * (k % 3), 0.0])
+            el = "P" if nm == "P" else nm[0]
+            filtered_lines.append(f"HETATM {aid} {el} {nm} PTR B 15 {pt[0]:.3f} {pt[1]:.3f} {pt[2]:.3f} 93.00")
+            aid += 1
+        t0_cif = self.tmp / "ptm_t0.cif"
+        t0_cif.write_text("\n".join(filtered_lines) + "\n")
+
+        tc, tr, tcomp = build_token_grid(t0_cif, onto)
+        self.assertEqual(len(tc), 136)
+        atoms = parse_cif_atoms(t0_cif)
+        _, _, atom_tok = map_atoms_to_tokens(atoms, tc, tr)
+        rep = compute_token_rep_xyz(atoms, atom_tok, len(tc))
+        pld = compute_token_plddt(atoms, atom_tok, len(tc))
+        self.assertTrue(np.all(np.isfinite(rep)), "Every PTM atom-token must have finite 3D rep_xyz")
+        self.assertTrue(np.all(pld > 80.0), "Every PTM atom-token must have mapped B-factor pLDDT")
+
+        sasa = compute_relative_sasa(
+            atoms, tc, tr, tcomp,
+            polymer_chains={"A", "B"}, focal_chains={"B"},
+        )
+        ptr_toks_grid = [i for i, (c, r) in enumerate(zip(tc, tr)) if (c, r) == ("B", 15)]
+        self.assertEqual(len(ptr_toks_grid), 16)
+        self.assertGreater(float(np.mean(sasa[ptr_toks_grid])), 0.30)
+
+        cmap = build_chain_component_map(onto["focal_chains"], onto["partner_chains"], [["A"], ["B"]])
+        comp = BioPriorCompiler(onto, t0_cif, tc, tr, tcomp, cmap, job_path=job_p)
+        self.assertEqual(len(comp.resolve_selector("B:15")), 16)
+        self.assertEqual(len(comp.resolve_selector("A:10-14")), 4 + 10)  # 4 std + 10 SEP tokens
+        self.assertEqual(len(comp.resolve_selector('motif("A", "ASEE")')), 3 + 10)
+
+        cspec = comp.compile(
+            {
+                "round_tag": "ptm_pull",
+                "attract": [{"between": ["B:15", "A:12"], "peak": 2.8, "surface_only": False}],
+            }
+        )
+        br = cspec.branches[0]
+        self.assertEqual(br.bias_matrix.shape, (136, 136))
+        self.assertEqual(br.n_pos, 16 * 10)
+
+    # ------------------------------------------------------------------
+    # Audit 9: detect_propeptide structured N-terminal domain guard & UniProt override
+    # ------------------------------------------------------------------
+    def test_audit9_propeptide_globular_domain_guard_and_uniprot_override(self) -> None:
+        # 1. Cytosolic multi-domain protein (no signal peptide) with folded N-terminal Ubl-like domain (1..76),
+        #    a dibasic KR at 75..76, and a chance 3-aa DSG/GSG motif downstream -> MUST NOT be flagged as propeptide!
+        ubl_like = (
+            "MIVFVRFNSSHGFPVEVDSDTSIFQLKEVVAKRQGVPADQLRVIFAGKELRNDWTVQNCDLDQQSIVHIVQRPWRK"  # 76 aa ending RK
+            + "GQEATNATPLDFGAAADSGAAAEQDNSTVLAGASAGAEQDNSTVLA" * 4
+        )
+        self.assertEqual(detect_propeptide(ubl_like, t0_plddt=None, signal_end=0), [])
+        pld_folded = np.full(len(ubl_like), 89.0, dtype=np.float32)
+        self.assertEqual(detect_propeptide(ubl_like, t0_plddt=pld_folded, signal_end=0), [])
+
+        job_ubl = self.tmp / "ubl_job.json"
+        job_ubl.write_text(json.dumps({"name": "ubl_job", "sequences": [{"protein": {"id": "A", "sequence": ubl_like}}]}))
+        dos_seq = probe_biology(job_ubl)
+        self.assertEqual(dos_seq["chain_features"]["A"]["propeptide"], [])
+        self.assertFalse(any("pro-peptide" in e["reason"].lower() for e in dos_seq["suggested_permanent_exclusions"]))
+
+        # 2. Candidate zymogen sequence whose N-terminal pro-segment is actually a well-folded domain in T0 (pLDDT=91)
+        #    must suppress propeptide when T0 is provided, while a disordered pro-segment (pLDDT=50) is detected!
+        sig = "MLLLLLLLLLLLLLLLAASA"  # 20 aa
+        pro_seg = "AEQDNSTAEQDNSTAEQDNSTAEQDNSTAEQDNSTAEQDNSTKRR"  # 45 aa
+        mat_seg = "IVGGYTAEQDNSTVVVDTGSSNLWVPSVYCSSLACKNHN" + "AEQDNSTVLA" * 6
+        z_seq = sig + pro_seg + mat_seg
+        # Pre-T0 sequence-only with signal_end=20 -> detected
+        self.assertGreater(len(detect_propeptide(z_seq, t0_plddt=None, signal_end=20)), 30)
+        # Post-T0 with high pLDDT=91 across pro_seg -> suppressed!
+        self.assertEqual(detect_propeptide(z_seq, t0_plddt=np.full(len(z_seq), 91.0), signal_end=20), [])
+        # Post-T0 with disordered pro_seg (pLDDT=50) -> detected!
+        pld_dis = np.full(len(z_seq), 88.0)
+        pld_dis[20:65] = 50.0
+        self.assertEqual(detect_propeptide(z_seq, t0_plddt=pld_dis, signal_end=20)[0], 21)
+
+        # 3. Online explicit UniProt "Propeptide" feature populates propeptide cleanly
+        job_up = self.tmp / "up_pro.json"
+        job_up.write_text(
+            json.dumps(
+                {
+                    "name": "up_pro",
+                    "sequences": [
+                        {"protein": {"id": "A", "sequence": ubl_like, "unpairedMsa": f">q\n{ubl_like}\n>UniRef100_P12345\n{ubl_like}\n"}}
+                    ],
+                }
+            )
+        )
+
+        def mock_uniprot(url: str) -> str:
+            if "P12345.json" in url:
+                return json.dumps(
+                    {
+                        "primaryAccession": "P12345",
+                        "sequence": {"value": ubl_like},
+                        "features": [
+                            {
+                                "type": "Propeptide",
+                                "location": {"start": {"value": 1}, "end": {"value": 42}},
+                                "description": "Activation peptide",
+                                "evidences": [],
+                            }
+                        ],
+                    }
+                )
+            return json.dumps({"results": []})
+
+        dos_up = probe_biology(job_up, online=True, http_get=mock_uniprot)
+        self.assertEqual(dos_up["chain_features"]["A"]["propeptide"], list(range(1, 43)))
 
 
 if __name__ == "__main__":

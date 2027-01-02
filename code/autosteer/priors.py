@@ -405,12 +405,13 @@ def detect_propeptide_local(
     if cleave_pos <= signal_end:
         return []
 
-    # Verify with T0 pLDDT drop if available: N-terminal propeptide tends to be less ordered than catalytic core
+    # Verify with T0 pLDDT drop if available: never auto-pin a well-folded globular N-terminal domain
     if t0_plddt is not None and len(t0_plddt) >= L:
         arr = np.asarray(t0_plddt, dtype=np.float64)
         pro_p = float(np.mean(arr[signal_end:cleave_pos]))
+        bnd_p = float(np.mean(arr[max(signal_end, cleave_pos - 4) : min(L, cleave_pos + 2)]))
         core_p = float(np.mean(arr[cleave_pos : min(L, cleave_pos + 60)]))
-        if pro_p < 75.0 or (core_p - pro_p) >= 8.0 or signal_end > 0:
+        if (pro_p < 70.0 or bnd_p < 65.0) and (core_p >= 65.0 or (core_p - pro_p) >= 10.0):
             return list(range(signal_end + 1, cleave_pos + 1))
         return []
     if signal_end > 0:
@@ -503,12 +504,14 @@ class BioPriorCompiler:
             else (compute_msa_conservation(job_path, onto) if job_path is not None and Path(job_path).exists() else {})
         )
 
-        # Fast lookup maps
+        # Fast lookup maps (ch_res_to_toks preserves all per-atom tokens for modified PTM residues)
         self.chain_to_toks: Dict[str, List[int]] = {}
         self.ch_res_to_tok: Dict[Tuple[str, int], int] = {}
+        self.ch_res_to_toks: Dict[Tuple[str, int], List[int]] = {}
         for i, (c, r) in enumerate(zip(self.tok_chains, self.tok_res)):
             self.chain_to_toks.setdefault(c, []).append(i)
-            self.ch_res_to_tok[(c, r)] = i
+            self.ch_res_to_tok.setdefault((c, int(r)), i)
+            self.ch_res_to_toks.setdefault((c, int(r)), []).append(i)
 
         self.focal_tokens = sorted(
             i for i, c in enumerate(self.tok_chains) if c in set(self.onto.get("focal_chains", []))
@@ -528,7 +531,9 @@ class BioPriorCompiler:
 
     def _res_to_tokens(self, chain: str, res_list: Sequence[int]) -> List[int]:
         c = self._resolve_chain_id(chain)
-        out = [self.ch_res_to_tok[(c, int(r))] for r in res_list if (c, int(r)) in self.ch_res_to_tok]
+        out: List[int] = []
+        for r in res_list:
+            out.extend(self.ch_res_to_toks.get((c, int(r)), ()))
         return sorted(set(out))
 
     def _surface_weight(self, tok_idx: int, cleft_floor: bool = False) -> float:
@@ -602,12 +607,10 @@ class BioPriorCompiler:
                 a_s, b_s = rspec.split("-", 1)
                 a_i, b_i = int(a_s), int(b_s)
                 for r in range(min(a_i, b_i), max(a_i, b_i) + 1):
-                    if (cur_ch, r) in self.ch_res_to_tok:
-                        toks_out.add(self.ch_res_to_tok[(cur_ch, r)])
+                    toks_out.update(self.ch_res_to_toks.get((cur_ch, r), ()))
             else:
                 r_i = int(rspec)
-                if (cur_ch, r_i) in self.ch_res_to_tok:
-                    toks_out.add(self.ch_res_to_tok[(cur_ch, r_i)])
+                toks_out.update(self.ch_res_to_toks.get((cur_ch, r_i), ()))
         return sorted(toks_out)
 
     def _eval_func_selector(self, call_str: str) -> List[int]:

@@ -64,9 +64,16 @@ SEQUENCE_MOTIFS: Tuple[Tuple[str, str, str], ...] = (
     ("dead_box_helicase", "helicase_atpase", r"DEAD|DEAH"),
 )
 
-# Catalytic signatures used for zymogen pro-peptide detection
-_ZYMOGEN_CATALYTIC_RE = re.compile(r"D[TS]G|H.H.D|G.S.G|HE..H|Q.{3}G.CW")
-_DIBASIC_RE = re.compile(r"[KR][KR]")
+# Catalytic signatures used for zymogen pro-peptide detection:
+# - Strong multi-residue protease/hydrolase active-site motifs
+# - Broad 3-aa motifs (`D[TS]G`, `G.S.G`) accepted ONLY with independent precursor evidence
+#   (secretory signal peptide `signal_end > 0` or measured T0 pro-segment/linker pLDDT disorder)
+_STRONG_ZYMOGEN_CATALYTIC_RE = re.compile(
+    r"DTG[ST][ST]|H.H.D|HE[LMFYWIAV].H|HE..H|Q.{3}[GA].CW|[DN]SGGP|GDSGG"
+)
+_BROAD_ZYMOGEN_CATALYTIC_RE = re.compile(r"D[TS]G|G.S.G")
+_FURIN_RE = re.compile(r"R.[KR]R+")
+_DIBASIC_RE = re.compile(r"[KR]{2,}")
 _FLEX_LINKER_RE = re.compile(r"[GSP]{5,}")
 
 
@@ -361,26 +368,45 @@ def detect_propeptide(
     t0_plddt: Optional[np.ndarray] = None,
     signal_end: int = 0,
 ) -> List[int]:
-    """Detect an N-terminal zymogen pro-peptide / pro-domain (30..100 aa).
+    """Detect a cleaved N-terminal zymogen pro-peptide / pro-domain (30..100 aa).
 
-    Requires a downstream protease/enzyme catalytic motif (`DTG`, `H.H.D`, `G.S.G`,
-    `HE..H`, etc.) separated from the N-terminal precursor by a dibasic `[KR][KR]`
-    activation site, a low-pLDDT activation linker, or a distinct flexible linker.
-    Returns `[]` when no zymogen boundary is present.
+    General anti-false-positive rules (preventing folded globular N-terminal domains
+    such as Ubl, SH3, PH, or PDZ domains from being misflagged as cleaved zymogens):
+      1. Requires a genuine downstream protease/hydrolase catalytic motif; short 3-aa
+         motifs (`D[TS]G`, `G.S.G`, ~17% random background in 450-aa proteins) are only
+         accepted alongside a secretory signal peptide (`signal_end > 0`) or measured
+         `T0` pLDDT disorder on the pro-segment/activation linker.
+      2. When `t0_plddt` is available, requires actual pro-segment (`mean < 70`) or
+         cleavage-linker (`local < 65`) disorder relative to a folded mature core
+         (`>= 65` or `+10` pLDDT jump) — never pinning a well-folded globular N-terminal domain.
+      3. Without `t0_plddt` (sequence-only pre-T0 mode), requires secretory `Pre-Pro-Enzyme`
+         topology (`signal_end > 0`) or a canonical 4-residue furin/pro-convertase site
+         (`R.[KR]R`) upstream of a high-specificity protease catalytic motif.
     """
     seq_u = (seq or "").strip().upper()
     L = len(seq_u)
+    has_signal = int(signal_end) > 0
     start_res = max(1, int(signal_end) + 1)
     if L - start_res + 1 < 80:
         return []
 
-    # Require a downstream catalytic motif beyond the minimum 30 aa pro-segment
+    plddt_arr = np.asarray(t0_plddt, dtype=np.float64) if (t0_plddt is not None and len(t0_plddt) > 0) else None
+
+    # Locate downstream protease/hydrolase catalytic motif beyond minimum 35 aa pro-segment
     cat_pos: Optional[int] = None
-    for m in _ZYMOGEN_CATALYTIC_RE.finditer(seq_u):
+    has_strong_cat = False
+    for m in _STRONG_ZYMOGEN_CATALYTIC_RE.finditer(seq_u):
         pos_1 = m.start() + 1
         if pos_1 >= start_res + 35:
             cat_pos = pos_1
+            has_strong_cat = True
             break
+    if cat_pos is None and (has_signal or plddt_arr is not None):
+        for m in _BROAD_ZYMOGEN_CATALYTIC_RE.finditer(seq_u):
+            pos_1 = m.start() + 1
+            if pos_1 >= start_res + 35:
+                cat_pos = pos_1
+                break
     if cat_pos is None:
         return []
 
@@ -390,28 +416,55 @@ def detect_propeptide(
     if win_lo > win_hi:
         return []
 
-    plddt_arr = np.asarray(t0_plddt, dtype=np.float64) if t0_plddt is not None else None
+    def _passes_t0_disorder_gate(end_1: int) -> bool:
+        if plddt_arr is None or len(plddt_arr) < min(L, end_1 + 10):
+            return True
+        pro_seg = plddt_arr[start_res - 1 : end_1]
+        bnd_seg = plddt_arr[max(start_res - 1, end_1 - 4) : min(len(plddt_arr), end_1 + 2)]
+        mat_seg = plddt_arr[end_1 : min(len(plddt_arr), end_1 + 30)]
+        if len(pro_seg) == 0 or len(mat_seg) == 0:
+            return True
+        pro_mean = float(np.mean(pro_seg))
+        bnd_mean = float(np.mean(bnd_seg)) if len(bnd_seg) > 0 else pro_mean
+        mat_mean = float(np.mean(mat_seg))
+        # Well-folded N-terminal domain with ordered linker is NOT a cleaved pro-peptide
+        return bool((pro_mean < 70.0 or bnd_mean < 65.0) and (mat_mean >= 65.0 or (mat_mean - pro_mean) >= 10.0))
 
-    # Priority 1: Dibasic cleavage site [KR][KR] in the 30..100 aa boundary window
-    dibasic_ends: List[int] = []
-    search_sub = seq_u[win_lo - 2 : win_hi]
-    for m in _DIBASIC_RE.finditer(search_sub):
-        end_1 = (win_lo - 1) + m.end()
-        if win_lo <= end_1 <= win_hi:
-            dibasic_ends.append(end_1)
+    # Priority 1: Furin (`R.[KR]R`) or dibasic (`[KR][KR]`) activation site in 30..100 aa boundary window
+    search_sub = seq_u[max(0, win_lo - 4) : win_hi]
+    sub_offset = max(0, win_lo - 4)
+    furin_ends = [
+        sub_offset + m.end()
+        for m in _FURIN_RE.finditer(search_sub)
+        if win_lo <= (sub_offset + m.end()) <= win_hi
+    ]
+    dibasic_ends = [
+        sub_offset + m.end()
+        for m in _DIBASIC_RE.finditer(search_sub)
+        if win_lo <= (sub_offset + m.end()) <= win_hi
+    ]
 
-    if dibasic_ends:
+    # Without T0 structure (`plddt_arr is None`) and without a secretory signal peptide (`not has_signal`),
+    # only accept canonical 4-residue furin cleavage paired with a strong protease catalytic motif.
+    cand_cleave_ends = (
+        dibasic_ends
+        if (has_signal or plddt_arr is not None)
+        else (furin_ends if has_strong_cat else [])
+    )
+    if cand_cleave_ends:
         if plddt_arr is not None and len(plddt_arr) >= win_hi:
-            # Prefer dibasic site sitting in the lowest-pLDDT local neighborhood
-            best_end = min(
-                dibasic_ends,
-                key=lambda r: float(
-                    np.mean(plddt_arr[max(0, r - 3) : min(len(plddt_arr), r + 3)])
-                ),
-            )
+            valid_ends = [r for r in cand_cleave_ends if _passes_t0_disorder_gate(r)]
+            if valid_ends:
+                best_end = min(
+                    valid_ends,
+                    key=lambda r: float(
+                        np.mean(plddt_arr[max(0, r - 3) : min(len(plddt_arr), r + 3)])
+                    ),
+                )
+                return list(range(start_res, best_end + 1))
         else:
-            best_end = dibasic_ends[-1]
-        return list(range(start_res, best_end + 1))
+            best_end = cand_cleave_ends[-1]
+            return list(range(start_res, best_end + 1))
 
     # Priority 2: Low-pLDDT boundary (<65) preceding a well-folded mature domain (>=70)
     if plddt_arr is not None and len(plddt_arr) >= min(L, win_hi + 15):
@@ -429,12 +482,13 @@ def detect_propeptide(
         if best_boundary is not None:
             return list(range(start_res, best_boundary + 1))
 
-    # Priority 3: Explicit flexible activation linker ([GSP]{5,}) in boundary window
-    m_flex = _FLEX_LINKER_RE.search(seq_u[win_lo - 1 : win_hi])
-    if m_flex is not None:
-        end_1 = (win_lo - 1) + m_flex.end()
-        if win_lo <= end_1 <= win_hi:
-            return list(range(start_res, end_1 + 1))
+    # Priority 3: Explicit flexible activation linker ([GSP]{5,}) when signal_end > 0 or T0 disorder confirmed
+    if has_signal or plddt_arr is not None:
+        m_flex = _FLEX_LINKER_RE.search(seq_u[win_lo - 1 : win_hi])
+        if m_flex is not None:
+            end_1 = (win_lo - 1) + m_flex.end()
+            if win_lo <= end_1 <= win_hi and _passes_t0_disorder_gate(end_1):
+                return list(range(start_res, end_1 + 1))
 
     return []
 
@@ -932,7 +986,9 @@ def audit_t0_biophysics(
             "precursor_contact_frac": 0.0,
         }
 
-    ch_res_to_tok = {(c, int(r)): idx for idx, (c, r) in enumerate(zip(tok_chains, tok_res))}
+    ch_res_to_toks: Dict[Tuple[str, int], List[int]] = {}
+    for idx, (c, r) in enumerate(zip(tok_chains, tok_res)):
+        ch_res_to_toks.setdefault((c, int(r)), []).append(idx)
     fw_toks: Set[int] = set()
     tm_toks: Set[int] = set()
     prec_toks: Set[int] = set()
@@ -944,21 +1000,18 @@ def audit_t0_biophysics(
         if ig.get("is_ig_v", False) or "framework" in feat:
             if ig.get("is_ig_v", True):
                 for r in ig.get("framework", []) or []:
-                    if (cid, int(r)) in ch_res_to_tok:
-                        fw_toks.add(ch_res_to_tok[(cid, int(r))])
+                    fw_toks.update(ch_res_to_toks.get((cid, int(r)), ()))
 
         tm = feat.get("tm") if isinstance(feat.get("tm"), dict) else feat
         for r in tm.get("tm_core", []) or []:
-            if (cid, int(r)) in ch_res_to_tok:
-                tm_toks.add(ch_res_to_tok[(cid, int(r))])
+            tm_toks.update(ch_res_to_toks.get((cid, int(r)), ()))
 
         sig_list = list(feat.get("signal_peptide", []) or [])
         if isinstance(feat.get("tm"), dict):
             sig_list.extend(feat["tm"].get("signal_peptide", []) or [])
         pro_list = list(feat.get("propeptide", []) or [])
         for r in sig_list + pro_list:
-            if (cid, int(r)) in ch_res_to_tok:
-                prec_toks.add(ch_res_to_tok[(cid, int(r))])
+            prec_toks.update(ch_res_to_toks.get((cid, int(r)), ()))
 
     n_pairs = len(pairs)
     n_fw = sum(1 for i, j in pairs if i in fw_toks or j in fw_toks)
@@ -1566,14 +1619,39 @@ def probe_biology(
             onto.get("focal_chains", []), onto.get("partner_chains", []), comp_groups
         )
 
-    # Per-chain pLDDT arrays for pro-peptide & tail detection
+    # Per-chain 1-based residue pLDDT arrays (averaging over per-atom PTM tokens so length == p["length"])
     chain_plddt: Dict[str, np.ndarray] = {}
     if has_t0 and tok_plddt is not None:
-        by_ch_toks: Dict[str, List[int]] = {}
-        for ti, c in enumerate(tok_chains):
-            by_ch_toks.setdefault(c, []).append(ti)
-        for c, tids in by_ch_toks.items():
-            chain_plddt[c] = tok_plddt[tids]
+        poly_len = {p["id"]: int(p["length"]) for p in onto.get("polymers", [])}
+        by_ch_res_vals: Dict[Tuple[str, int], List[float]] = {}
+        for ti, (c, r) in enumerate(zip(tok_chains, tok_res)):
+            if c in poly_len:
+                by_ch_res_vals.setdefault((c, int(r)), []).append(float(tok_plddt[ti]))
+        for c, L_c in poly_len.items():
+            if L_c > 0:
+                arr_c = np.zeros(L_c, dtype=np.float32)
+                for r_i in range(1, L_c + 1):
+                    vs = by_ch_res_vals.get((c, r_i))
+                    arr_c[r_i - 1] = float(np.mean(vs)) if vs else 0.0
+                chain_plddt[c] = arr_c
+
+    online_annotations: Optional[Dict[str, Any]] = None
+    uniprot_propeptides: Dict[str, List[int]] = {}
+    if online:
+        online_annotations = _fetch_online_sequence_annotations(
+            onto,
+            blind_eval=blind_eval,
+            exclude_ids=exclude_ids,
+            cutoff_date=cutoff_date,
+            http_get=http_get,
+            job_path=job_p,
+        )
+        for mf in (online_annotations.get("mapped_features") or []):
+            if str(mf.get("feature_type", "")).lower() == "propeptide":
+                ch_m = str(mf.get("chain", ""))
+                t_res = [int(r) for r in (mf.get("target_residues") or [])]
+                if ch_m and t_res:
+                    uniprot_propeptides.setdefault(ch_m, []).extend(t_res)
 
     chain_features: Dict[str, Dict[str, Any]] = {}
     for p in onto.get("polymers", []):
@@ -1598,7 +1676,16 @@ def probe_biology(
                         tm["signal_peptide"] = []
                         sig_suppressed = True
             sig_end = sig[-1] if sig else 0
-            pro = detect_propeptide(seq, t0_plddt=pld, signal_end=sig_end)
+            u_pro = sorted(set(uniprot_propeptides.get(cid, [])))
+            pro_seq_only = detect_propeptide(seq, t0_plddt=None, signal_end=sig_end)
+            pro = u_pro if u_pro else detect_propeptide(seq, t0_plddt=pld, signal_end=sig_end)
+            pro_suppressed = bool(pro_seq_only and not pro and has_t0)
+            pro_mean_plddt: Optional[float] = None
+            if (pro or pro_seq_only) and has_t0 and pld is not None and len(pld) > 0:
+                ref_pro = pro if pro else pro_seq_only
+                pvals = [float(pld[r - 1]) for r in ref_pro if 1 <= r <= len(pld)]
+                if pvals:
+                    pro_mean_plddt = round(float(np.mean(pvals)), 2)
             motifs = scan_sequence_motifs(seq)
             has_low_tails = bool(
                 pld is not None and len(pld) >= 10 and (float(pld[0]) < 55.0 or float(pld[-1]) < 55.0)
@@ -1606,6 +1693,8 @@ def probe_biology(
             chain_features[cid] = {
                 "kind": "protein",
                 "length": p["length"],
+                "modifications": list(p.get("modifications") or []),
+                "token_count": int(p.get("token_count", p["length"])),
                 "ig": ig,
                 "tm": tm,
                 "signal_peptide": sig,
@@ -1613,6 +1702,8 @@ def probe_biology(
                 "signal_peptide_mean_plddt": sig_mean_plddt,
                 "signal_peptide_suppressed": sig_suppressed,
                 "propeptide": pro,
+                "propeptide_mean_plddt": pro_mean_plddt,
+                "propeptide_suppressed": pro_suppressed,
                 "motifs": motifs,
                 "has_low_plddt_tails": has_low_tails,
             }
@@ -1620,6 +1711,8 @@ def probe_biology(
             chain_features[cid] = {
                 "kind": p["kind"],
                 "length": p["length"],
+                "modifications": list(p.get("modifications") or []),
+                "token_count": int(p.get("token_count", p["length"])),
                 "ig": {"is_ig_v": False, "cdr1": [], "cdr2": [], "cdr3": [], "cdrs": [], "framework": [], "cdr3_seq": ""},
                 "tm": {"is_membrane": False, "n_tm": 0, "tm_helices": [], "signal_peptide": [], "tm_full": [], "tm_core": [], "named_loops": {}, "extra_all": [], "intra_all": []},
                 "signal_peptide": [],
@@ -1694,20 +1787,10 @@ def probe_biology(
         has_t0=has_t0,
     )
 
-    online_annotations: Optional[Dict[str, Any]] = None
-    if online:
-        online_annotations = _fetch_online_sequence_annotations(
-            onto,
-            blind_eval=blind_eval,
-            exclude_ids=exclude_ids,
-            cutoff_date=cutoff_date,
-            http_get=http_get,
-            job_path=job_p,
-        )
-
     return {
         "name": onto["name"],
         "category": category,
+        "total_tokens": int(onto.get("total_tokens", 0)),
         "focal_chains": onto["focal_chains"],
         "partner_chains": onto["partner_chains"],
         "chain_features": chain_features,

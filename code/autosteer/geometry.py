@@ -7,10 +7,12 @@ from __future__ import annotations
 import itertools
 import json
 import math
+import os
 import re
+import shlex
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 
@@ -50,7 +52,171 @@ MAX_ASA_TIEN: Dict[str, float] = {
     "Q": 225.0, "E": 223.0, "G": 104.0, "H": 224.0, "I": 197.0,
     "L": 201.0, "K": 236.0, "M": 224.0, "F": 240.0, "P": 159.0,
     "S": 155.0, "T": 172.0, "W": 285.0, "Y": 263.0, "V": 174.0,
+    "SEP": 195.0, "TPO": 210.0, "PTR": 295.0, "ALY": 265.0, "MLY": 260.0,
+    "M3L": 275.0, "CSO": 185.0, "KCX": 270.0, "HYP": 175.0, "MSE": 230.0,
 }
+
+# Canonical 1-token polymer residue codes in AF3-family featurisers
+STANDARD_POLYMER_COMPS: Set[str] = {
+    "ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
+    "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL",
+    "A", "C", "G", "U", "DA", "DC", "DG", "DT",
+}
+
+# Verified PDB CCD non-leaving heavy-atom counts for modified polymer residues (PTMs)
+_PTM_INTERNAL_HEAVY_ATOMS: Dict[str, int] = {
+    "SEP": 10, "TPO": 11, "PTR": 16, "NEP": 14, "HIP": 14,
+    "ALY": 12, "MLY": 11, "M3L": 12, "MLZ": 10,
+    "CSO": 7, "CSD": 8, "OCS": 9, "CME": 10, "CSS": 7, "CYX": 6,
+    "KCX": 12, "LLP": 24, "HYP": 8, "MSE": 8, "PCA": 8,
+    "SAC": 9, "CGU": 12, "FME": 10, "ACE": 3, "NME": 2,
+    "PSU": 20, "5MC": 21, "5MU": 21, "OMC": 21, "OMG": 24,
+    "OMU": 21, "A2M": 23, "2MG": 24, "M2G": 25, "7MG": 24,
+    "1MA": 23, "6MZ": 23, "H2U": 20,
+}
+
+# Verified PDB CCD total heavy-atom counts for common non-polymer cofactors/ligands
+_CCD_LIGAND_HEAVY_ATOMS: Dict[str, int] = {
+    "MG": 1, "ZN": 1, "CA": 1, "MN": 1, "FE": 1, "FE2": 1, "CU": 1, "CU1": 1,
+    "NI": 1, "CO": 1, "NA": 1, "K": 1, "CL": 1, "SR": 1, "CD": 1, "HG": 1,
+    "ATP": 31, "ADP": 27, "AMP": 23, "GTP": 32, "GDP": 28, "GNP": 32,
+    "HEM": 43, "HEC": 43, "NAD": 44, "NAP": 48, "NDP": 48, "FAD": 53, "FMN": 31,
+    "SAH": 26, "SAM": 27, "NAG": 15, "MAN": 12, "BMA": 12, "FUC": 11,
+    "PO4": 5, "SO4": 5, "GOL": 6, "EDO": 4, "ACT": 4, "CIT": 13,
+}
+
+_CCD_ATOM_COUNT_CACHE: Dict[Tuple[str, bool], Optional[int]] = {}
+
+
+def _lookup_ccd_heavy_atoms(code: str, drop_leaving: bool = True) -> Optional[int]:
+    """Count heavy atoms from local CCD `<CODE>.cif` (`$CF_CCD_DIR` or `~/.cache/localfold/ccd`)."""
+    cc = (code or "").strip().upper()
+    if cc.startswith("CCD_"):
+        cc = cc[4:]
+    if not cc:
+        return None
+    cache_key = (cc, bool(drop_leaving))
+    if cache_key in _CCD_ATOM_COUNT_CACHE:
+        return _CCD_ATOM_COUNT_CACHE[cache_key]
+
+    search_dirs: List[Path] = []
+    env_dir = os.environ.get("CF_CCD_DIR", "").strip()
+    if env_dir:
+        search_dirs.append(Path(env_dir).expanduser())
+    search_dirs.append(Path("~/.cache/localfold/ccd").expanduser())
+
+    cif_p: Optional[Path] = None
+    for d in search_dirs:
+        cand = d / f"{cc}.cif"
+        if cand.exists():
+            cif_p = cand
+            break
+    if cif_p is None:
+        _CCD_ATOM_COUNT_CACHE[cache_key] = None
+        return None
+
+    try:
+        in_atom = False
+        cols: List[str] = []
+        n_heavy = 0
+        with cif_p.open() as fh:
+            for ln in fh:
+                s = ln.strip()
+                if not s:
+                    continue
+                if s == "loop_":
+                    in_atom = False
+                    cols = []
+                    continue
+                if s.startswith("_chem_comp_atom."):
+                    in_atom = True
+                    cols.append(s.split(".", 1)[1].split()[0])
+                    continue
+                if in_atom and (s.startswith("#") or s.startswith("_")):
+                    if n_heavy > 0:
+                        break
+                    in_atom = False
+                    continue
+                if in_atom:
+                    toks = shlex.split(s)
+                    if len(toks) < len(cols):
+                        continue
+                    row = dict(zip(cols, toks))
+                    if row.get("type_symbol", "").upper() in ("H", "D"):
+                        continue
+                    if drop_leaving and row.get("pdbx_leaving_atom_flag", "N").upper() == "Y":
+                        continue
+                    n_heavy += 1
+        val = n_heavy if n_heavy > 0 else None
+    except Exception:
+        val = None
+    _CCD_ATOM_COUNT_CACHE[cache_key] = val
+    return val
+
+
+def ptm_heavy_atom_count(ptm_code: str) -> int:
+    """Return per-residue heavy-atom token count for an AF3 modified polymer residue."""
+    cc = (ptm_code or "").strip().upper()
+    if cc.startswith("CCD_"):
+        cc = cc[4:]
+    if cc in _PTM_INTERNAL_HEAVY_ATOMS:
+        return _PTM_INTERNAL_HEAVY_ATOMS[cc]
+    looked = _lookup_ccd_heavy_atoms(cc, drop_leaving=True)
+    if looked is not None and looked > 0:
+        return looked
+    return 10  # safe fallback for unknown modified amino acid
+
+
+def _ligand_token_count_estimate(ccds: Sequence[str], smiles: str) -> int:
+    if ccds:
+        tot = 0
+        for raw_c in ccds:
+            cc = str(raw_c).strip().upper()
+            if cc.startswith("CCD_"):
+                cc = cc[4:]
+            if cc in _CCD_LIGAND_HEAVY_ATOMS:
+                # Glycan multi-CCD chains drop O1 linking oxygen per glycosidic bond
+                tot += _CCD_LIGAND_HEAVY_ATOMS[cc]
+            else:
+                looked = _lookup_ccd_heavy_atoms(cc, drop_leaving=(len(ccds) > 1))
+                tot += looked if (looked is not None and looked > 0) else 20
+        if len(ccds) > 1:
+            tot = max(len(ccds), tot - (len(ccds) - 1))
+        return max(1, tot)
+    if smiles:
+        # Count heavy-atom tokens in SMILES (excluding H, digits, bond/ring/branch punctuation)
+        s = re.sub(r"\[H\d*\]", "", smiles)
+        elems = re.findall(r"Cl|Br|Si|Se|Na|Mg|Zn|Ca|Fe|Mn|Cu|Ni|Co|[BCNOFPSIbcno]", s)
+        if elems:
+            return len(elems)
+    return 20
+
+
+def _parse_polymer_modifications(body: Dict[str, Any], seq_len: int) -> Tuple[List[Dict[str, Any]], Dict[int, str]]:
+    """Extract 1-based `(modifications_list, {pos: ccd_code})` from AF3 `protein`/`rna`/`dna` dict."""
+    raw_mods = body.get("modifications") or []
+    mods_out: List[Dict[str, Any]] = []
+    mod_map: Dict[int, str] = {}
+    if not isinstance(raw_mods, list):
+        return mods_out, mod_map
+    for m in raw_mods:
+        if not isinstance(m, dict):
+            continue
+        raw_t = m.get("ptmType") if m.get("ptmType") is not None else m.get("modificationType")
+        raw_p = m.get("ptmPosition") if m.get("ptmPosition") is not None else m.get("basePosition")
+        if raw_t is None or raw_p is None:
+            continue
+        code = str(raw_t).strip().upper()
+        if code.startswith("CCD_"):
+            code = code[4:]
+        try:
+            pos = int(raw_p)
+        except (TypeError, ValueError):
+            continue
+        if code and (seq_len <= 0 or 1 <= pos <= seq_len):
+            mods_out.append({"position": pos, "code": code})
+            mod_map[pos] = code
+    return mods_out, mod_map
 
 VDW_RADII: Dict[str, float] = {
     "C": 1.70, "N": 1.55, "O": 1.52, "S": 1.80, "P": 1.80,
@@ -99,12 +265,16 @@ def parse_job_ontology(
             ids = p["id"] if isinstance(p["id"], list) else [p["id"]]
             seq = p.get("sequence", "")
             unpaired_msa = p.get("unpairedMsa", "") or ""
+            mods_list, mod_map = _parse_polymer_modifications(p, len(seq))
+            tok_cnt = len(seq) + sum(max(1, ptm_heavy_atom_count(c)) - 1 for c in mod_map.values())
             for cid in ids:
                 sid = seq_asym_id(len(chain_order))
                 raw_to_seq[str(cid)] = sid
                 polymers.append({
                     "id": sid, "raw_id": str(cid), "kind": "protein",
                     "length": len(seq), "seq": seq, "has_msa": bool(unpaired_msa),
+                    "modifications": list(mods_list), "mod_map": dict(mod_map),
+                    "token_count": tok_cnt,
                 })
                 chain_order.append(sid)
         elif "rna" in entry or "dna" in entry:
@@ -113,12 +283,16 @@ def parse_job_ontology(
             p = entry[kind]
             ids = p["id"] if isinstance(p["id"], list) else [p["id"]]
             seq = p.get("sequence", "")
+            mods_list, mod_map = _parse_polymer_modifications(p, len(seq))
+            tok_cnt = len(seq) + sum(max(1, ptm_heavy_atom_count(c)) - 1 for c in mod_map.values())
             for cid in ids:
                 sid = seq_asym_id(len(chain_order))
                 raw_to_seq[str(cid)] = sid
                 polymers.append({
                     "id": sid, "raw_id": str(cid), "kind": kind,
                     "length": len(seq), "seq": seq, "has_msa": False,
+                    "modifications": list(mods_list), "mod_map": dict(mod_map),
+                    "token_count": tok_cnt,
                 })
                 chain_order.append(sid)
         elif "ligand" in entry:
@@ -223,7 +397,10 @@ def parse_job_ontology(
         focal_chains = [p["id"] for p in polymers]
         partner_chains = []
 
-    total_tokens = sum(p["length"] for p in polymers) + len(ligands) * 20
+    total_tokens = sum(int(p.get("token_count", p["length"])) for p in polymers) + sum(
+        _ligand_token_count_estimate(l.get("ccd") or (), str(l.get("smiles") or ""))
+        for l in ligands
+    )
 
     return {
         "name": name,
@@ -804,37 +981,86 @@ def build_chain_component_map(
     return cmap
 
 
-def build_token_grid(
-    cif_path: Path,
+def build_token_grid_from_atoms(
+    atoms: Sequence[Dict[str, Any]],
     onto: Dict[str, Any],
 ) -> Tuple[List[str], List[int], List[str]]:
-    """Build AF3 token grid (tok_chains, tok_res, tok_comps) in chain_order.
+    """Build AF3 token grid `(tok_chains, tok_res, tok_comps)` from parsed heavy atoms.
 
-    Polymer chains emit 1 token per residue (1..length); non-polymer ligand/cofactor
-    chains emit 1 token per heavy atom in mmCIF order.
+    Standard polymer residues emit 1 token per residue (`1..length`). Modified polymer
+    residues (`protein`/`rna`/`dna` `modifications`, e.g. `SEP`, `TPO`, `PTR`, `ALY`,
+    or non-standard mmCIF residue components) expand into per-heavy-atom tokens matching
+    AF3 / `cf-af3-sp` featurisation (`tok_res` stays the 1-based residue index across all
+    atom-tokens of that modified residue). Non-polymer ligand/cofactor chains emit 1 token
+    per heavy atom in mmCIF order.
     """
-    atoms = parse_cif_atoms(cif_path)
-    poly_map = {p["id"]: p for p in onto["polymers"]}
+    poly_map = {p["id"]: p for p in onto.get("polymers", [])}
     atoms_by_chain: Dict[str, List[Dict[str, Any]]] = {}
     for a in atoms:
         atoms_by_chain.setdefault(a["chain"], []).append(a)
+
+    chain_order = list(onto.get("chain_order") or [])
+    if not chain_order:
+        seen: Set[str] = set()
+        for a in atoms:
+            if a["chain"] not in seen:
+                seen.add(a["chain"])
+                chain_order.append(a["chain"])
 
     tok_chains: List[str] = []
     tok_res: List[int] = []
     tok_comps: List[str] = []
 
-    for cid in onto["chain_order"]:
+    for cid in chain_order:
         if cid in poly_map:
             p = poly_map[cid]
             ch_atoms = atoms_by_chain.get(cid, [])
-            res_comp = {a["seq"]: a.get("comp", "") for a in ch_atoms if a["seq"] > 0}
+            atoms_by_seq: Dict[int, List[Dict[str, Any]]] = {}
+            res_comp: Dict[int, str] = {}
+            for a in ch_atoms:
+                sq = int(a.get("seq", 0))
+                if sq > 0:
+                    atoms_by_seq.setdefault(sq, []).append(a)
+                    if sq not in res_comp and a.get("comp"):
+                        res_comp[sq] = str(a["comp"]).upper()
+
+            mod_map: Dict[int, str] = {}
+            if isinstance(p.get("mod_map"), dict):
+                for k_pos, v_code in p["mod_map"].items():
+                    mod_map[int(k_pos)] = str(v_code).upper()
+            elif isinstance(p.get("modifications"), list):
+                for m_it in p["modifications"]:
+                    if isinstance(m_it, dict) and m_it.get("position") and m_it.get("code"):
+                        mod_map[int(m_it["position"])] = str(m_it["code"]).upper()
+
             seq_str = p.get("seq", "")
-            L = max(int(p["length"]), max(res_comp.keys(), default=0))
+            L = max(int(p.get("length", 0)), max(res_comp.keys(), default=0))
             for r in range(1, L + 1):
-                tok_chains.append(cid)
-                tok_res.append(r)
-                comp = res_comp.get(r) or (seq_str[r - 1] if 0 <= r - 1 < len(seq_str) else "UNK")
-                tok_comps.append(comp)
+                cif_comp = res_comp.get(r, "")
+                decl_mod = mod_map.get(r, "")
+                is_nonstd_cif = bool(
+                    cif_comp
+                    and len(cif_comp) >= 2
+                    and cif_comp not in STANDARD_POLYMER_COMPS
+                    and cif_comp != "UNK"
+                )
+                if decl_mod or is_nonstd_cif:
+                    eff_code = decl_mod or cif_comp
+                    r_atoms = atoms_by_seq.get(r, [])
+                    # When mmCIF has the actual modified residue heavy atoms, use exact mmCIF atom count
+                    if r_atoms and (cif_comp == eff_code or not decl_mod):
+                        n_rtoks = len(r_atoms)
+                    else:
+                        n_rtoks = ptm_heavy_atom_count(eff_code)
+                    for _ in range(max(1, n_rtoks)):
+                        tok_chains.append(cid)
+                        tok_res.append(r)
+                        tok_comps.append(eff_code)
+                else:
+                    tok_chains.append(cid)
+                    tok_res.append(r)
+                    comp = cif_comp or (seq_str[r - 1] if 0 <= r - 1 < len(seq_str) else "UNK")
+                    tok_comps.append(comp)
         else:
             ch_atoms = atoms_by_chain.get(cid, [])
             if ch_atoms:
@@ -843,11 +1069,28 @@ def build_token_grid(
                     tok_res.append(idx_a)
                     tok_comps.append(a.get("comp", "LIG"))
             else:
-                # Fallback if ligand chain has no atoms in CIF
-                tok_chains.append(cid)
-                tok_res.append(1)
-                tok_comps.append("LIG")
+                lig_map = {str(l["id"]): l for l in (onto.get("ligands") or []) if l.get("id")}
+                l_info = lig_map.get(cid)
+                n_est = (
+                    _ligand_token_count_estimate(l_info.get("ccd") or (), str(l_info.get("smiles") or ""))
+                    if l_info
+                    else 1
+                )
+                l_comp = (l_info["ccd"][0] if (l_info and l_info.get("ccd")) else "LIG")
+                for idx_a in range(1, max(1, n_est if l_info else 1) + 1):
+                    tok_chains.append(cid)
+                    tok_res.append(idx_a)
+                    tok_comps.append(l_comp)
     return tok_chains, tok_res, tok_comps
+
+
+def build_token_grid(
+    cif_path: Path,
+    onto: Dict[str, Any],
+) -> Tuple[List[str], List[int], List[str]]:
+    """Build AF3 token grid `(tok_chains, tok_res, tok_comps)` in `chain_order`."""
+    atoms = parse_cif_atoms(cif_path) if (cif_path and Path(cif_path).exists()) else []
+    return build_token_grid_from_atoms(atoms, onto)
 
 
 def map_atoms_to_tokens(
@@ -855,18 +1098,19 @@ def map_atoms_to_tokens(
     tok_chains: Sequence[str],
     tok_res: Sequence[int],
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Stoichiometry-driven atom -> token map (modality-agnostic)."""
+    """Stoichiometry-driven atom -> token map (handles standard 1-tok residues, per-atom PTMs, and ligands)."""
     ch_to_toks: Dict[str, List[int]] = {}
-    ch_res_to_tok: Dict[Tuple[str, int], int] = {}
+    ch_res_to_toks: Dict[Tuple[str, int], List[int]] = {}
     for tidx, (c, r) in enumerate(zip(tok_chains, tok_res)):
         ch_to_toks.setdefault(c, []).append(tidx)
-        ch_res_to_tok.setdefault((c, r), tidx)
+        ch_res_to_toks.setdefault((c, int(r)), []).append(tidx)
     ch_atom_cnt: Dict[str, int] = {}
     for a in atoms:
         ch_atom_cnt[a["chain"]] = ch_atom_cnt.get(a["chain"], 0) + 1
 
     atom_tok = np.full(len(atoms), -1, dtype=np.int32)
     ch_seen: Dict[str, int] = {}
+    res_seen: Dict[Tuple[str, int], int] = {}
     xyz = np.empty((len(atoms), 3), dtype=np.float32)
     plddt = np.empty(len(atoms), dtype=np.float32)
     for k, a in enumerate(atoms):
@@ -881,8 +1125,17 @@ def map_atoms_to_tokens(
         if len(tlist) == ch_atom_cnt[c]:
             atom_tok[k] = tlist[loc]
         else:
-            ti = ch_res_to_tok.get((c, int(a["seq"])), -1)
-            atom_tok[k] = ti if ti >= 0 else tlist[min(loc, len(tlist) - 1)]
+            r_key = (c, int(a["seq"]))
+            rtoks = ch_res_to_toks.get(r_key)
+            if rtoks:
+                if len(rtoks) == 1:
+                    atom_tok[k] = rtoks[0]
+                else:
+                    rloc = res_seen.get(r_key, 0)
+                    res_seen[r_key] = rloc + 1
+                    atom_tok[k] = rtoks[min(rloc, len(rtoks) - 1)]
+            else:
+                atom_tok[k] = tlist[min(loc, len(tlist) - 1)]
     return xyz, plddt, atom_tok
 
 
@@ -966,7 +1219,12 @@ def compute_relative_sasa(
     for k, a in enumerate(atoms):
         c = a["chain"]
         if polymer_chains is None or c in polymer_chains:
-            if a.get("group", "ATOM") == "ATOM":
+            grp_ok = (
+                a.get("group", "ATOM") in ("ATOM", "HETATM")
+                if (polymer_chains is not None and c in polymer_chains)
+                else a.get("group", "ATOM") == "ATOM"
+            )
+            if grp_ok:
                 if focal_chains is not None:
                     grp = "focal" if c in focal_chains else "partner"
                 else:
@@ -1016,12 +1274,25 @@ def compute_relative_sasa(
                 tok_asa[ti] += asa
                 tok_seen[ti] = True
 
+    res_tok_groups: Dict[Tuple[str, int], List[int]] = {}
+    for ti in range(n_tok):
+        if polymer_chains is None or tok_chains[ti] in polymer_chains:
+            res_tok_groups.setdefault((tok_chains[ti], int(tok_res[ti])), []).append(ti)
+
     for ti in range(n_tok):
         if not tok_seen[ti]:
             continue
         comp = tok_comps[ti].upper() if tok_comps and ti < len(tok_comps) else "ALA"
         max_asa = MAX_ASA_TIEN.get(comp, 180.0)
-        rel_sasa[ti] = float(np.clip(tok_asa[ti] / max_asa, 0.0, 1.0))
+        rtoks = res_tok_groups.get((tok_chains[ti], int(tok_res[ti])))
+        if rtoks and len(rtoks) > 1:
+            # Multi-token atomized PTM residue: normalize total residue SASA by residue MAX_ASA
+            res_asa = float(sum(tok_asa[t] for t in rtoks))
+            res_rel = float(np.clip(res_asa / max_asa, 0.0, 1.0))
+            atom_rel = float(np.clip(tok_asa[ti] / max(20.0, max_asa / float(len(rtoks))), 0.0, 1.0))
+            rel_sasa[ti] = float(np.clip(max(res_rel, 0.5 * res_rel + 0.5 * atom_rel), 0.0, 1.0))
+        else:
+            rel_sasa[ti] = float(np.clip(tok_asa[ti] / max_asa, 0.0, 1.0))
     return rel_sasa
 
 

@@ -16,14 +16,14 @@ focal chains are isolated separately).
 | `tm_belt("A", core_only=True)` | Kyte–Doolittle hydrophobic TM core (trims 3 rim residues per helix end by default so loop entrances stay open) | **permanent** | `exclude` |
 | `loop("A", "ICL3")` / `soluble_loops("A", "extra"\|"intra")` | Individual named loops (`N_term`, `ECL1..k`, `ICL1..k`, `C_term`) or all loops on one membrane face | per-round | `attract` |
 | `signal_peptide("A")` | N-terminal hydrophobic cleaved signal peptide (`residues 1..30`) | **permanent** | `exclude` |
-| `propeptide("A")` | N-terminal cleaved zymogen pro-peptide (dibasic/furin cleavage + `T0` pLDDT drop) | **permanent** | `exclude` |
+| `propeptide("A")` | N-terminal cleaved zymogen pro-peptide (protease catalytic motif + secretory signal/furin site + `T0` pLDDT `<70` or UniProt `Propeptide`; never pins folded globular domains) | **permanent** | `exclude` |
 | `low_plddt_tails("A", lt=55)` | Terminal contiguous disordered tails with `T0` `pLDDT < lt` | per-round | `exclude` |
 | `cofactor_shell("ZN", radius=8.0)` | Partner residues within `radius` Å of a cofactor chain/CCD (`ZN`, `MG`, `HEM`, `ATP`) in `T0` (cleft-floor SASA on ligands) | per-round | `attract` / `exclude` |
 | `pocket_patches("A", top_k=2)` | Top-`k` concave surface pockets ranked by heavy-atom enclosure & accessibility (cleft-floor SASA on ligands) | per-round | `attract` |
 | `motif("A", "H.H.D", pad=0)` | Regex match on chain sequence (`1`-indexed residues; cleft-floor SASA on ligands) | per-round | `attract` / `exclude` |
 | `conserved_patches("A", top_k=2)` | Top-`k` exposed (`rel_sasa >= 0.25`, `pLDDT >= 65`) patches ranked by `MSA_conservation × concavity` | per-round | `attract` |
 | `pca_patch("A", "pc0_pos"\|"oct_ppp")` | Monomer PCA cardinal (`pc0..2_pos\|neg`) or octant (`oct_[pn][pn][pn]`) exposed surface patches | per-round | `attract` |
-| `"A:242-258"` / `"focal"` / `"partner"` | Explicit 1-indexed residue spans or topology roles | per-round | `attract` / `exclude` / `distance_band` |
+| `"A:242-258"` / `"focal"` / `"partner"` | Explicit 1-indexed residue spans or topology roles (automatically expands across all per-atom tokens of modified PTM residues such as `SEP`/`TPO`/`PTR`) | per-round | `attract` / `exclude` / `distance_band` |
 
 ---
 
