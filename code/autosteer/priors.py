@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 import numpy as np
 
 from .geometry import (
+    build_smooth_gaussian_bias,
     compute_msa_conservation,
     compute_relative_sasa,
     compute_token_plddt,
@@ -50,6 +51,8 @@ MAX_POSITIVE_PEAK = 3.5
 MAX_DISTANCE_BAND_PEAK = 1.8
 DEFAULT_EXCL_WEIGHT = -10.0
 DEFAULT_MAX_MASKED_SURF_FRAC = 0.35
+DEFAULT_PERMANENT_SELECTORS = ("framework", "tm_belt", "signal_peptide", "propeptide")
+CLEFT_FLOOR_SELECTORS = ("cofactor_shell", "pocket_patches", "motif")
 
 
 class OverMaskError(ValueError):
@@ -91,6 +94,8 @@ class CompiledBranch:
     sustained: bool = False
     has_positive: bool = False
     adapt_release: bool = True
+    release_mode: str = "adaptive"  # "adaptive" | "warmup_hold" | "sustained"
+    hold_passes: int = 6
     revert_snap: bool = False
     cap_pairs: int = 0
     n_pos: int = 0
@@ -102,6 +107,9 @@ class CompiledBranch:
     n_attract_terms: int = 0
     attract_pairs: List[Tuple[int, int]] = field(default_factory=list)
     exclude_pairs: List[Tuple[int, int]] = field(default_factory=list)
+    pinned_exclude_mat: Optional[np.ndarray] = None
+    pinned_exclude_pairs: List[Tuple[int, int]] = field(default_factory=list)
+    seed_cif: Optional[str] = None
     distance_bands: List[Dict[str, Any]] = field(default_factory=list)
     conformation_env: Dict[str, str] = field(default_factory=dict)
     msa_max_seqs: Optional[int] = None
@@ -276,6 +284,157 @@ def detect_soluble_loops(
     return out
 
 
+def detect_named_loops_local(
+    seq: str,
+    trim_rim: int = 3,
+    n_term_side: str = "extra",
+    threshold: float = 1.6,
+) -> Dict[str, Any]:
+    """Detect TM helices (optionally rim-trimmed) and named loops (N_term, ECL1..k, ICL1..k, C_term)."""
+    try:
+        from .bio_tools import detect_tm_and_named_loops  # type: ignore
+
+        res = detect_tm_and_named_loops(
+            seq, threshold=threshold, n_term_side=n_term_side, trim_rim=trim_rim
+        )
+        if isinstance(res, dict) and ("named_loops" in res or "tm_core" in res):
+            return {
+                "tm_spans": res.get("tm_helices", []),
+                "tm_core_res": res.get("tm_core", []),
+                "tm_full_res": res.get("tm_full", []),
+                "loops": res.get("named_loops", {}),
+                "sides": {
+                    "extra": res.get("extra_all", []),
+                    "intra": res.get("intra_all", []),
+                },
+            }
+    except Exception:
+        pass
+
+    L = len(seq)
+    tm_raw = detect_tm_helices(seq, threshold=threshold)
+    tm_core: List[Tuple[int, int]] = []
+    for s, e in tm_raw:
+        if trim_rim > 0 and (e - s + 1) > 2 * trim_rim + 4:
+            tm_core.append((s + trim_rim, e - trim_rim))
+        else:
+            tm_core.append((s, e))
+
+    named: Dict[str, List[int]] = {}
+    side_map: Dict[str, List[int]] = {"extra": [], "intra": []}
+    if not tm_raw:
+        named["N_term"] = list(range(1, L + 1))
+        side_map[n_term_side] = list(range(1, L + 1))
+        return {"tm_spans": tm_raw, "tm_core_spans": tm_core, "loops": named, "sides": side_map}
+
+    cur_side = n_term_side
+    ecl_idx = 0
+    icl_idx = 0
+    prev = 1
+    for idx_tm, (s, e) in enumerate(tm_raw):
+        if s > prev:
+            span = list(range(prev, s))
+            if idx_tm == 0:
+                named["N_term"] = span
+            elif cur_side == "extra":
+                ecl_idx += 1
+                named[f"ECL{ecl_idx}"] = span
+            else:
+                icl_idx += 1
+                named[f"ICL{icl_idx}"] = span
+            side_map.setdefault(cur_side, []).extend(span)
+        cur_side = "intra" if cur_side == "extra" else "extra"
+        prev = e + 1
+    if prev <= L:
+        span = list(range(prev, L + 1))
+        named["C_term"] = span
+        # Also alias final loop if convenient
+        if cur_side == "extra":
+            ecl_idx += 1
+            named.setdefault(f"ECL{ecl_idx}", span)
+        else:
+            icl_idx += 1
+            named.setdefault(f"ICL{icl_idx}", span)
+        side_map.setdefault(cur_side, []).extend(span)
+    return {"tm_spans": tm_raw, "tm_core_spans": tm_core, "loops": named, "sides": side_map}
+
+
+def detect_propeptide_local(
+    seq: str,
+    t0_plddt: Optional[Sequence[float]] = None,
+    signal_end: int = 0,
+) -> List[int]:
+    """Detect cleaved N-terminal zymogen pro-peptide residues (1-indexed)."""
+    try:
+        from .bio_tools import detect_propeptide  # type: ignore
+
+        res = detect_propeptide(seq, t0_plddt=t0_plddt, signal_end=signal_end)
+        if isinstance(res, dict):
+            if "residues" in res:
+                return [int(r) for r in res["residues"]]
+            if res.get("start") and res.get("end"):
+                return list(range(int(res["start"]), int(res["end"]) + 1))
+        elif isinstance(res, (list, tuple)):
+            return [int(r) for r in res]
+    except Exception:
+        pass
+
+    L = len(seq)
+    if signal_end <= 0:
+        sig = detect_signal_peptide(seq)
+        signal_end = max(sig) if sig else 0
+    if L < signal_end + 40:
+        return []
+
+    search_start = signal_end + 10
+    search_end = min(L - 25, signal_end + 130)
+    if search_end <= search_start:
+        return []
+
+    sub = seq[search_start:search_end].upper()
+    # Look for furin (R.KR / R..R) or dibasic pro-convertase cleavage motifs (KR, RR, RK, KK)
+    cleave_pos = -1
+    for pat in (r"R.[KR]R", r"[KR]{2}"):
+        matches = list(re.finditer(pat, sub))
+        if matches:
+            cleave_pos = search_start + matches[-1].end()
+            break
+
+    if cleave_pos <= signal_end:
+        return []
+
+    # Verify with T0 pLDDT drop if available: N-terminal propeptide tends to be less ordered than catalytic core
+    if t0_plddt is not None and len(t0_plddt) >= L:
+        arr = np.asarray(t0_plddt, dtype=np.float64)
+        pro_p = float(np.mean(arr[signal_end:cleave_pos]))
+        core_p = float(np.mean(arr[cleave_pos : min(L, cleave_pos + 60)]))
+        if pro_p < 75.0 or (core_p - pro_p) >= 8.0 or signal_end > 0:
+            return list(range(signal_end + 1, cleave_pos + 1))
+        return []
+    if signal_end > 0:
+        return list(range(signal_end + 1, cleave_pos + 1))
+    return []
+
+
+def _selector_func_names(expr: Any) -> Set[str]:
+    names: Set[str] = set()
+    if isinstance(expr, (list, tuple, set)):
+        for el in expr:
+            names.update(_selector_func_names(el))
+    elif isinstance(expr, str):
+        for m in re.finditer(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\(", expr):
+            names.add(m.group(1).lower())
+    return names
+
+
+def _is_default_permanent_selector(expr: Any) -> bool:
+    return bool(_selector_func_names(expr) & set(DEFAULT_PERMANENT_SELECTORS))
+
+
+def _is_cleft_floor_selector(expr: Any) -> bool:
+    return bool(_selector_func_names(expr) & set(CLEFT_FLOOR_SELECTORS))
+
+
 # ---------------------------------------------------------------------------
 # BioPriorCompiler
 # ---------------------------------------------------------------------------
@@ -318,11 +477,17 @@ class BioPriorCompiler:
         self.poly_len_map = {p["id"]: int(p["length"]) for p in self.onto["polymers"]}
         self.poly_seq_map = {p["id"]: p.get("seq", "") for p in self.onto["polymers"]}
 
+        focal_set = set(self.onto.get("focal_chains", []))
         self.rel_sasa = (
             np.asarray(rel_sasa, dtype=np.float32)
             if rel_sasa is not None
             else compute_relative_sasa(
-                self.t0_atoms, self.tok_chains, self.tok_res, self.tok_comps, polymer_chains=poly_set
+                self.t0_atoms,
+                self.tok_chains,
+                self.tok_res,
+                self.tok_comps,
+                polymer_chains=poly_set,
+                focal_chains=focal_set,
             )
         )
         self.tok_plddt = (
@@ -364,14 +529,23 @@ class BioPriorCompiler:
         out = [self.ch_res_to_tok[(c, int(r))] for r in res_list if (c, int(r)) in self.ch_res_to_tok]
         return sorted(set(out))
 
-    def _surface_weight(self, tok_idx: int) -> float:
-        """w_surf = clip((rel_sasa - 0.10) / 0.20, 0, 1) on polymers >= 40 aa; 1.0 otherwise."""
+    def _surface_weight(self, tok_idx: int, cleft_floor: bool = False) -> float:
+        """Surface weight on polymers >= 40 aa.
+
+        Standard polymer-polymer / residue spans: w_surf = clip((rel_sasa - 0.10) / 0.20, 0, 1).
+        Small-molecule ligand cleft-floor selectors (`cofactor_shell`/`pocket_patches`/`motif`):
+        w_surf = clip((rel_sasa - 0.02) / 0.12, 0.25, 1.0) so recessed binding pocket floors
+        remain accessible without attracting buried hydrophobic cores on polymer-polymer pairs.
+        """
         c = self.tok_chains[tok_idx]
         if c not in self.poly_chains:
             return 1.0
         if self.poly_len_map.get(c, 0) < 40:
             return 1.0
-        return float(np.clip((float(self.rel_sasa[tok_idx]) - 0.10) / 0.20, 0.0, 1.0))
+        sasa_v = float(self.rel_sasa[tok_idx])
+        if cleft_floor and bool(self.onto.get("steered_ligs")):
+            return float(np.clip((sasa_v - 0.02) / 0.12, 0.25, 1.0))
+        return float(np.clip((sasa_v - 0.10) / 0.20, 0.0, 1.0))
 
     # ------------------------------------------------------------------
     # Symbolic Selector Evaluation
@@ -475,13 +649,69 @@ class BioPriorCompiler:
         if fname == "tm_belt":
             chains = [str(a) for a in args] if args else list(self.onto.get("partner_chains", []))
             thr = float(kwargs.get("threshold", 1.6))
+            core_only = bool(kwargs.get("core_only", True))
+            trim_rim = int(kwargs.get("trim_rim", 3)) if core_only else 0
             out = set()
             for ch_raw in chains:
                 ch = self._resolve_chain_id(ch_raw)
                 seq = self.poly_seq_map.get(ch, "")
-                for s, e in detect_tm_helices(seq, threshold=thr):
-                    out.update(self._res_to_tokens(ch, range(s, e + 1)))
+                info = detect_named_loops_local(seq, trim_rim=trim_rim, threshold=thr)
+                res_key = "tm_core_res" if core_only else "tm_full_res"
+                if info.get(res_key):
+                    out.update(self._res_to_tokens(ch, info[res_key]))
+                else:
+                    spans = info.get("tm_core_spans") if core_only else info.get("tm_spans")
+                    if spans is None:
+                        spans = detect_tm_helices(seq, threshold=thr)
+                    for s, e in spans:
+                        out.update(self._res_to_tokens(ch, range(int(s), int(e) + 1)))
             return sorted(out)
+
+        if fname == "propeptide":
+            chains = [str(a) for a in args] if args else list(self.onto.get("partner_chains", []))
+            out = set()
+            for ch_raw in chains:
+                ch = self._resolve_chain_id(ch_raw)
+                seq = self.poly_seq_map.get(ch, "")
+                ch_toks = self.chain_to_toks.get(ch, [])
+                ch_plddt = [float(self.tok_plddt[t]) for t in ch_toks] if ch_toks else None
+                sig = detect_signal_peptide(seq)
+                sig_end = max(sig) if sig else 0
+                pro_res = detect_propeptide_local(seq, t0_plddt=ch_plddt, signal_end=sig_end)
+                out.update(self._res_to_tokens(ch, pro_res))
+            return sorted(out)
+
+        if fname == "loop":
+            if len(args) < 2:
+                raise SpecValidationError(f"loop(chain, name) requires 2 arguments: {call_str!r}")
+            ch = self._resolve_chain_id(str(args[0]))
+            loop_name = str(args[1]).strip()
+            n_term_side = str(kwargs.get("n_term", "extra")).lower()
+            seq = self.poly_seq_map.get(ch, "")
+            info = detect_named_loops_local(seq, trim_rim=3, n_term_side=n_term_side)
+            loops_d = info.get("loops") or {}
+            # Case-insensitive lookup supporting both list-of-ints and (start, end) tuple/dict
+            target_low = loop_name.lower()
+            for k, val in loops_d.items():
+                if str(k).lower() == target_low:
+                    if isinstance(val, dict) and "start" in val and "end" in val:
+                        return self._res_to_tokens(ch, range(int(val["start"]), int(val["end"]) + 1))
+                    if isinstance(val, tuple) and len(val) == 2 and all(isinstance(v, (int, np.integer)) for v in val):
+                        return self._res_to_tokens(ch, range(int(val[0]), int(val[1]) + 1))
+                    return self._res_to_tokens(ch, [int(r) for r in val])
+            return []
+
+        if fname == "pocket_patches":
+            ch_raw = str(args[0]) if args else (self.onto.get("partner_chains", ["A"])[0])
+            top_k = int(kwargs.get("top_k", args[1] if len(args) > 1 else 2))
+            return self._select_pocket_patches(ch_raw, top_k=top_k)
+
+        if fname == "pca_patch":
+            if len(args) < 2:
+                raise SpecValidationError(f"pca_patch(chain, patch_id) requires 2 arguments: {call_str!r}")
+            ch_raw = str(args[0])
+            patch_id = str(args[1]).strip().lower()
+            return self._select_pca_patch(ch_raw, patch_id)
 
         if fname == "signal_peptide":
             chains = [str(a) for a in args] if args else list(self.onto.get("partner_chains", []))
@@ -598,6 +828,148 @@ class BioPriorCompiler:
         min_d2 = d2.min(axis=1)
         hit = {int(self.t0_atom_tok[p_idx[i]]) for i in np.where(min_d2 <= radius * radius)[0]}
         return sorted(hit)
+
+    def _select_pocket_patches(self, ch_raw: str, top_k: int = 2, patch_radius: float = 8.0) -> List[int]:
+        """Select top-k concave pocket tokens on chain `ch_raw`."""
+        ch = self._resolve_chain_id(ch_raw)
+        ch_toks = [t for t in self.chain_to_toks.get(ch, []) if np.isfinite(self.t0_rep_xyz[t, 0])]
+        if not ch_toks:
+            return []
+        try:
+            from .bio_tools import detect_concave_pockets  # type: ignore
+
+            pockets = detect_concave_pockets(
+                self.t0_rep_xyz,
+                self.rel_sasa,
+                self.tok_plddt,
+                self.tok_chains,
+                self.tok_res,
+                ch_toks,
+                msa_cons=self.msa_cons,
+                top_k=top_k,
+            )
+            out_bt: Set[int] = set()
+            for pk in (pockets or [])[:top_k]:
+                if isinstance(pk, dict):
+                    if "tokens" in pk:
+                        out_bt.update(int(t) for t in pk["tokens"])
+                    elif "residues" in pk:
+                        out_bt.update(self._res_to_tokens(ch, pk["residues"]))
+            if out_bt:
+                return sorted(out_bt)
+        except Exception:
+            pass
+
+        # Fallback: concave pockets = moderate-to-exposed residues (rel_sasa >= 0.04) with highest
+        # heavy-neighbor enclosure within 10 A
+        cand = [t for t in ch_toks if float(self.rel_sasa[t]) >= 0.04]
+        if not cand:
+            cand = list(ch_toks)
+        all_xyz = self.t0_rep_xyz[ch_toks]
+        cand_xyz = self.t0_rep_xyz[cand]
+        d2_all = np.sum((cand_xyz[:, None, :] - all_xyz[None, :, :]) ** 2, axis=-1)
+        nbr_cnt = np.sum((d2_all > 1.0) & (d2_all <= 100.0), axis=1).astype(np.float64)
+        # Prefer recessed clefts (high neighbor enclosure + accessible surface)
+        sasa_w = np.clip(self.rel_sasa[cand], 0.04, 0.70)
+        scores = nbr_cnt * (0.5 + 0.5 * (1.0 - sasa_w))
+        order = np.argsort(-scores)
+        used: Set[int] = set()
+        out: Set[int] = set()
+        pr2 = patch_radius * patch_radius
+        n_found = 0
+        for oi in order:
+            seed_t = cand[int(oi)]
+            if seed_t in used:
+                continue
+            d2_s = np.sum((cand_xyz - self.t0_rep_xyz[seed_t][None, :]) ** 2, axis=-1)
+            members = [cand[j] for j in np.where(d2_s <= pr2)[0] if cand[j] not in used]
+            if not members:
+                continue
+            used.update(members)
+            out.update(members)
+            n_found += 1
+            if n_found >= top_k:
+                break
+        return sorted(out)
+
+    def _select_pca_patch(self, ch_raw: str, patch_id: str) -> List[int]:
+        """Select monomer PCA cardinal (pc0_pos..pc2_neg) or octant (oct_ppp..oct_nnn) surface patch."""
+        ch = self._resolve_chain_id(ch_raw)
+        ch_toks = [t for t in self.chain_to_toks.get(ch, []) if np.isfinite(self.t0_rep_xyz[t, 0])]
+        if not ch_toks:
+            return []
+        pid = patch_id.strip().lower()
+        try:
+            from .bio_tools import detect_pca_surface_patches  # type: ignore
+
+            patches = detect_pca_surface_patches(
+                self.t0_atoms,
+                ch,
+                rel_sasa=self.rel_sasa,
+                tok_chains=self.tok_chains,
+                tok_res=self.tok_res,
+            )
+            # Support both oct_pnp ('n') and oct_pmp ('m') octant conventions
+            alt_pid = pid
+            if pid.startswith("oct_") and len(pid) == 7:
+                alt_pid = "oct_" + pid[4:].replace("n", "m")
+            if isinstance(patches, dict):
+                val = patches.get(pid) or patches.get(alt_pid)
+                if isinstance(val, dict):
+                    if "tokens" in val:
+                        return sorted(int(t) for t in val["tokens"])
+                    if "residues" in val:
+                        return self._res_to_tokens(ch, val["residues"])
+                elif isinstance(val, (list, tuple)) and val:
+                    return self._res_to_tokens(ch, [int(r) for r in val])
+        except Exception:
+            pass
+
+        exposed = [t for t in ch_toks if float(self.rel_sasa[t]) >= 0.20]
+        if len(exposed) < 4:
+            exposed = list(ch_toks)
+        pts = self.t0_rep_xyz[exposed].astype(np.float64)
+        centered = pts - pts.mean(axis=0, keepdims=True)
+        _, _, vt = np.linalg.svd(centered, full_matrices=False)
+        # Canonical deterministic axis signs
+        axes = vt[:3].copy()
+        for k in range(axes.shape[0]):
+            proj_k = centered @ axes[k]
+            idx_max = int(np.argmax(np.abs(proj_k)))
+            if proj_k[idx_max] < 0.0:
+                axes[k] = -axes[k]
+        coords = centered @ axes.T  # [M, 3]
+
+        m_card = re.fullmatch(r"pc([012])_(pos|neg)", pid)
+        if m_card:
+            ax = int(m_card.group(1))
+            sgn = 1.0 if m_card.group(2) == "pos" else -1.0
+            vals = sgn * coords[:, ax]
+            thr = float(np.quantile(vals, 0.65))
+            sel = [exposed[i] for i in range(len(exposed)) if vals[i] >= thr]
+            return sorted(sel)
+
+        m_oct = re.fullmatch(r"oct_([pnm])([pnm])([pnm])", pid)
+        if m_oct:
+            signs = [1.0 if m_oct.group(k) == "p" else -1.0 for k in (1, 2, 3)]
+            sel = [
+                exposed[i]
+                for i in range(len(exposed))
+                if (coords[i, 0] * signs[0] >= 0.0)
+                and (coords[i, 1] * signs[1] >= 0.0)
+                and (coords[i, 2] * signs[2] >= 0.0)
+            ]
+            if not sel:
+                # Fallback to nearest top-25% in octant direction
+                dir_v = np.array(signs, dtype=np.float64)
+                proj = coords @ dir_v
+                thr = float(np.quantile(proj, 0.75))
+                sel = [exposed[i] for i in range(len(exposed)) if proj[i] >= thr]
+            return sorted(sel)
+
+        raise SpecValidationError(
+            f"Unknown pca_patch id {patch_id!r}; expected pc[0-2]_(pos|neg) or oct_[pn][pn][pn]"
+        )
 
     def find_surface_patches(
         self,
@@ -760,6 +1132,7 @@ class BioPriorCompiler:
         self,
         excl_mat: np.ndarray,
         excl_items: Sequence[Dict[str, Any]],
+        pinned_mat: Optional[np.ndarray] = None,
     ) -> Tuple[bool, List[str]]:
         sustained = False
         warnings: List[str] = []
@@ -771,6 +1144,12 @@ class BioPriorCompiler:
             weight = float(np.clip(weight, -12.0, 0.0))
             if item.get("sustained", False):
                 sustained = True
+            if "permanent" in item:
+                is_perm = bool(item["permanent"])
+            else:
+                is_perm = _is_default_permanent_selector(sel) or (
+                    "between" in item and _is_default_permanent_selector(item["between"])
+                )
 
             # Optional explicit `between: [A, B]`, else pair selected tokens with opposite side
             if "between" in item:
@@ -780,6 +1159,8 @@ class BioPriorCompiler:
                 for i, j in item["pairs"]:
                     if self.tok_comp[i] != self.tok_comp[j] and abs(i - j) > 4:
                         excl_mat[i, j] = excl_mat[j, i] = min(excl_mat[i, j], weight)
+                        if is_perm and pinned_mat is not None:
+                            pinned_mat[i, j] = pinned_mat[j, i] = min(pinned_mat[i, j], weight)
                 continue
             else:
                 sel_toks = self.resolve_selector(sel)
@@ -802,6 +1183,8 @@ class BioPriorCompiler:
                     if ci == self.tok_comp[j] or abs(i - j) <= 4:
                         continue
                     excl_mat[i, j] = excl_mat[j, i] = min(excl_mat[i, j], weight)
+                    if is_perm and pinned_mat is not None:
+                        pinned_mat[i, j] = pinned_mat[j, i] = min(pinned_mat[i, j], weight)
         return sustained, warnings
 
     def _expand_halo_tokens(self, seed_toks: Sequence[int], radius: float) -> List[int]:
@@ -847,8 +1230,11 @@ class BioPriorCompiler:
             if base_excl_mat is not None
             else np.zeros((self.n_tok, self.n_tok), dtype=np.float32)
         )
+        base_pinned = np.zeros((self.n_tok, self.n_tok), dtype=np.float32)
         top_excl_items = list(cfg.get("exclude") or [])
-        base_sustained, base_warnings = self._stamp_exclude_list(base_excl, top_excl_items)
+        base_sustained, base_warnings = self._stamp_exclude_list(
+            base_excl, top_excl_items, pinned_mat=base_pinned
+        )
 
         hypotheses = cfg.get("hypotheses")
         if hypotheses:
@@ -861,17 +1247,40 @@ class BioPriorCompiler:
                 "distance_band": list(cfg.get("distance_band") or []),
                 "conformation": cfg.get("conformation"),
                 "sustained": cfg.get("sustained", base_sustained),
+                "release_mode": cfg.get("release_mode", "auto"),
+                "hold_passes": cfg.get("hold_passes", thermostat.get("hold_passes", 6)),
+                "seed_cif": cfg.get("seed_cif"),
+                "seed_peak": cfg.get("seed_peak", 3.0),
                 "msa_max_seqs": global_msa,
                 "scout_mode": cfg.get("scout_mode", ""),
             }]
 
+        refine_recycles_cfg = int(thermostat.get("refine_recycles", 32))
         compiled_branches: List[CompiledBranch] = []
         for b_idx, bspec in enumerate(branch_specs):
             bid = str(bspec.get("id", f"{round_tag}_H{b_idx + 1}"))
             excl_mat = base_excl.copy()
-            b_sustained, b_warn = self._stamp_exclude_list(excl_mat, list(bspec.get("exclude") or []))
+            pinned_mat = base_pinned.copy()
+            b_sustained, b_warn = self._stamp_exclude_list(
+                excl_mat, list(bspec.get("exclude") or []), pinned_mat=pinned_mat
+            )
             sustained = bool(bspec.get("sustained", base_sustained or b_sustained))
             warnings = list(base_warnings) + list(b_warn)
+
+            raw_rmode = str(bspec.get("release_mode", cfg.get("release_mode", "auto")) or "auto").strip().lower()
+            raw_hold = bspec.get("hold_passes", cfg.get("hold_passes", thermostat.get("hold_passes", 6)))
+            if raw_rmode.startswith("warmup_hold:"):
+                try:
+                    raw_hold = int(raw_rmode.split(":", 1)[1])
+                except ValueError as exc:
+                    raise SpecValidationError(f"Invalid release_mode {raw_rmode!r}") from exc
+                raw_rmode = "warmup_hold"
+            if raw_rmode not in ("auto", "adaptive", "warmup_hold", "sustained"):
+                raise SpecValidationError(
+                    f"Unknown release_mode {raw_rmode!r}; expected auto|adaptive|warmup_hold|sustained"
+                )
+            if raw_rmode == "sustained":
+                sustained = True
 
             # Enforce <35% exposed-surface over-masking circuit breaker
             excl_mat, eff_frac, raw_frac, tripped = self._apply_overmask_guard(
@@ -888,6 +1297,24 @@ class BioPriorCompiler:
             distance_bands_meta: List[Dict[str, Any]] = []
             conf_env: Dict[str, str] = {}
 
+            # 0. Optional branch-level seed_cif smooth Gaussian prior
+            seed_cif_resolved: Optional[str] = None
+            raw_seed_cif = bspec.get("seed_cif", cfg.get("seed_cif"))
+            if raw_seed_cif:
+                sc_str = str(raw_seed_cif)
+                sc_path = self.basin_cifs.get(sc_str) or Path(sc_str)
+                if sc_path.exists():
+                    seed_peak = float(np.clip(bspec.get("seed_peak", cfg.get("seed_peak", 3.0)), 0.0, MAX_POSITIVE_PEAK))
+                    g_mat, n_pos_g, _ = build_smooth_gaussian_bias(
+                        sc_path, self.tok_chains, self.tok_res, self.chain_comp, peak=seed_peak
+                    )
+                    if n_pos_g > 0:
+                        pos_mat = np.maximum(pos_mat, g_mat)
+                        n_attract_terms += 1
+                    seed_cif_resolved = str(sc_path)
+                else:
+                    warnings.append(f"seed_cif not found: {raw_seed_cif!r}")
+
             # 1. Soft Surface Prior (`attract`)
             for a_item in (bspec.get("attract") or []):
                 n_attract_terms += 1
@@ -899,6 +1326,10 @@ class BioPriorCompiler:
                     warnings.append(f"Clamped attract peak {raw_peak:.2f} -> {MAX_POSITIVE_PEAK:.2f} (anti-confirmation-bias)")
                 peak = float(np.clip(raw_peak, 0.0, MAX_POSITIVE_PEAK))
                 surface_only = bool(a_item.get("surface_only", True))
+                use_cleft_floor = bool(
+                    a_item.get("cleft_floor", False)
+                    or (_is_cleft_floor_selector(between[0]) or _is_cleft_floor_selector(between[1]))
+                )
                 a_toks = self.resolve_selector(between[0])
                 b_toks = self.resolve_selector(between[1])
                 if not a_toks or not b_toks:
@@ -910,14 +1341,14 @@ class BioPriorCompiler:
                         attract_sasa_vals.append(float(self.rel_sasa[t]))
 
                 for i in a_toks:
-                    wi = self._surface_weight(i) if surface_only else 1.0
+                    wi = self._surface_weight(i, cleft_floor=use_cleft_floor) if surface_only else 1.0
                     if wi <= 1e-6:
                         continue
                     ci = self.tok_comp[i]
                     for j in b_toks:
                         if ci == self.tok_comp[j] or abs(i - j) <= 4:
                             continue
-                        wj = self._surface_weight(j) if surface_only else 1.0
+                        wj = self._surface_weight(j, cleft_floor=use_cleft_floor) if surface_only else 1.0
                         w = peak * wi * wj
                         if w > pos_mat[i, j]:
                             pos_mat[i, j] = pos_mat[j, i] = w
@@ -1004,6 +1435,11 @@ class BioPriorCompiler:
             # Symmetrize strictly
             bias_mat = 0.5 * (bias_mat + bias_mat.T)
 
+            pinned_mat[np.abs(idx_arr[:, None] - idx_arr[None, :]) <= 4] = 0.0
+            pinned_mat = 0.5 * (pinned_mat + pinned_mat.T)
+            ipn, jpn = np.where(np.triu(pinned_mat, k=1) < -0.5)
+            pinned_pairs = list(zip(ipn.tolist(), jpn.tolist()))
+
             iu, ju = np.where(np.triu(bias_mat, k=1) > 0.0)
             pos_pairs = list(zip(iu.tolist(), ju.tolist()))
             inu, jnu = np.where(np.triu(bias_mat, k=1) < -0.5)
@@ -1018,7 +1454,20 @@ class BioPriorCompiler:
                     "restricted to pure negative exclusions (max(B) <= 0)."
                 )
 
-            adapt_release = (not sustained) or has_pos
+            # Resolve release_mode & hold_passes (guaranteeing >=12 clean zero-bias tail recycles)
+            max_hold = max(1, refine_recycles_cfg - 12)
+            hold_passes = int(np.clip(int(raw_hold), 1, max_hold))
+            if sustained and not has_pos:
+                eff_release_mode = "sustained"
+            elif raw_rmode == "auto":
+                if has_pos and len(pos_pairs) > 150:
+                    eff_release_mode = "warmup_hold"
+                else:
+                    eff_release_mode = "adaptive"
+            else:
+                eff_release_mode = raw_rmode
+
+            adapt_release = (eff_release_mode == "adaptive")
             cap_pairs = self._compute_cap_pairs(pos_pairs) if has_pos else 0
             mean_sasa = float(np.mean(attract_sasa_vals)) if attract_sasa_vals else 1.0
 
@@ -1040,6 +1489,8 @@ class BioPriorCompiler:
                     sustained=sustained,
                     has_positive=has_pos,
                     adapt_release=adapt_release,
+                    release_mode=eff_release_mode,
+                    hold_passes=hold_passes,
                     revert_snap=False,
                     cap_pairs=cap_pairs,
                     n_pos=len(pos_pairs),
@@ -1051,6 +1502,9 @@ class BioPriorCompiler:
                     n_attract_terms=n_attract_terms,
                     attract_pairs=pos_pairs,
                     exclude_pairs=neg_pairs,
+                    pinned_exclude_mat=pinned_mat.astype(np.float32),
+                    pinned_exclude_pairs=pinned_pairs,
+                    seed_cif=seed_cif_resolved,
                     distance_bands=distance_bands_meta,
                     conformation_env=conf_env,
                     msa_max_seqs=bspec.get("msa_max_seqs", global_msa),

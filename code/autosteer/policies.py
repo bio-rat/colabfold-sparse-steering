@@ -56,7 +56,7 @@ def auto_peel(
         diag = session.step_round(spec, use_cumulative_excl=True)
         br = (diag.get("branches") or [{}])[0]
         stop = (br.get("when") or {}).get("stop", "ABORT_NOISE")
-        if stop == "CONVERGED_PLATEAU":
+        if stop in ("CONVERGED_PLATEAU", "WARMUP_CLEAN_TAIL"):
             n_conv += 1
             non_conv_streak = 0
             stale_streak = 0

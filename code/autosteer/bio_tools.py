@@ -1,0 +1,1566 @@
+"""Deterministic sequence, MSA, 3D surface, biophysics-audit, and two-regime tools.
+
+Provides the `probe_biology` dossier and reusable low-level biological feature
+extractors for closed-loop AI-agent attention steering.
+
+Zero external dependencies beyond Python stdlib, NumPy, and `.geometry`.
+"""
+from __future__ import annotations
+
+import json
+import math
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import Counter
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+import numpy as np
+
+from .geometry import (
+    IG_V_DOMAIN_RE,
+    MAX_ASA_TIEN,
+    VDW_RADII,
+    average_linkage_clusters,
+    build_chain_component_map,
+    build_token_grid,
+    compress_residue_list,
+    compute_focal_rg,
+    compute_msa_conservation,
+    compute_token_plddt,
+    compute_token_rep_xyz,
+    detect_ig_v_domain,
+    extract_exact2d_pairs,
+    focal_rmsd_between,
+    infer_rigid_components,
+    map_atoms_to_tokens,
+    parse_cif_atoms,
+    parse_job_ontology,
+    seq_asym_id,
+)
+
+# Kyte-Doolittle hydropathy scale for transmembrane & signal peptide analysis
+KD_HYDROPATHY: Dict[str, float] = {
+    "I": 4.5, "V": 4.2, "L": 3.8, "F": 2.8, "C": 2.5,
+    "M": 1.9, "A": 1.8, "G": -0.4, "T": -0.7, "S": -0.8,
+    "W": -0.9, "Y": -1.3, "P": -1.6, "H": -3.2, "E": -3.5,
+    "Q": -3.5, "D": -3.5, "N": -3.5, "K": -3.9, "R": -4.5,
+}
+
+# General PROSITE-grade biochemical sequence motifs (100% general, modality-driven)
+SEQUENCE_MOTIFS: Tuple[Tuple[str, str, str], ...] = (
+    ("metallo_beta_lactamase_HxHxD", "catalytic_metal", r"H.H.D"),
+    ("zinc_metalloprotease_HEXXH", "catalytic_metal", r"HE..H"),
+    ("aspartic_protease_DTG", "catalytic_protease", r"DTG"),
+    ("walker_A_p_loop", "nucleotide_binding", r"G....GK[TS]"),
+    ("rossmann_GxGxxG", "nucleotide_binding", r"G.G..G"),
+    ("picornavirus_rna_KFRDI", "rna_binding", r"[KR]FRD[ILV]"),
+    ("c2h2_zinc_finger", "nucleic_acid_zinc_finger", r"C.{2,4}C.{3}[LIVMFYWC].{8}H.{3,5}H"),
+    ("rrm_rnp1", "rna_binding", r"[RK]G[FY][GA][FY][ILV].[FY]"),
+    ("n_glycosylation", "post_translational_mod", r"N[^P][ST]"),
+    ("dead_box_helicase", "helicase_atpase", r"DEAD|DEAH"),
+)
+
+# Catalytic signatures used for zymogen pro-peptide detection
+_ZYMOGEN_CATALYTIC_RE = re.compile(r"D[TS]G|H.H.D|G.S.G|HE..H|Q.{3}G.CW")
+_DIBASIC_RE = re.compile(r"[KR][KR]")
+_FLEX_LINKER_RE = re.compile(r"[GSP]{5,}")
+
+
+# ---------------------------------------------------------------------------
+# 1. Deterministic 1-Indexed Sequence & MSA Extractors
+# ---------------------------------------------------------------------------
+def detect_ig_cdrs_and_framework(seq: str) -> Dict[str, Any]:
+    """Identify Ig V-domain CDR1/CDR2/CDR3 and framework residues (1-indexed).
+
+    Uses conserved sequence anchors Cys23, Trp41, and [YFH].?C...([WFY]G.G)
+    covering VH, VL, and VHH domains.
+    """
+    seq_u = (seq or "").strip().upper()
+    L = len(seq_u)
+    empty_out = {
+        "is_ig_v": False,
+        "cdr1": [],
+        "cdr2": [],
+        "cdr3": [],
+        "cdrs": [],
+        "framework": list(range(1, L + 1)),
+        "cdr3_seq": "",
+    }
+    if L < 80:
+        return empty_out
+
+    v_dom = detect_ig_v_domain(seq_u)
+    m3 = re.search(r"([YFH].?C)(.{4,28}?)([WFY]G.G)", seq_u)
+    if v_dom is None and m3 is None:
+        return empty_out
+
+    if m3 is not None:
+        cdr3_start = m3.start(2) + 1  # 1-indexed first residue after conserved Cys
+        cdr3_end = m3.end(2)          # 1-indexed inclusive
+    else:
+        m_ig = IG_V_DOMAIN_RE.search(seq_u)
+        if m_ig is None:
+            return empty_out
+        cdr3_start = max(1, m_ig.end() - 14)
+        cdr3_end = max(cdr3_start, m_ig.end() - 4)
+
+    # Locate conserved Cys23 and Trp41 upstream of CDR3
+    search_prefix = seq_u[: max(0, cdr3_start - 35)]
+    c1_idx = -1
+    w1_idx = -1
+    for mw in re.finditer(r"W[YFIHVLM][RQK]", search_prefix):
+        lo = max(0, mw.start() - 22)
+        hi = max(0, mw.start() - 8)
+        sub = search_prefix[lo:hi]
+        c_pos = sub.rfind("C")
+        if c_pos >= 0:
+            c1_idx = lo + c_pos + 1
+            w1_idx = mw.start() + 1
+            break
+
+    if c1_idx < 0:
+        m_ig = IG_V_DOMAIN_RE.search(seq_u)
+        if m_ig is not None:
+            c1_idx = m_ig.start() + 1
+            w_rel = seq_u[m_ig.start() + 8 : m_ig.start() + 24].find("W")
+            w1_idx = (m_ig.start() + 9 + w_rel) if w_rel >= 0 else (c1_idx + 15)
+        elif v_dom is None:
+            return empty_out
+        else:
+            c1_idx, w1_idx = 23, 38
+
+    cdr1_start = max(1, min(L, c1_idx + 4))
+    cdr1_end = max(cdr1_start, min(L, w1_idx - 2))
+    cdr2_start = max(cdr1_end + 1, min(L, w1_idx + 14))
+    cdr2_end = min(L, cdr3_start - 2, cdr2_start + 9)
+
+    cdr1 = list(range(cdr1_start, cdr1_end + 1)) if cdr1_start <= cdr1_end else []
+    cdr2 = list(range(cdr2_start, cdr2_end + 1)) if cdr2_start <= cdr2_end else []
+    cdr3 = list(range(max(1, cdr3_start), min(L, cdr3_end) + 1))
+    cdr_set = set(cdr1) | set(cdr2) | set(cdr3)
+    cdrs = sorted(cdr_set)
+    framework = [r for r in range(1, L + 1) if r not in cdr_set]
+    cdr3_seq = seq_u[cdr3[0] - 1 : cdr3[-1]] if cdr3 else ""
+
+    return {
+        "is_ig_v": True,
+        "cdr1": cdr1,
+        "cdr2": cdr2,
+        "cdr3": cdr3,
+        "cdrs": cdrs,
+        "framework": framework,
+        "cdr3_seq": cdr3_seq,
+    }
+
+
+def detect_signal_peptide_span(seq: str, max_len: int = 32) -> List[int]:
+    """Detect N-terminal hydrophobic H-region + small-neutral C-region ([AGST].[AGST])."""
+    seq_u = (seq or "").strip().upper()
+    L = len(seq_u)
+    if L < 18:
+        return []
+    head = seq_u[: min(L, max_len)]
+    vals = np.array([KD_HYDROPATHY.get(ch, 0.0) for ch in head], dtype=np.float64)
+    win = 9
+    if len(vals) < win + 2:
+        return []
+    kernel = np.ones(win, dtype=np.float64) / float(win)
+    smooth = np.convolve(vals, kernel, mode="valid")
+    best_idx = int(np.argmax(smooth))
+    if float(smooth[best_idx]) < 1.8 or best_idx > 14:
+        return []
+
+    # End of hydrophobic H-region
+    h_end = best_idx + win
+    while h_end < len(head) and vals[h_end] > 0.5:
+        h_end += 1
+
+    # Search for von Heijne (-3, -1) small-neutral C-region cleavage motif [AGST].[AGST]
+    c_search_lo = max(10, h_end - 2)
+    c_search_hi = min(len(head), h_end + 8)
+    m_clv = re.search(r"[AGST].[AGST]", head[c_search_lo:c_search_hi])
+    if m_clv is not None:
+        cleave = c_search_lo + m_clv.end()
+    else:
+        cleave = min(len(head), h_end + 4)
+
+    if cleave < 14 or cleave > max_len:
+        return []
+    return list(range(1, cleave + 1))
+
+
+def detect_tm_and_named_loops(
+    seq: str,
+    window: int = 19,
+    threshold: float = 1.5,
+    n_term_side: str = "extra",
+    trim_rim: int = 3,
+) -> Dict[str, Any]:
+    """Detect transmembrane helices, trimmed `tm_core`, and individual named loops.
+
+    Distinguishes N-terminal signal peptides (`s <= 5, e <= 30`) from TM helices,
+    trims `trim_rim` residues off each TM helix end for `tm_core` so soluble loop
+    entrances remain open, and labels loops individually (`N_term`, `ECL1`, `ICL1`,
+    ..., `C_term`).
+    """
+    seq_u = (seq or "").strip().upper()
+    L = len(seq_u)
+    side_0 = "intra" if str(n_term_side).lower().startswith("intra") else "extra"
+    if L < window:
+        return {
+            "is_membrane": False,
+            "n_tm": 0,
+            "tm_helices": [],
+            "signal_peptide": detect_signal_peptide_span(seq_u),
+            "tm_full": [],
+            "tm_core": [],
+            "named_loops": {},
+            "extra_all": [],
+            "intra_all": [],
+        }
+
+    vals = np.array([KD_HYDROPATHY.get(ch, 0.0) for ch in seq_u], dtype=np.float64)
+    kernel = np.ones(window, dtype=np.float64) / float(window)
+    smooth = np.convolve(vals, kernel, mode="valid")
+    half = window // 2
+
+    # Identify contiguous center runs where sliding KD average >= threshold
+    center_runs: List[Tuple[int, int]] = []
+    in_run = False
+    r_start = 0
+    for i, sc in enumerate(smooth):
+        c = i + half
+        if sc >= threshold and not in_run:
+            r_start = c
+            in_run = True
+        elif sc < threshold and in_run:
+            center_runs.append((r_start, c - 1))
+            in_run = False
+    if in_run:
+        center_runs.append((r_start, len(smooth) - 1 + half))
+
+    # Split overly wide merged center runs (>24 aa of centers) at deep hydropathy troughs
+    split_runs: List[Tuple[int, int]] = []
+    for cs, ce in center_runs:
+        if ce - cs + 1 > 24:
+            sub_s = smooth[cs - half : ce - half + 1]
+            # Look for interior local minimum significantly below local maxima
+            trough_rel = int(np.argmin(sub_s[6:-6])) + 6 if len(sub_s) > 14 else -1
+            if trough_rel > 0:
+                left_pk = float(np.max(sub_s[:trough_rel]))
+                right_pk = float(np.max(sub_s[trough_rel + 1 :]))
+                if float(sub_s[trough_rel]) < min(left_pk, right_pk) - 0.6:
+                    split_c = cs + trough_rel
+                    split_runs.append((cs, split_c - 1))
+                    split_runs.append((split_c + 1, ce))
+                    continue
+        split_runs.append((cs, ce))
+
+    # Expand each center run to helix span and trim strongly polar loop residues
+    raw_spans: List[Tuple[int, int]] = []
+    for cs, ce in split_runs:
+        lo = max(0, cs - half)
+        hi = min(L - 1, ce + half)
+        while lo < cs and vals[lo] < -0.5:
+            lo += 1
+        while hi > ce and vals[hi] < -0.5:
+            hi -= 1
+        # Enforce non-overlap with previous helix at minimum-hydropathy boundary
+        if raw_spans and lo <= raw_spans[-1][1] - 1:
+            prev_lo, prev_hi = raw_spans[-1]
+            mid_lo = max(prev_lo + 10, lo)
+            mid_hi = min(hi - 10, prev_hi - 1)
+            if mid_lo <= mid_hi:
+                cut = mid_lo + int(np.argmin(vals[mid_lo : mid_hi + 1]))
+                raw_spans[-1] = (prev_lo, max(prev_lo, cut))
+                lo = min(hi, cut + 1)
+        if hi - lo + 1 >= 15:
+            raw_spans.append((lo + 1, hi + 1))  # 1-indexed inclusive
+
+    # Distinguish N-terminal signal peptide (s <= 5, e <= 30) from TM helices
+    sig_pep: List[int] = []
+    tm_helices: List[Tuple[int, int]] = list(raw_spans)
+    if tm_helices and tm_helices[0][0] <= 5 and tm_helices[0][1] <= 30:
+        sp_cand = detect_signal_peptide_span(seq_u)
+        sp_end = max(tm_helices[0][1], sp_cand[-1] if sp_cand else 0)
+        sig_pep = list(range(1, min(L, sp_end) + 1))
+        tm_helices = tm_helices[1:]
+    else:
+        sig_pep = detect_signal_peptide_span(seq_u)
+        if sig_pep and tm_helices and tm_helices[0][0] <= sig_pep[-1]:
+            # Avoid overlapping signal peptide with TM1
+            if tm_helices[0][1] <= 30:
+                tm_helices = tm_helices[1:]
+
+    tm_full: List[int] = []
+    tm_core: List[int] = []
+    for lo, hi in tm_helices:
+        tm_full.extend(range(lo, hi + 1))
+        c_lo = lo + max(0, int(trim_rim))
+        c_hi = hi - max(0, int(trim_rim))
+        if c_lo <= c_hi:
+            tm_core.extend(range(c_lo, c_hi + 1))
+        else:
+            mid = (lo + hi) // 2
+            tm_core.append(mid)
+
+    named_loops: Dict[str, List[int]] = {}
+    extra_all: List[int] = []
+    intra_all: List[int] = []
+
+    if tm_helices:
+        cur_side = side_0
+        prev = (sig_pep[-1] + 1) if sig_pep else 1
+        ecl_idx = 0
+        icl_idx = 0
+        for idx_h, (s, e) in enumerate(tm_helices):
+            if s > prev:
+                res_span = list(range(prev, s))
+                if idx_h == 0:
+                    lname = "N_term"
+                elif cur_side == "extra":
+                    ecl_idx += 1
+                    lname = f"ECL{ecl_idx}"
+                else:
+                    icl_idx += 1
+                    lname = f"ICL{icl_idx}"
+                named_loops[lname] = res_span
+                if cur_side == "extra":
+                    extra_all.extend(res_span)
+                else:
+                    intra_all.extend(res_span)
+            cur_side = "intra" if cur_side == "extra" else "extra"
+            prev = e + 1
+        if prev <= L:
+            c_span = list(range(prev, L + 1))
+            named_loops["C_term"] = c_span
+            if cur_side == "extra":
+                extra_all.extend(c_span)
+            else:
+                intra_all.extend(c_span)
+
+    return {
+        "is_membrane": bool(tm_helices),
+        "n_tm": len(tm_helices),
+        "tm_helices": tm_helices,
+        "signal_peptide": sig_pep,
+        "tm_full": sorted(set(tm_full)),
+        "tm_core": sorted(set(tm_core)),
+        "named_loops": named_loops,
+        "extra_all": sorted(set(extra_all)),
+        "intra_all": sorted(set(intra_all)),
+    }
+
+
+def detect_propeptide(
+    seq: str,
+    t0_plddt: Optional[np.ndarray] = None,
+    signal_end: int = 0,
+) -> List[int]:
+    """Detect an N-terminal zymogen pro-peptide / pro-domain (30..100 aa).
+
+    Requires a downstream protease/enzyme catalytic motif (`DTG`, `H.H.D`, `G.S.G`,
+    `HE..H`, etc.) separated from the N-terminal precursor by a dibasic `[KR][KR]`
+    activation site, a low-pLDDT activation linker, or a distinct flexible linker.
+    Returns `[]` when no zymogen boundary is present.
+    """
+    seq_u = (seq or "").strip().upper()
+    L = len(seq_u)
+    start_res = max(1, int(signal_end) + 1)
+    if L - start_res + 1 < 80:
+        return []
+
+    # Require a downstream catalytic motif beyond the minimum 30 aa pro-segment
+    cat_pos: Optional[int] = None
+    for m in _ZYMOGEN_CATALYTIC_RE.finditer(seq_u):
+        pos_1 = m.start() + 1
+        if pos_1 >= start_res + 35:
+            cat_pos = pos_1
+            break
+    if cat_pos is None:
+        return []
+
+    # Allowed inclusive end of pro-peptide: 30..100 aa long and before catalytic motif
+    win_lo = start_res + 29
+    win_hi = min(start_res + 99, cat_pos - 4, L - 30)
+    if win_lo > win_hi:
+        return []
+
+    plddt_arr = np.asarray(t0_plddt, dtype=np.float64) if t0_plddt is not None else None
+
+    # Priority 1: Dibasic cleavage site [KR][KR] in the 30..100 aa boundary window
+    dibasic_ends: List[int] = []
+    search_sub = seq_u[win_lo - 2 : win_hi]
+    for m in _DIBASIC_RE.finditer(search_sub):
+        end_1 = (win_lo - 1) + m.end()
+        if win_lo <= end_1 <= win_hi:
+            dibasic_ends.append(end_1)
+
+    if dibasic_ends:
+        if plddt_arr is not None and len(plddt_arr) >= win_hi:
+            # Prefer dibasic site sitting in the lowest-pLDDT local neighborhood
+            best_end = min(
+                dibasic_ends,
+                key=lambda r: float(
+                    np.mean(plddt_arr[max(0, r - 3) : min(len(plddt_arr), r + 3)])
+                ),
+            )
+        else:
+            best_end = dibasic_ends[-1]
+        return list(range(start_res, best_end + 1))
+
+    # Priority 2: Low-pLDDT boundary (<65) preceding a well-folded mature domain (>=70)
+    if plddt_arr is not None and len(plddt_arr) >= min(L, win_hi + 15):
+        best_boundary: Optional[int] = None
+        for r in range(win_lo, win_hi + 1):
+            local_low = plddt_arr[max(0, r - 3) : r]
+            mature_head = plddt_arr[r : min(len(plddt_arr), r + 20)]
+            if (
+                len(local_low) >= 2
+                and len(mature_head) >= 10
+                and float(np.mean(local_low)) < 65.0
+                and float(np.mean(mature_head)) >= 70.0
+            ):
+                best_boundary = r
+        if best_boundary is not None:
+            return list(range(start_res, best_boundary + 1))
+
+    # Priority 3: Explicit flexible activation linker ([GSP]{5,}) in boundary window
+    m_flex = _FLEX_LINKER_RE.search(seq_u[win_lo - 1 : win_hi])
+    if m_flex is not None:
+        end_1 = (win_lo - 1) + m_flex.end()
+        if win_lo <= end_1 <= win_hi:
+            return list(range(start_res, end_1 + 1))
+
+    return []
+
+
+def scan_sequence_motifs(seq: str) -> List[Dict[str, Any]]:
+    """Scan general PROSITE-grade biochemical motifs (1-indexed inclusive spans)."""
+    seq_u = (seq or "").strip().upper()
+    hits: List[Dict[str, Any]] = []
+    for name, category, pattern in SEQUENCE_MOTIFS:
+        for m in re.finditer(pattern, seq_u):
+            s = m.start() + 1
+            e = m.end()
+            hits.append({
+                "name": name,
+                "category": category,
+                "pattern": pattern,
+                "start": s,
+                "end": e,
+                "residues": list(range(s, e + 1)),
+                "match": m.group(0),
+            })
+    hits.sort(key=lambda h: (h["start"], h["name"]))
+    return hits
+
+
+def _parse_a3m_sequences(msa_txt: str, query_len: int, max_sample: int = 256) -> Tuple[int, List[str]]:
+    """Count total FASTA/A3M entries and return up to `max_sample` cleaned aligned strings."""
+    if not msa_txt:
+        return 0, []
+    total = 0
+    aligned: List[str] = []
+    cur: List[str] = []
+    for ln in msa_txt.splitlines():
+        if ln.startswith(">"):
+            if cur and len(aligned) < max_sample:
+                s_clean = "".join(c for c in "".join(cur) if not c.islower())
+                if len(s_clean) == query_len:
+                    aligned.append(s_clean)
+            cur = []
+            total += 1
+        else:
+            if len(aligned) < max_sample:
+                cur.append(ln.strip())
+    if cur and len(aligned) < max_sample:
+        s_clean = "".join(c for c in "".join(cur) if not c.islower())
+        if len(s_clean) == query_len:
+            aligned.append(s_clean)
+    return total, aligned
+
+
+def _estimate_neff(aligned: Sequence[str], n_total: int, id_thresh: float = 0.80) -> float:
+    """Fast vectorized Meff/Neff approximation at 80% sequence identity."""
+    m = len(aligned)
+    if m == 0:
+        return float(max(0, n_total))
+    if m == 1:
+        return 1.0
+    L = len(aligned[0])
+    if L == 0:
+        return float(m)
+    arr = np.array([list(s.encode("ascii", "replace")) for s in aligned], dtype=np.uint8)
+    # Pairwise identity matrix over M <= 256 sequences
+    eq = arr[:, None, :] == arr[None, :, :]
+    non_gap = arr != ord("-")
+    valid_pair = non_gap[:, None, :] | non_gap[None, :, :]
+    denom = np.maximum(1, np.sum(valid_pair, axis=-1))
+    seq_id = np.sum(eq & valid_pair, axis=-1) / denom
+    nbr_cnt = np.maximum(1, np.sum(seq_id >= id_thresh, axis=-1))
+    neff_sample = float(np.sum(1.0 / nbr_cnt))
+    if n_total > m:
+        # Conservative sublinear extrapolation beyond sampled 256 sequences
+        neff_sample *= math.sqrt(float(n_total) / float(m))
+    return round(neff_sample, 2)
+
+
+def _top_conserved_spans(
+    chain_id: str,
+    cons: np.ndarray,
+    threshold: float = 0.65,
+    min_len: int = 4,
+    top_k: int = 5,
+) -> List[Dict[str, Any]]:
+    L = len(cons)
+    if L == 0:
+        return []
+    thr = threshold
+    if float(np.max(cons)) < thr:
+        thr = float(np.quantile(cons, 0.80))
+    spans: List[Dict[str, Any]] = []
+    in_s = False
+    s = 0
+    for i in range(L):
+        if float(cons[i]) >= thr and not in_s:
+            s = i
+            in_s = True
+        elif float(cons[i]) < thr and in_s:
+            if i - s >= min_len:
+                mc = float(np.mean(cons[s:i]))
+                spans.append({
+                    "start": s + 1,
+                    "end": i,
+                    "select": f"{chain_id}:{s + 1}-{i}",
+                    "mean_cons": round(mc, 3),
+                })
+            in_s = False
+    if in_s and L - s >= min_len:
+        mc = float(np.mean(cons[s:L]))
+        spans.append({
+            "start": s + 1,
+            "end": L,
+            "select": f"{chain_id}:{s + 1}-{L}",
+            "mean_cons": round(mc, 3),
+        })
+    spans.sort(key=lambda x: (-x["mean_cons"], -(x["end"] - x["start"])))
+    return spans[:top_k]
+
+
+def summarize_msa(job_path: Path, onto: Dict[str, Any]) -> Dict[str, Any]:
+    """Summarize per-chain MSA depth, Neff, orphan status, and conserved spans."""
+    data = json.loads(Path(job_path).read_text())
+    cons_map = compute_msa_conservation(Path(job_path), onto)
+    chains_out: Dict[str, Any] = {}
+    prot_n_seqs: List[int] = []
+    prot_cons: List[float] = []
+    any_orphan = False
+    chain_idx = 0
+
+    for entry in data.get("sequences", []):
+        if "protein" in entry:
+            p = entry["protein"]
+            ids = p["id"] if isinstance(p["id"], list) else [p["id"]]
+            seq = p.get("sequence", "")
+            L = len(seq)
+            msa_txt = p.get("unpairedMsa", "") or ""
+            n_seqs, aligned = _parse_a3m_sequences(msa_txt, L, max_sample=256)
+            neff = _estimate_neff(aligned, n_seqs)
+            is_orphan = bool(n_seqs <= 5)
+            for _ in ids:
+                sid = seq_asym_id(chain_idx)
+                cons = cons_map.get(sid, np.full(L, 0.5, dtype=np.float32))
+                mean_c = float(np.mean(cons)) if len(cons) > 0 else 0.5
+                chains_out[sid] = {
+                    "kind": "protein",
+                    "length": L,
+                    "n_seqs": int(n_seqs),
+                    "neff_approx": float(neff),
+                    "is_orphan_msa": is_orphan,
+                    "mean_conservation": round(mean_c, 4),
+                    "top_conserved_spans": _top_conserved_spans(sid, cons),
+                }
+                prot_n_seqs.append(int(n_seqs))
+                prot_cons.append(mean_c)
+                if is_orphan:
+                    any_orphan = True
+                chain_idx += 1
+        elif "rna" in entry or "dna" in entry:
+            kind = "rna" if "rna" in entry else "dna"
+            p = entry[kind]
+            ids = p["id"] if isinstance(p["id"], list) else [p["id"]]
+            L = len(p.get("sequence", ""))
+            for _ in ids:
+                sid = seq_asym_id(chain_idx)
+                chains_out[sid] = {
+                    "kind": kind,
+                    "length": L,
+                    "n_seqs": 0,
+                    "neff_approx": 0.0,
+                    "is_orphan_msa": False,
+                    "mean_conservation": 0.5,
+                    "top_conserved_spans": [],
+                }
+                chain_idx += 1
+        elif "ligand" in entry:
+            ids = entry["ligand"]["id"]
+            ids = ids if isinstance(ids, list) else [ids]
+            chain_idx += len(ids)
+
+    return {
+        "chains": chains_out,
+        "any_orphan_msa": any_orphan,
+        "min_protein_n_seqs": min(prot_n_seqs) if prot_n_seqs else 0,
+        "mean_protein_conservation": round(float(np.mean(prot_cons)), 4) if prot_cons else 0.5,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2. 3D T0 Role-Assembled SASA, Concave Pockets, PCA Patches & Biophysics Audit
+# ---------------------------------------------------------------------------
+def _fibonacci_sphere(n_points: int = 64) -> np.ndarray:
+    i = np.arange(n_points, dtype=np.float64)
+    golden = math.pi * (3.0 - math.sqrt(5.0))
+    y = 1.0 - 2.0 * (i + 0.5) / n_points
+    r = np.sqrt(np.maximum(0.0, 1.0 - y * y))
+    theta = golden * i
+    return np.stack([np.cos(theta) * r, y, np.sin(theta) * r], axis=-1)
+
+
+def compute_role_assembled_sasa(
+    atoms: Sequence[Dict[str, Any]],
+    tok_chains: Sequence[str],
+    tok_res: Sequence[int],
+    tok_comps: Optional[Sequence[str]],
+    onto: Dict[str, Any],
+    probe_radius: float = 1.4,
+    n_sphere: int = 64,
+) -> np.ndarray:
+    """Role-assembled Shrake-Rupley relative SASA in [0, 1].
+
+    Computes all `partner_chains` polymer heavy atoms TOGETHER as one receptor
+    assembly and all `focal_chains` polymer heavy atoms TOGETHER as one binder
+    assembly (isolated from each other). Obligate multi-subunit receptor cores
+    thus receive low `rel_sasa (<0.15)` while exposed quaternary subunit seams
+    (`>=0.20`) and ligand-bound pockets remain exposed.
+    """
+    n_tok = len(tok_chains)
+    rel_sasa = np.ones(n_tok, dtype=np.float32)
+    if not atoms or n_tok == 0:
+        return rel_sasa
+
+    xyz, _, atom_tok = map_atoms_to_tokens(atoms, tok_chains, tok_res)
+    sphere = _fibonacci_sphere(n_sphere)
+
+    poly_set = {p["id"] for p in onto.get("polymers", [])}
+    partner_set = set(onto.get("partner_chains", [])) & poly_set
+    focal_set = set(onto.get("focal_chains", [])) & poly_set
+    other_set = poly_set - partner_set - focal_set
+
+    assemblies: List[Set[str]] = []
+    if partner_set:
+        assemblies.append(partner_set)
+    if focal_set:
+        assemblies.append(focal_set)
+    for c in sorted(other_set):
+        assemblies.append({c})
+
+    tok_asa = np.zeros(n_tok, dtype=np.float64)
+    tok_seen = np.zeros(n_tok, dtype=bool)
+
+    for grp in assemblies:
+        idxs = [
+            k for k, a in enumerate(atoms)
+            if a["chain"] in grp and a.get("group", "ATOM") == "ATOM"
+        ]
+        if not idxs:
+            continue
+        arr = np.asarray(idxs, dtype=np.int32)
+        c_xyz = xyz[arr].astype(np.float64)
+        c_rad = np.array(
+            [VDW_RADII.get(atoms[k].get("elem", "C").upper(), 1.70) + probe_radius for k in idxs],
+            dtype=np.float64,
+        )
+        max_r = float(c_rad.max())
+        cut2 = (2.0 * max_r) ** 2
+        for a_i in range(len(idxs)):
+            pos_i = c_xyz[a_i]
+            r_i = c_rad[a_i]
+            diff = c_xyz - pos_i
+            d2 = np.sum(diff * diff, axis=-1)
+            nbrs = np.where((d2 > 1e-6) & (d2 <= cut2))[0]
+            if nbrs.size == 0:
+                exposed_frac = 1.0
+            else:
+                r_sum = r_i + c_rad[nbrs]
+                nbrs = nbrs[d2[nbrs] < r_sum * r_sum]
+                if nbrs.size == 0:
+                    exposed_frac = 1.0
+                else:
+                    pts = pos_i[None, :] + r_i * sphere
+                    n_xyz = c_xyz[nbrs]
+                    n_r2 = (c_rad[nbrs] ** 2)[None, :]
+                    pd2 = np.sum((pts[:, None, :] - n_xyz[None, :, :]) ** 2, axis=-1)
+                    occluded = np.any(pd2 < n_r2, axis=-1)
+                    exposed_frac = float(np.mean(~occluded))
+            asa = exposed_frac * 4.0 * math.pi * (r_i * r_i)
+            ti = int(atom_tok[idxs[a_i]])
+            if 0 <= ti < n_tok:
+                tok_asa[ti] += asa
+                tok_seen[ti] = True
+
+    for ti in range(n_tok):
+        if not tok_seen[ti]:
+            continue
+        comp = tok_comps[ti].upper() if tok_comps and ti < len(tok_comps) else "ALA"
+        max_asa = MAX_ASA_TIEN.get(comp, 180.0)
+        rel_sasa[ti] = float(np.clip(tok_asa[ti] / max_asa, 0.0, 1.0))
+    return rel_sasa
+
+
+def detect_concave_pockets(
+    t0_rep_xyz: np.ndarray,
+    rel_sasa: np.ndarray,
+    tok_plddt: np.ndarray,
+    tok_chains: Sequence[str],
+    tok_res: Sequence[int],
+    partner_tokens: Sequence[int],
+    msa_cons: Optional[Any] = None,
+    cofactor_xyz: Optional[np.ndarray] = None,
+    top_k: int = 3,
+) -> List[Dict[str, Any]]:
+    """Detect exposed/cleft partner pockets ranked by concavity x conservation + cofactor."""
+    rep = np.asarray(t0_rep_xyz, dtype=np.float64)
+    sasa = np.asarray(rel_sasa, dtype=np.float64)
+    plddt = np.asarray(tok_plddt, dtype=np.float64)
+
+    valid_partner = [
+        int(t) for t in partner_tokens
+        if 0 <= int(t) < len(rep) and np.isfinite(rep[int(t), 0])
+    ]
+    if not valid_partner:
+        return []
+
+    cands = [
+        t for t in valid_partner
+        if sasa[t] >= 0.15 and plddt[t] >= 55.0
+    ]
+    if not cands:
+        cands = [t for t in valid_partner if sasa[t] >= 0.15]
+    if not cands:
+        cands = list(valid_partner)
+
+    all_xyz = rep[valid_partner]
+    cand_xyz = rep[cands]
+
+    # 10 A heavy-neighbor density (clefts/pockets have high neighbor count while remaining exposed)
+    d2_all = np.sum((cand_xyz[:, None, :] - all_xyz[None, :, :]) ** 2, axis=-1)
+    nbr_cnt = np.sum((d2_all > 1.0) & (d2_all <= 100.0), axis=1).astype(np.float64)
+    max_nbr = max(1.0, float(np.max(nbr_cnt)))
+    concavity = np.clip(nbr_cnt / max_nbr, 0.05, 1.0)
+
+    # Conservation lookup (supports Dict[chain, np.ndarray] or token-aligned 1D array)
+    cons_vals = np.full(len(cands), 0.5, dtype=np.float64)
+    if isinstance(msa_cons, dict):
+        for i, t in enumerate(cands):
+            arr = msa_cons.get(tok_chains[t])
+            r_idx = int(tok_res[t]) - 1
+            if arr is not None and 0 <= r_idx < len(arr):
+                cons_vals[i] = float(arr[r_idx])
+    elif msa_cons is not None:
+        cons_arr = np.asarray(msa_cons, dtype=np.float64)
+        for i, t in enumerate(cands):
+            if 0 <= t < len(cons_arr):
+                cons_vals[i] = float(cons_arr[t])
+
+    # Cofactor proximity bonus (<= 8 A)
+    near_cof = np.zeros(len(cands), dtype=bool)
+    if cofactor_xyz is not None and len(cofactor_xyz) > 0:
+        cof = np.asarray(cofactor_xyz, dtype=np.float64)
+        if cof.ndim == 2 and cof.shape[1] == 3 and len(cof) > 0:
+            d2_cof = np.sum((cand_xyz[:, None, :] - cof[None, :, :]) ** 2, axis=-1)
+            near_cof = np.min(d2_cof, axis=1) <= 64.0
+
+    scores = concavity * (0.35 + 0.65 * cons_vals) + np.where(near_cof, 0.35, 0.0)
+    order = np.argsort(-scores)
+
+    used: Set[int] = set()
+    pockets: List[Dict[str, Any]] = []
+    cluster_r2 = 8.5 * 8.5
+    cand_to_idx = {t: i for i, t in enumerate(cands)}
+
+    for oi in order:
+        seed_t = cands[int(oi)]
+        if seed_t in used:
+            continue
+        d2_seed = np.sum((cand_xyz - rep[seed_t][None, :]) ** 2, axis=-1)
+        members = [cands[j] for j in np.where(d2_seed <= cluster_r2)[0] if cands[j] not in used]
+        if not members:
+            continue
+        for m in members:
+            used.add(m)
+        m_idxs = [cand_to_idx[m] for m in members]
+        sel = compress_residue_list([(tok_chains[m], int(tok_res[m])) for m in members], gap_merge=2)
+        pockets.append({
+            "id": f"pocket_{len(pockets) + 1}",
+            "select": sel,
+            "tokens": sorted(members),
+            "concavity": round(float(np.mean(concavity[m_idxs])), 3),
+            "cons": round(float(np.mean(cons_vals[m_idxs])), 3),
+            "sasa": round(float(np.mean(sasa[members])), 3),
+            "near_cofactor": bool(np.any(near_cof[m_idxs])),
+            "score": round(float(scores[int(oi)]), 4),
+        })
+        if len(pockets) >= top_k:
+            break
+    return pockets
+
+
+def detect_pca_surface_patches(
+    atoms: Sequence[Dict[str, Any]],
+    chain: str,
+    rel_sasa: Optional[np.ndarray] = None,
+    tok_chains: Optional[Sequence[str]] = None,
+    tok_res: Optional[Sequence[int]] = None,
+) -> Dict[str, List[int]]:
+    """Compute monomer PCA cardinal hemispheres and 8 octants over folded surface residues.
+
+    Returns 1-indexed residue lists for `pc0_pos/neg`, `pc1_pos/neg`, `pc2_pos/neg`,
+    and `oct_ppp`..`oct_mmm` (for symmetric C2 / antiparallel homomer scanning).
+    """
+    keys = [
+        "pc0_pos", "pc0_neg", "pc1_pos", "pc1_neg", "pc2_pos", "pc2_neg",
+        "oct_ppp", "oct_ppm", "oct_pmp", "oct_pmm",
+        "oct_mpp", "oct_mpm", "oct_mmp", "oct_mmm",
+    ]
+    out: Dict[str, List[int]] = {k: [] for k in keys}
+
+    # Optional SASA lookup by (chain, res)
+    sasa_map: Dict[int, float] = {}
+    if rel_sasa is not None and tok_chains is not None and tok_res is not None:
+        for t, (c, r) in enumerate(zip(tok_chains, tok_res)):
+            if c == chain and t < len(rel_sasa):
+                sasa_map[int(r)] = float(rel_sasa[t])
+
+    prio = {"CB": 4, "C4'": 3, "C2": 2, "CA": 1}
+    res_best_p: Dict[int, int] = {}
+    res_xyz: Dict[int, Tuple[float, float, float]] = {}
+    res_b_sum: Dict[int, float] = {}
+    res_b_cnt: Dict[int, int] = {}
+
+    for a in atoms:
+        if a.get("chain") != chain:
+            continue
+        r = int(a.get("seq", 0))
+        if r <= 0:
+            continue
+        p = prio.get(a.get("name", ""), 0)
+        if r not in res_best_p or p > res_best_p[r]:
+            res_best_p[r] = p
+            res_xyz[r] = a["xyz"]
+        res_b_sum[r] = res_b_sum.get(r, 0.0) + float(a.get("b", 0.0))
+        res_b_cnt[r] = res_b_cnt.get(r, 0) + 1
+
+    if not res_xyz:
+        return out
+
+    res_plddt = {r: res_b_sum[r] / max(1, res_b_cnt[r]) for r in res_xyz}
+    folded = [r for r in sorted(res_xyz) if res_plddt[r] >= 55.0]
+    if not folded:
+        folded = sorted(res_xyz)
+
+    if sasa_map:
+        surf = [r for r in folded if sasa_map.get(r, 1.0) >= 0.20]
+        selected = surf if len(surf) >= 4 else folded
+    else:
+        selected = folded
+
+    pts = np.array([res_xyz[r] for r in selected], dtype=np.float64)
+    center = pts.mean(axis=0)
+    pts0 = pts - center
+
+    if len(selected) >= 3:
+        _, _, vt = np.linalg.svd(pts0, full_matrices=False)
+        axes = np.eye(3, dtype=np.float64)
+        axes[: vt.shape[0]] = vt
+        # Deterministic eigenvector sign convention
+        for k in range(3):
+            idx_max = int(np.argmax(np.abs(axes[k])))
+            if axes[k, idx_max] < 0.0:
+                axes[k] = -axes[k]
+    else:
+        axes = np.eye(3, dtype=np.float64)
+
+    proj = pts0 @ axes.T  # [M, 3]
+    for i, r in enumerate(selected):
+        x0, x1, x2 = float(proj[i, 0]), float(proj[i, 1]), float(proj[i, 2])
+        out["pc0_pos" if x0 >= 0.0 else "pc0_neg"].append(r)
+        out["pc1_pos" if x1 >= 0.0 else "pc1_neg"].append(r)
+        out["pc2_pos" if x2 >= 0.0 else "pc2_neg"].append(r)
+        oct_key = (
+            "oct_"
+            + ("p" if x0 >= 0.0 else "m")
+            + ("p" if x1 >= 0.0 else "m")
+            + ("p" if x2 >= 0.0 else "m")
+        )
+        out[oct_key].append(r)
+    return out
+
+
+def audit_t0_biophysics(
+    t0_cif: Path,
+    onto: Dict[str, Any],
+    tok_chains: Sequence[str],
+    tok_res: Sequence[int],
+    chain_comp: Dict[str, int],
+    chain_features: Dict[str, Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Audit T0 5 A cross-interface contacts against framework, TM core, and precursors."""
+    pairs = extract_exact2d_pairs(Path(t0_cif), tok_chains, tok_res, chain_comp, cutoff=5.0)
+    if not pairs:
+        return {
+            "has_conflict": False,
+            "conflicts": [],
+            "n_contact_pairs": 0,
+            "framework_contact_frac": 0.0,
+            "tm_contact_frac": 0.0,
+            "precursor_contact_frac": 0.0,
+        }
+
+    ch_res_to_tok = {(c, int(r)): idx for idx, (c, r) in enumerate(zip(tok_chains, tok_res))}
+    fw_toks: Set[int] = set()
+    tm_toks: Set[int] = set()
+    prec_toks: Set[int] = set()
+
+    for cid, feat in (chain_features or {}).items():
+        if not isinstance(feat, dict):
+            continue
+        ig = feat.get("ig") if isinstance(feat.get("ig"), dict) else feat
+        if ig.get("is_ig_v", False) or "framework" in feat:
+            if ig.get("is_ig_v", True):
+                for r in ig.get("framework", []) or []:
+                    if (cid, int(r)) in ch_res_to_tok:
+                        fw_toks.add(ch_res_to_tok[(cid, int(r))])
+
+        tm = feat.get("tm") if isinstance(feat.get("tm"), dict) else feat
+        for r in tm.get("tm_core", []) or []:
+            if (cid, int(r)) in ch_res_to_tok:
+                tm_toks.add(ch_res_to_tok[(cid, int(r))])
+
+        sig_list = list(feat.get("signal_peptide", []) or [])
+        if isinstance(feat.get("tm"), dict):
+            sig_list.extend(feat["tm"].get("signal_peptide", []) or [])
+        pro_list = list(feat.get("propeptide", []) or [])
+        for r in sig_list + pro_list:
+            if (cid, int(r)) in ch_res_to_tok:
+                prec_toks.add(ch_res_to_tok[(cid, int(r))])
+
+    n_pairs = len(pairs)
+    n_fw = sum(1 for i, j in pairs if i in fw_toks or j in fw_toks)
+    n_tm = sum(1 for i, j in pairs if i in tm_toks or j in tm_toks)
+    n_prec = sum(1 for i, j in pairs if i in prec_toks or j in prec_toks)
+
+    fw_frac = n_fw / float(n_pairs)
+    tm_frac = n_tm / float(n_pairs)
+    prec_frac = n_prec / float(n_pairs)
+
+    conflicts: List[str] = []
+    if fw_frac > 0.25:
+        conflicts.append(
+            f"FRAMEWORK_CONTACT: {fw_frac:.1%} of T0 interface contacts touch Ig framework (>25%)"
+        )
+    if tm_frac > 0.15:
+        conflicts.append(
+            f"TM_CORE_CONTACT: {tm_frac:.1%} of T0 interface contacts touch transmembrane core (>15%)"
+        )
+    if prec_frac > 0.10:
+        conflicts.append(
+            f"PRECURSOR_CONTACT: {prec_frac:.1%} of T0 interface contacts touch signal/propeptide (>10%)"
+        )
+
+    return {
+        "has_conflict": bool(conflicts),
+        "conflicts": conflicts,
+        "n_contact_pairs": n_pairs,
+        "framework_contact_frac": round(fw_frac, 4),
+        "tm_contact_frac": round(tm_frac, 4),
+        "precursor_contact_frac": round(prec_frac, 4),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3. Two-Regime Dispersion Detector (`classify_regime`)
+# ---------------------------------------------------------------------------
+def _rec_iptm_f(rec: Dict[str, Any]) -> float:
+    for k in ("iptm_focal", "iptm_f", "global_iptm", "iptm"):
+        if rec.get(k) is not None:
+            return float(rec[k])
+    return 0.0
+
+
+def _rec_pae_f(rec: Dict[str, Any]) -> float:
+    for k in ("pae_min_focal", "pae_f", "pae_min", "pae"):
+        if rec.get(k) is not None:
+            return float(rec[k])
+    return 31.75
+
+
+def _rec_clash_free(rec: Dict[str, Any]) -> bool:
+    return (
+        float(rec.get("has_clash", 0.0) or 0.0) <= 0.5
+        and float(rec.get("n_clash_eff", 0.0) or 0.0) == 0.0
+        and not bool(rec.get("poly_clash", False))
+    )
+
+
+def classify_regime(
+    onto: Dict[str, Any],
+    t0_records: Sequence[Dict[str, Any]],
+    msa_info: Optional[Dict[str, Any]],
+    bio_violations: Optional[Dict[str, Any]] = None,
+    is_conf: bool = False,
+) -> Dict[str, Any]:
+    """Classify T0 ensemble into SOLVED, LOW_MSA_ORPHAN, REGIME_I_STOCHASTIC, or REGIME_II_ATTRACTION_TRAP."""
+    recs = list(t0_records or [])
+    n = len(recs)
+    has_conflict = bool((bio_violations or {}).get("has_conflict", False))
+    any_orphan = bool((msa_info or {}).get("any_orphan_msa", False))
+
+    if n == 0:
+        return {
+            "regime": "LOW_MSA_ORPHAN" if any_orphan else "REGIME_II_ATTRACTION_TRAP",
+            "recommended_tool": "scan_basins",
+            "recommended_params": (
+                {"surface_scan": "pca_octants", "cross_model": True} if any_orphan else {}
+            ),
+            "r_macro": 2.5,
+            "focal_rg": 10.0,
+            "n_macro_basins": 0,
+            "dispersion_rmsd": 0.0,
+            "top_basin_occupancy": 0.0,
+            "best_iptm_f": 0.0,
+            "best_pae_f": 31.75,
+            "best_clash_free": False,
+            "has_conflict": has_conflict,
+            "any_orphan_msa": any_orphan,
+            "rationale": "No T0 records available.",
+        }
+
+    rgs = [compute_focal_rg(r) for r in recs]
+    focal_rg = float(np.median(rgs))
+    r_macro = float(np.clip(0.25 * focal_rg, 1.5, 4.0))
+
+    dist_mat = np.zeros((n, n), dtype=np.float64)
+    upper_dists: List[float] = []
+    for i in range(n):
+        for j in range(i + 1, n):
+            d = focal_rmsd_between(recs[i], recs[j], is_conf=is_conf)
+            dist_mat[i, j] = dist_mat[j, i] = d
+            upper_dists.append(d)
+
+    clusters = average_linkage_clusters(dist_mat, threshold=r_macro)
+    n_macro_basins = len(clusters)
+    dispersion_rmsd = float(np.median(upper_dists)) if upper_dists else 0.0
+    top_basin_occupancy = max(len(c) for c in clusters) / float(n)
+
+    clash_free_recs = [r for r in recs if _rec_clash_free(r)]
+    best_pool = clash_free_recs if clash_free_recs else recs
+    best_rec = max(best_pool, key=lambda r: (_rec_iptm_f(r), -_rec_pae_f(r)))
+    best_iptm_f = _rec_iptm_f(best_rec)
+    best_pae_f = _rec_pae_f(best_rec)
+    best_clash_free = _rec_clash_free(best_rec)
+
+    recommended_params: Dict[str, Any] = {}
+    if (
+        best_iptm_f >= 0.80
+        and best_pae_f <= 3.0
+        and best_clash_free
+        and not has_conflict
+        and top_basin_occupancy >= 0.65
+    ):
+        regime = "SOLVED"
+        recommended_tool = "adjudicate"
+        rationale = (
+            f"High-confidence consensus T0 (ipTM_f={best_iptm_f:.3f}, pAE_f={best_pae_f:.2f} A, "
+            f"top_occ={top_basin_occupancy:.2f}, clash-free, zero bio conflicts)."
+        )
+    elif any_orphan and best_iptm_f < 0.45:
+        regime = "LOW_MSA_ORPHAN"
+        recommended_tool = "scan_basins"
+        recommended_params = {"surface_scan": "pca_octants", "cross_model": True}
+        rationale = (
+            f"Orphan MSA (<=5 seqs) with weak T0 interface (ipTM_f={best_iptm_f:.3f} < 0.45); "
+            f"use PCA octant surface scan + cross-model evaluation."
+        )
+    elif has_conflict or (
+        n_macro_basins == 1 and (best_iptm_f < 0.75 or top_basin_occupancy >= 0.80)
+    ):
+        regime = "REGIME_II_ATTRACTION_TRAP"
+        recommended_tool = "steer_hypotheses" if has_conflict else "scan_basins"
+        rationale = (
+            f"Collapsed or biophysically conflicted T0 basin (basins={n_macro_basins}, "
+            f"occ={top_basin_occupancy:.2f}, ipTM_f={best_iptm_f:.3f}, conflict={has_conflict})."
+        )
+    elif n_macro_basins >= 2 and dispersion_rmsd >= r_macro and not has_conflict:
+        regime = "REGIME_I_STOCHASTIC"
+        recommended_tool = "expand_t0"
+        rationale = (
+            f"Stochastic multi-basin T0 dispersion ({n_macro_basins} basins, "
+            f"median RMSD={dispersion_rmsd:.2f} A >= r_macro={r_macro:.2f} A) with no bio conflicts."
+        )
+    else:
+        regime = "REGIME_II_ATTRACTION_TRAP"
+        recommended_tool = "scan_basins"
+        rationale = (
+            f"Compact T0 dispersion (median RMSD={dispersion_rmsd:.2f} A < r_macro={r_macro:.2f} A, "
+            f"ipTM_f={best_iptm_f:.3f}); probe alternative surface basins."
+        )
+
+    return {
+        "regime": regime,
+        "recommended_tool": recommended_tool,
+        "recommended_params": recommended_params,
+        "r_macro": round(r_macro, 3),
+        "focal_rg": round(focal_rg, 3),
+        "n_macro_basins": int(n_macro_basins),
+        "dispersion_rmsd": round(dispersion_rmsd, 3),
+        "top_basin_occupancy": round(top_basin_occupancy, 4),
+        "best_iptm_f": round(best_iptm_f, 4),
+        "best_pae_f": round(best_pae_f, 3),
+        "best_clash_free": bool(best_clash_free),
+        "has_conflict": has_conflict,
+        "any_orphan_msa": any_orphan,
+        "rationale": rationale,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4. Category Classification, Spec Suggestions & Optional Online Lookup
+# ---------------------------------------------------------------------------
+def _classify_category(
+    onto: Dict[str, Any],
+    chain_features: Dict[str, Dict[str, Any]],
+) -> str:
+    polymers = onto.get("polymers", [])
+    steered_ligs = onto.get("steered_ligs", [])
+    if len(polymers) == 1 and not steered_ligs:
+        return "conformation"
+    if len(steered_ligs) >= 1:
+        return "small_molecule_ligand"
+    if onto.get("ab_chains") and onto.get("ag_chains"):
+        return "antibody_antigen"
+    if onto.get("has_nucleic"):
+        return "protein_nucleic_acid"
+    if any(
+        isinstance(f.get("tm"), dict) and f["tm"].get("is_membrane")
+        for f in chain_features.values()
+    ):
+        return "membrane_complex"
+    prots = [p for p in polymers if p.get("kind") == "protein"]
+    if len(prots) >= 2 and len({p.get("seq", "") for p in prots}) == 1:
+        return "homomer"
+    return "heteromer"
+
+
+def _default_http_get(url: str, timeout: float = 8.0) -> str:
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "autosteer-bio-tools/2.0", "Accept": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def _fetch_online_sequence_annotations(
+    onto: Dict[str, Any],
+    blind_eval: bool = False,
+    exclude_ids: Sequence[str] = (),
+    cutoff_date: Optional[str] = None,
+    http_get: Optional[Callable[[str], str]] = None,
+) -> Dict[str, Any]:
+    """Optional lightweight UniProt/RCSB lookup with 8s timeout and offline fallback."""
+    getter = http_get or _default_http_get
+    excl_upper = {str(x).strip().upper() for x in (exclude_ids or ()) if str(x).strip()}
+    out: Dict[str, Any] = {"enabled": True, "blind_eval": bool(blind_eval), "chains": {}, "warnings": []}
+
+    seen_seqs: Dict[str, Any] = {}
+    for p in onto.get("polymers", []):
+        if p.get("kind") != "protein" or len(p.get("seq", "")) < 20:
+            continue
+        cid = p["id"]
+        seq = p["seq"]
+        if seq in seen_seqs:
+            out["chains"][cid] = seen_seqs[seq]
+            continue
+        # Query UniProtKB by exact sequence peptide fragment (first 30 aa after Met)
+        frag = seq[1:31] if seq.startswith("M") and len(seq) > 35 else seq[:30]
+        q = urllib.parse.quote(f"sequence:{frag}")
+        url = f"https://rest.uniprot.org/uniprotkb/search?query={q}&format=json&size=2"
+        hits: List[Dict[str, Any]] = []
+        try:
+            raw = getter(url)
+            payload = json.loads(raw)
+            for item in payload.get("results", []) or []:
+                acc = str(item.get("primaryAccession", ""))
+                if blind_eval and acc.upper() in excl_upper:
+                    continue
+                pname = (
+                    item.get("proteinDescription", {})
+                    .get("recommendedName", {})
+                    .get("fullName", {})
+                    .get("value", "")
+                )
+                feats = []
+                for ft in item.get("features", []) or []:
+                    ft_type = str(ft.get("type", ""))
+                    if ft_type in {
+                        "Active site", "Binding site", "Transmembrane",
+                        "Topological domain", "Signal", "Propeptide", "Mutagenesis",
+                    }:
+                        loc = ft.get("location", {})
+                        s = loc.get("start", {}).get("value")
+                        e = loc.get("end", {}).get("value")
+                        desc = str(ft.get("description", ""))
+                        if blind_eval and any(eid in desc.upper() for eid in excl_upper):
+                            continue
+                        feats.append({"type": ft_type, "start": s, "end": e, "description": desc})
+                pdb_ids = []
+                if not blind_eval:
+                    for xref in item.get("uniProtKBCrossReferences", []) or []:
+                        if xref.get("database") == "PDB":
+                            pdb_ids.append(str(xref.get("id", "")))
+                hits.append({
+                    "accession": acc,
+                    "protein_name": pname,
+                    "features": feats[:15],
+                    "pdb_xrefs": pdb_ids[:10],
+                })
+        except Exception as exc:
+            out["warnings"].append(f"Online UniProt lookup failed for chain {cid}: {exc}")
+        seen_seqs[seq] = hits
+        out["chains"][cid] = hits
+    return out
+
+
+def _build_suggestions(
+    category: str,
+    onto: Dict[str, Any],
+    chain_features: Dict[str, Dict[str, Any]],
+    pockets: Sequence[Dict[str, Any]],
+    pca_patches: Dict[str, Dict[str, List[int]]],
+    msa_info: Dict[str, Any],
+    has_t0: bool,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Synthesize general SteerSpec-ready permanent exclusions and hypothesis branches."""
+    exclusions: List[Dict[str, Any]] = []
+    hypotheses: List[Dict[str, Any]] = []
+
+    focal_chains = list(onto.get("focal_chains", []))
+    partner_chains = list(onto.get("partner_chains", []))
+    ab_chains = list(onto.get("ab_chains", []))
+
+    # 1. Permanent biophysical exclusions
+    if ab_chains:
+        exclusions.append({
+            "select": f"framework({', '.join(ab_chains)})",
+            "weight": -10.0,
+            "sustained": True,
+            "reason": "Exclude Ig V-domain framework from antigen contacts",
+        })
+
+    for cid, feat in chain_features.items():
+        tm = feat.get("tm") or {}
+        if tm.get("tm_core"):
+            sel = compress_residue_list([(cid, r) for r in tm["tm_core"]], gap_merge=1)
+            exclusions.append({
+                "select": sel,
+                "weight": -10.0,
+                "sustained": True,
+                "reason": f"Exclude trimmed transmembrane core of chain {cid} (rims left open)",
+            })
+        sig = feat.get("signal_peptide") or []
+        if sig:
+            exclusions.append({
+                "select": f"{cid}:{sig[0]}-{sig[-1]}",
+                "weight": -10.0,
+                "sustained": True,
+                "reason": f"Exclude N-terminal signal peptide of chain {cid}",
+            })
+        pro = feat.get("propeptide") or []
+        if pro:
+            exclusions.append({
+                "select": f"{cid}:{pro[0]}-{pro[-1]}",
+                "weight": -10.0,
+                "sustained": True,
+                "reason": f"Exclude zymogen pro-peptide of chain {cid}",
+            })
+        if has_t0 and feat.get("has_low_plddt_tails"):
+            exclusions.append({
+                "select": f"low_plddt_tails({cid}, lt=55)",
+                "weight": -8.0,
+                "sustained": True,
+                "reason": f"Exclude disordered low-pLDDT termini of chain {cid}",
+            })
+
+    # 2. Category-driven concrete SteerSpec hypothesis branches
+    focal_sel = (
+        f"cdr({', '.join(ab_chains)})"
+        if (category == "antibody_antigen" and ab_chains)
+        else "focal"
+    )
+
+    if category == "membrane_complex":
+        for cid in partner_chains or [p["id"] for p in onto.get("polymers", [])]:
+            named = (chain_features.get(cid, {}).get("tm") or {}).get("named_loops") or {}
+            for lname, rlist in named.items():
+                if len(rlist) < 4:
+                    continue
+                sel = compress_residue_list([(cid, r) for r in rlist], gap_merge=1)
+                hypotheses.append({
+                    "id": f"hyp_{cid}_{lname.lower()}",
+                    "attract": [{"between": [focal_sel, sel], "weight": 2.5}],
+                    "rationale": f"Test docking against soluble loop {lname} ({len(rlist)} aa) on chain {cid}",
+                })
+                if len(hypotheses) >= 6:
+                    break
+    elif category == "small_molecule_ligand":
+        for p in pockets[:3]:
+            hypotheses.append({
+                "id": f"hyp_{p['id']}",
+                "attract": [{"between": ["focal", p["select"]], "weight": 2.5}],
+                "rationale": f"Concave cleft {p['id']} (score={p['score']}, cons={p['cons']}, cof={p['near_cofactor']})",
+            })
+        for cid, feat in chain_features.items():
+            for m in feat.get("motifs", []):
+                if m["category"] in ("catalytic_metal", "catalytic_protease", "nucleotide_binding"):
+                    hypotheses.append({
+                        "id": f"hyp_motif_{cid}_{m['name']}",
+                        "attract": [{"between": ["focal", f"{cid}:{m['start']}-{m['end']}"], "weight": 2.2}],
+                        "rationale": f"Catalytic/cofactor motif {m['name']} ({m['match']}) on chain {cid}",
+                    })
+                    if len(hypotheses) >= 6:
+                        break
+    elif category == "protein_nucleic_acid":
+        for cid, feat in chain_features.items():
+            for m in feat.get("motifs", []):
+                if m["category"] in ("rna_binding", "nucleic_acid_zinc_finger", "helicase_atpase"):
+                    hypotheses.append({
+                        "id": f"hyp_na_{cid}_{m['name']}",
+                        "attract": [{"between": ["focal", f"{cid}:{m['start']}-{m['end']}"], "weight": 2.5}],
+                        "rationale": f"Nucleic-acid binding motif {m['name']} ({m['match']}) on chain {cid}",
+                    })
+        for p in pockets[:2]:
+            hypotheses.append({
+                "id": f"hyp_{p['id']}",
+                "attract": [{"between": ["focal", p["select"]], "weight": 2.2}],
+                "rationale": f"Conserved surface cleft {p['id']} (cons={p['cons']})",
+            })
+    elif category == "conformation":
+        hypotheses.append({
+            "id": "hyp_hinge_open",
+            "conformation": {"mode": "fiedler_hinge", "exclude_closed_latch": True},
+            "rationale": "Single-chain conformation switch via Fiedler domain hinge separation",
+        })
+    else:
+        for p in pockets[:3]:
+            hypotheses.append({
+                "id": f"hyp_{p['id']}",
+                "attract": [{"between": [focal_sel, p["select"]], "weight": 2.5}],
+                "rationale": f"Exposed conserved patch {p['id']} (score={p['score']}, sasa={p['sasa']})",
+            })
+        if (category == "homomer" or msa_info.get("any_orphan_msa")) and pca_patches:
+            first_ch = next(iter(pca_patches))
+            for hem in ("pc0_pos", "pc0_neg", "pc1_pos", "pc1_neg"):
+                rlist = pca_patches[first_ch].get(hem, [])
+                if len(rlist) >= 4:
+                    sel = compress_residue_list([(first_ch, r) for r in rlist], gap_merge=2)
+                    hypotheses.append({
+                        "id": f"hyp_pca_{first_ch}_{hem}",
+                        "attract": [{"between": [focal_sel, sel], "weight": 2.0}],
+                        "rationale": f"PCA surface hemisphere {hem} on chain {first_ch} for symmetric/orphan scan",
+                    })
+
+    return exclusions, hypotheses
+
+
+def probe_biology(
+    job_path: Path,
+    t0_cif: Optional[Path] = None,
+    t0_records: Optional[Sequence[Dict[str, Any]]] = None,
+    online: bool = False,
+    blind_eval: bool = False,
+    exclude_ids: Sequence[str] = (),
+    cutoff_date: Optional[str] = None,
+    http_get: Optional[Callable[[str], str]] = None,
+) -> Dict[str, Any]:
+    """Build a complete deterministic biological & structural dossier for a job."""
+    job_p = Path(job_path)
+    onto = parse_job_ontology(job_p)
+    msa_info = summarize_msa(job_p, onto)
+    msa_cons = compute_msa_conservation(job_p, onto)
+
+    # Optional 3D T0 parsing before pro-peptide pLDDT lookup
+    t0_atoms: List[Dict[str, Any]] = []
+    tok_chains: List[str] = []
+    tok_res: List[int] = []
+    tok_comps: List[str] = []
+    rel_sasa: Optional[np.ndarray] = None
+    tok_plddt: Optional[np.ndarray] = None
+    t0_rep_xyz: Optional[np.ndarray] = None
+    chain_comp: Dict[str, int] = {}
+    has_t0 = t0_cif is not None and Path(t0_cif).exists()
+
+    if has_t0:
+        cif_p = Path(t0_cif)  # type: ignore[arg-type]
+        t0_atoms = parse_cif_atoms(cif_p)
+        tok_chains, tok_res, tok_comps = build_token_grid(cif_p, onto)
+        _, _, atom_tok = map_atoms_to_tokens(t0_atoms, tok_chains, tok_res)
+        t0_rep_xyz = compute_token_rep_xyz(t0_atoms, atom_tok, len(tok_chains))
+        tok_plddt = compute_token_plddt(t0_atoms, atom_tok, len(tok_chains))
+        rel_sasa = compute_role_assembled_sasa(t0_atoms, tok_chains, tok_res, tok_comps, onto)
+        comp_groups, _, _ = infer_rigid_components(cif_p, onto)
+        chain_comp = build_chain_component_map(
+            onto.get("focal_chains", []), onto.get("partner_chains", []), comp_groups
+        )
+
+    # Per-chain pLDDT arrays for pro-peptide & tail detection
+    chain_plddt: Dict[str, np.ndarray] = {}
+    if has_t0 and tok_plddt is not None:
+        by_ch_toks: Dict[str, List[int]] = {}
+        for ti, c in enumerate(tok_chains):
+            by_ch_toks.setdefault(c, []).append(ti)
+        for c, tids in by_ch_toks.items():
+            chain_plddt[c] = tok_plddt[tids]
+
+    chain_features: Dict[str, Dict[str, Any]] = {}
+    for p in onto.get("polymers", []):
+        cid = p["id"]
+        seq = p.get("seq", "")
+        if p.get("kind") == "protein":
+            ig = detect_ig_cdrs_and_framework(seq)
+            tm = detect_tm_and_named_loops(seq)
+            sig = tm["signal_peptide"] if tm["signal_peptide"] else detect_signal_peptide_span(seq)
+            sig_end = sig[-1] if sig else 0
+            pld = chain_plddt.get(cid)
+            pro = detect_propeptide(seq, t0_plddt=pld, signal_end=sig_end)
+            motifs = scan_sequence_motifs(seq)
+            has_low_tails = bool(
+                pld is not None and len(pld) >= 10 and (float(pld[0]) < 55.0 or float(pld[-1]) < 55.0)
+            )
+            chain_features[cid] = {
+                "kind": "protein",
+                "length": p["length"],
+                "ig": ig,
+                "tm": tm,
+                "signal_peptide": sig,
+                "propeptide": pro,
+                "motifs": motifs,
+                "has_low_plddt_tails": has_low_tails,
+            }
+        else:
+            chain_features[cid] = {
+                "kind": p["kind"],
+                "length": p["length"],
+                "ig": {"is_ig_v": False, "cdr1": [], "cdr2": [], "cdr3": [], "cdrs": [], "framework": [], "cdr3_seq": ""},
+                "tm": {"is_membrane": False, "n_tm": 0, "tm_helices": [], "signal_peptide": [], "tm_full": [], "tm_core": [], "named_loops": {}, "extra_all": [], "intra_all": []},
+                "signal_peptide": [],
+                "propeptide": [],
+                "motifs": [],
+                "has_low_plddt_tails": False,
+            }
+
+    category = _classify_category(onto, chain_features)
+
+    # 3D pockets, PCA surface patches, and biophysics audit
+    pockets: List[Dict[str, Any]] = []
+    pca_patches: Dict[str, Dict[str, List[int]]] = {}
+    t0_contact_audit: Optional[Dict[str, Any]] = None
+
+    if has_t0 and t0_rep_xyz is not None and rel_sasa is not None and tok_plddt is not None:
+        partner_set = set(onto.get("partner_chains", []))
+        partner_tokens = [i for i, c in enumerate(tok_chains) if c in partner_set]
+        if not partner_tokens:
+            partner_tokens = [i for i, c in enumerate(tok_chains) if c in set(onto.get("focal_chains", []))]
+
+        cof_chains = {c["id"] for c in onto.get("cofactors", [])}
+        cof_pts = [a["xyz"] for a in t0_atoms if a["chain"] in cof_chains]
+        cof_xyz = np.array(cof_pts, dtype=np.float64) if cof_pts else None
+
+        pockets = detect_concave_pockets(
+            t0_rep_xyz=t0_rep_xyz,
+            rel_sasa=rel_sasa,
+            tok_plddt=tok_plddt,
+            tok_chains=tok_chains,
+            tok_res=tok_res,
+            partner_tokens=partner_tokens,
+            msa_cons=msa_cons,
+            cofactor_xyz=cof_xyz,
+            top_k=3,
+        )
+
+        patch_chains = list(onto.get("partner_chains", [])) or list(onto.get("focal_chains", []))
+        poly_ids = {p["id"] for p in onto.get("polymers", [])}
+        for cid in patch_chains:
+            if cid in poly_ids:
+                pca_patches[cid] = detect_pca_surface_patches(
+                    t0_atoms, cid, rel_sasa=rel_sasa, tok_chains=tok_chains, tok_res=tok_res
+                )
+
+        t0_contact_audit = audit_t0_biophysics(
+            Path(t0_cif),  # type: ignore[arg-type]
+            onto,
+            tok_chains,
+            tok_res,
+            chain_comp,
+            chain_features,
+        )
+
+    regime_analysis: Optional[Dict[str, Any]] = None
+    if t0_records is not None:
+        regime_analysis = classify_regime(
+            onto=onto,
+            t0_records=t0_records,
+            msa_info=msa_info,
+            bio_violations=t0_contact_audit,
+            is_conf=(category == "conformation"),
+        )
+
+    suggested_exclusions, suggested_hypotheses = _build_suggestions(
+        category=category,
+        onto=onto,
+        chain_features=chain_features,
+        pockets=pockets,
+        pca_patches=pca_patches,
+        msa_info=msa_info,
+        has_t0=has_t0,
+    )
+
+    online_annotations: Optional[Dict[str, Any]] = None
+    if online:
+        online_annotations = _fetch_online_sequence_annotations(
+            onto,
+            blind_eval=blind_eval,
+            exclude_ids=exclude_ids,
+            cutoff_date=cutoff_date,
+            http_get=http_get,
+        )
+
+    return {
+        "name": onto["name"],
+        "category": category,
+        "focal_chains": onto["focal_chains"],
+        "partner_chains": onto["partner_chains"],
+        "chain_features": chain_features,
+        "msa_summary": msa_info,
+        "pockets": pockets,
+        "pca_patches": pca_patches,
+        "t0_contact_audit": t0_contact_audit,
+        "regime_analysis": regime_analysis,
+        "suggested_permanent_exclusions": suggested_exclusions,
+        "suggested_hypotheses": suggested_hypotheses,
+        "online_annotations": online_annotations,
+    }

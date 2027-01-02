@@ -22,6 +22,7 @@ from .geometry import (
     build_chain_component_map,
     build_smooth_gaussian_bias,
     build_token_grid,
+    compress_contact_pairs,
     extract_exact2d_pairs,
     focal_rmsd_between,
     infer_rigid_components,
@@ -31,23 +32,35 @@ from .geometry import (
     route_topology,
     write_fp16_matrix,
 )
-from .priors import BioPriorCompiler, CompiledBranch, CompiledSpec, load_spec
+from .priors import (
+    BioPriorCompiler,
+    CompiledBranch,
+    CompiledSpec,
+    detect_cdr_residues,
+    detect_signal_peptide,
+    detect_tm_helices,
+    load_spec,
+)
 from .ranker import UniversalRanker, is_clash_free, score_model_record
 
 SUPPORTED_MODELS = (
     "openbind0",
+    "openfold3",
     "boltz2",
+    "protenix2",
+    "esmfold2",
     "rosettafold3",
     "chai1",
-    "protenix2",
     "intellifold2",
 )
 
 DEFAULT_RECYCLES = {
     "openbind0": 10,
+    "openfold3": 10,
     "boltz2": 10,
-    "rosettafold3": 10,
     "protenix2": 10,
+    "esmfold2": 10,
+    "rosettafold3": 10,
     "intellifold2": 10,
     "chai1": 3,
 }
@@ -124,6 +137,7 @@ class SteerSession:
     STATE_FILE = "session_state.json"
     DIAG_FILE = "steer_diagnostics.json"
     EXCL_FILE = "cumulative_excl.fp16"
+    PINNED_EXCL_FILE = "pinned_excl.fp16"
 
     def __init__(
         self,
@@ -169,6 +183,10 @@ class SteerSession:
         self.round_history: List[Dict[str, Any]] = []
         self.last_branch_diags: List[Dict[str, Any]] = []
         self.excl_mat: Optional[np.ndarray] = None
+        self.pinned_excl_mat: Optional[np.ndarray] = None
+        self.external_records: Dict[str, List[Dict[str, Any]]] = {}
+        self.regime_info: Dict[str, Any] = {}
+        self.basin_atlas: List[Dict[str, Any]] = []
 
         # Runtime caches (rebuilt lazily on load)
         self._scored_cache: Dict[str, Dict[str, Any]] = {}
@@ -181,6 +199,8 @@ class SteerSession:
         state_path = self.out_dir / self.STATE_FILE
         if self.excl_mat is not None:
             write_fp16_matrix(self.excl_mat, self.out_dir / self.EXCL_FILE)
+        if self.pinned_excl_mat is not None:
+            write_fp16_matrix(self.pinned_excl_mat, self.out_dir / self.PINNED_EXCL_FILE)
         payload = {
             "job_path": str(self.job_path),
             "out_dir": str(self.out_dir),
@@ -206,6 +226,9 @@ class SteerSession:
             "records_meta": self.records_meta,
             "round_history": self.round_history,
             "last_branch_diags": self.last_branch_diags,
+            "external_records": self.external_records,
+            "regime_info": self.regime_info,
+            "basin_atlas": self.basin_atlas,
         }
         state_path.write_text(json.dumps(payload, indent=2))
         return state_path
@@ -248,11 +271,19 @@ class SteerSession:
         sess.records_meta = list(data.get("records_meta", []))
         sess.round_history = list(data.get("round_history", []))
         sess.last_branch_diags = list(data.get("last_branch_diags", []))
+        sess.external_records = dict(data.get("external_records") or {})
+        sess.regime_info = dict(data.get("regime_info") or {})
+        sess.basin_atlas = list(data.get("basin_atlas") or [])
         excl_p = out_p / cls.EXCL_FILE
         if excl_p.exists() and sess.tok_chains:
             sess.excl_mat = read_fp16_matrix(excl_p, len(sess.tok_chains))
         elif sess.tok_chains:
             sess.excl_mat = np.zeros((len(sess.tok_chains), len(sess.tok_chains)), dtype=np.float32)
+        pinned_p = out_p / cls.PINNED_EXCL_FILE
+        if pinned_p.exists() and sess.tok_chains:
+            sess.pinned_excl_mat = read_fp16_matrix(pinned_p, len(sess.tok_chains))
+        elif sess.tok_chains:
+            sess.pinned_excl_mat = np.zeros((len(sess.tok_chains), len(sess.tok_chains)), dtype=np.float32)
         return sess
 
     # ------------------------------------------------------------------
@@ -343,10 +374,46 @@ class SteerSession:
         fn = self.runner or self._default_run_engine
         return fn(arm_dir, eff_job, seeds, samples, recycles, self.steps, env_vars)
 
+    def _pinned_exclude_pairs(self) -> List[Tuple[int, int]]:
+        if self.pinned_excl_mat is None or self.pinned_excl_mat.size == 0:
+            return []
+        iu, ju = np.where(np.triu(self.pinned_excl_mat, k=1) < -0.5)
+        return list(zip(iu.tolist(), ju.tolist()))
+
+    def _update_pinned_excl(self, mat: Optional[np.ndarray]) -> None:
+        if mat is None or mat.size == 0:
+            return
+        if not np.any(mat < -0.5):
+            return
+        if self.pinned_excl_mat is None or self.pinned_excl_mat.shape != mat.shape:
+            self.pinned_excl_mat = np.array(mat, dtype=np.float32, copy=True)
+        else:
+            self.pinned_excl_mat = np.minimum(self.pinned_excl_mat, mat.astype(np.float32))
+        self._scored_cache.clear()
+
+    def _apply_pinned_excl(self, seed_mat: np.ndarray) -> np.ndarray:
+        """Overlay permanent physical exclusions onto any positive seed bias matrix."""
+        if self.pinned_excl_mat is not None and self.pinned_excl_mat.shape == seed_mat.shape:
+            if np.any(self.pinned_excl_mat < -0.5):
+                return np.where(
+                    seed_mat > 0.0,
+                    seed_mat,
+                    np.minimum(seed_mat, self.pinned_excl_mat),
+                ).astype(np.float32)
+        return seed_mat
+
     def _score_cached(self, meta: Dict[str, Any]) -> Dict[str, Any]:
         cif = str(meta["cif"])
         if cif not in self._scored_cache:
-            rec = score_model_record(Path(cif), self.onto, chain_comp=self.chain_comp, mode=self.mode)
+            rec = score_model_record(
+                Path(cif),
+                self.onto,
+                chain_comp=self.chain_comp,
+                mode=self.mode,
+                tok_chains=self.tok_chains or None,
+                tok_res=self.tok_res or None,
+                pinned_exclude_pairs=self._pinned_exclude_pairs() or None,
+            )
             self._scored_cache[cif] = rec
         rec_copy = dict(self._scored_cache[cif])
         for k in ("arm_tag", "trunk_id", "basin_id", "is_conv", "reverted_to_peak", "stop_reason"):
@@ -448,12 +515,26 @@ class SteerSession:
 
         n_tok = len(self.tok_chains)
         self.excl_mat = np.zeros((n_tok, n_tok), dtype=np.float32)
+        if self.pinned_excl_mat is None or self.pinned_excl_mat.shape != (n_tok, n_tok):
+            self.pinned_excl_mat = np.zeros((n_tok, n_tok), dtype=np.float32)
         for tm in t0_medoids:
             pairs = extract_exact2d_pairs(
                 Path(tm["cif"]), self.tok_chains, self.tok_res, self.chain_comp, cutoff=excl_cutoff
             )
             for i, j in pairs:
                 self.excl_mat[i, j] = self.excl_mat[j, i] = min(self.excl_mat[i, j], excl_val)
+
+        # Lazily classify T0 regime when bio_tools is available
+        try:
+            from .bio_tools import classify_regime  # type: ignore
+
+            reg = classify_regime(self.onto, t0_recs, None, is_conf=(self.mode == "conformation"))
+            if isinstance(reg, dict):
+                self.regime_info = reg
+            elif isinstance(reg, str):
+                self.regime_info = {"regime": reg}
+        except Exception:
+            pass
 
         self.initialized = True
         self._compiler = None
@@ -490,6 +571,59 @@ class SteerSession:
             if abs(i - j) > 4:
                 self.excl_mat[i, j] = self.excl_mat[j, i] = min(self.excl_mat[i, j], float(weight))
 
+    def _run_warmup_hold_refine(
+        self,
+        ref_dir: Path,
+        seed_mat: np.ndarray,
+        seed_b: int,
+        samples: int,
+        hold_passes: int,
+        refine_recycles: int,
+        lig_asym: str,
+        msa_max_seqs: Optional[int] = None,
+        extra_env: Optional[Dict[str, str]] = None,
+    ) -> Tuple[List[Path], Dict[str, Any]]:
+        """Run warmup-hold refinement: bias only on passes 0:hold_passes, >=18 clean zero-bias tail recycles."""
+        ref_dir.mkdir(parents=True, exist_ok=True)
+        eff_hold = max(1, int(hold_passes))
+        eff_recycles = max(int(refine_recycles), eff_hold + 18)
+        eff_mat = self._apply_pinned_excl(seed_mat)
+        ref_bias_p = write_fp16_matrix(eff_mat, ref_dir / "warmup_bias2d.fp16")
+        ref_trace_p = ref_dir / "thermostat_trace.json"
+        env = {
+            "AF3_STEER_WHERE": "1",
+            "AF3_STEER_BIAS2D_BIN": str(ref_bias_p),
+            "AF3_STEER_BIAS2D_SCALE": "0.5",
+            "AF3_STEER_BIAS2D_PASS": f"0:{eff_hold}",
+            "AF3_STEER_BIAS2D_DIFF": "0",
+            "AF3_STEER_ADAPT_RELEASE": "0",
+            "AF3_STEER_ADAPT_REVERT_SNAP": "0",
+            "AF3_STEER_ADAPT_SCOUT": "0",
+            "AF3_STEER_DIAG_JSON": str(ref_trace_p),
+            "AF3_STEER_LIG_ASYM": lig_asym,
+        }
+        if self.comp_spec:
+            env["AF3_STEER_COMP_SPEC"] = self.comp_spec
+        if extra_env:
+            env.update(extra_env)
+
+        cifs, _ = self._run_arm(
+            ref_dir,
+            seeds=[int(seed_b)],
+            samples=int(samples),
+            recycles=eff_recycles,
+            env_vars=env,
+            msa_max_seqs=msa_max_seqs,
+        )
+        trace = load_thermostat_trace(ref_trace_p, ref_dir / "fold.log")
+        stop_r = str(trace.get("stop_reason", "UNKNOWN")).upper()
+        if cifs and stop_r not in ("ABORT_NOISE", "SNAPBACK"):
+            trace["stop_reason"] = "WARMUP_CLEAN_TAIL"
+            trace.setdefault("p_star", eff_hold)
+            trace["r_stop"] = eff_recycles
+            trace["clean_passes"] = eff_recycles - eff_hold
+        return cifs, trace
+
     def step_round(
         self,
         spec: Union[str, Path, Dict[str, Any]],
@@ -497,6 +631,7 @@ class SteerSession:
         strict_overmask: bool = False,
         r_novel: float = 1.5,
         dry_run: bool = False,
+        allow_warmup_fallback: bool = True,
     ) -> Dict[str, Any]:
         """Execute one steering round (single or multi-hypothesis) and return DiagnosticPacket."""
         compiled = self.compile_bias(
@@ -518,8 +653,11 @@ class SteerSession:
                     {
                         "id": b.branch_id,
                         "scout_mode": b.scout_mode,
+                        "release_mode": b.release_mode,
+                        "hold_passes": b.hold_passes,
                         "n_pos": b.n_pos,
                         "n_neg": b.n_neg,
+                        "n_pinned_excl": len(b.pinned_exclude_pairs),
                         "cap_pairs": b.cap_pairs,
                         "sustained": b.sustained,
                         "adapt_release": b.adapt_release,
@@ -531,6 +669,11 @@ class SteerSession:
                     for b in compiled.branches
                 ],
             }
+
+        # Persist permanent physical exclusions into session pinned_excl_mat
+        for br in compiled.branches:
+            if br.pinned_exclude_mat is not None and br.pinned_exclude_pairs:
+                self._update_pinned_excl(br.pinned_exclude_mat)
 
         self.round_idx += 1
         r_dir = self.out_dir / f"round_{self.round_idx}_{compiled.round_tag}"
@@ -740,6 +883,9 @@ class SteerSession:
                 else:
                     cf_sc = [r for r in cand_scouts if is_clash_free(r)]
                     m0 = max(cf_sc if cf_sc else cand_scouts, key=lambda r: float(r["s_focal"]))
+                    # Zero-loss scout retention: always register clash-free novel scout in basin_cifs
+                    if is_clash_free(m0):
+                        self.basin_cifs[f"scout_{br.branch_id}"] = str(m0["cif"])
                     m0_pairs = extract_exact2d_pairs(
                         Path(m0["cif"]), self.tok_chains, self.tok_res, self.chain_comp, cutoff=5.0
                     )
@@ -763,37 +909,71 @@ class SteerSession:
                     else:
                         ref_dir = b_dir / "refine_m0"
                         ref_dir.mkdir(parents=True, exist_ok=True)
-                        ref_bias_p = write_fp16_matrix(seed_mat, ref_dir / "refine_bias2d.fp16")
-                        ref_trace_p = ref_dir / "thermostat_trace.json"
-                        cap_n = br.cap_pairs if br.cap_pairs > 0 else compiler._compute_cap_pairs(
-                            list(zip(*np.where(np.triu(seed_mat, k=1) > 0.0)))
-                        )
-                        ref_env = {
-                            "AF3_STEER_WHERE": "1",
-                            "AF3_STEER_BIAS2D_BIN": str(ref_bias_p),
-                            "AF3_STEER_BIAS2D_SCALE": "0.5",
-                            "AF3_STEER_BIAS2D_PASS": f"0:{refine_recycles}",
-                            "AF3_STEER_BIAS2D_DIFF": "0",
-                            "AF3_STEER_ADAPT_RELEASE": "1",
-                            "AF3_STEER_ADAPT_MODE": "universal",
-                            "AF3_STEER_ADAPT_REVERT_SNAP": "0",
-                            "AF3_STEER_ADAPT_SCOUT": "0",
-                            "AF3_STEER_ADAPT_CAP_PAIRS": str(cap_n),
-                            "AF3_STEER_DIAG_JSON": str(ref_trace_p),
-                            "AF3_STEER_LIG_ASYM": lig_asym,
-                        }
-                        if self.comp_spec:
-                            ref_env["AF3_STEER_COMP_SPEC"] = self.comp_spec
+                        eff_seed_mat = self._apply_pinned_excl(seed_mat)
 
-                        ref_cifs, _ = self._run_arm(
-                            ref_dir,
-                            seeds=[seed_b],
-                            samples=refine_samples,
-                            recycles=refine_recycles,
-                            env_vars=ref_env,
-                            msa_max_seqs=br.msa_max_seqs,
-                        )
-                        trace = load_thermostat_trace(ref_trace_p, ref_dir / "fold.log")
+                        if br.release_mode == "warmup_hold":
+                            ref_cifs, trace = self._run_warmup_hold_refine(
+                                ref_dir=ref_dir,
+                                seed_mat=eff_seed_mat,
+                                seed_b=seed_b,
+                                samples=refine_samples,
+                                hold_passes=br.hold_passes,
+                                refine_recycles=refine_recycles,
+                                lig_asym=lig_asym,
+                                msa_max_seqs=br.msa_max_seqs,
+                            )
+                        else:
+                            ref_bias_p = write_fp16_matrix(eff_seed_mat, ref_dir / "refine_bias2d.fp16")
+                            ref_trace_p = ref_dir / "thermostat_trace.json"
+                            cap_n = br.cap_pairs if br.cap_pairs > 0 else compiler._compute_cap_pairs(
+                                list(zip(*np.where(np.triu(seed_mat, k=1) > 0.0)))
+                            )
+                            ref_env = {
+                                "AF3_STEER_WHERE": "1",
+                                "AF3_STEER_BIAS2D_BIN": str(ref_bias_p),
+                                "AF3_STEER_BIAS2D_SCALE": "0.5",
+                                "AF3_STEER_BIAS2D_PASS": f"0:{refine_recycles}",
+                                "AF3_STEER_BIAS2D_DIFF": "0",
+                                "AF3_STEER_ADAPT_RELEASE": "1",
+                                "AF3_STEER_ADAPT_MODE": "universal",
+                                "AF3_STEER_ADAPT_REVERT_SNAP": "0",
+                                "AF3_STEER_ADAPT_SCOUT": "0",
+                                "AF3_STEER_ADAPT_CAP_PAIRS": str(cap_n),
+                                "AF3_STEER_DIAG_JSON": str(ref_trace_p),
+                                "AF3_STEER_LIG_ASYM": lig_asym,
+                            }
+                            if self.comp_spec:
+                                ref_env["AF3_STEER_COMP_SPEC"] = self.comp_spec
+
+                            ref_cifs, _ = self._run_arm(
+                                ref_dir,
+                                seeds=[seed_b],
+                                samples=refine_samples,
+                                recycles=refine_recycles,
+                                env_vars=ref_env,
+                                msa_max_seqs=br.msa_max_seqs,
+                            )
+                            trace = load_thermostat_trace(ref_trace_p, ref_dir / "fold.log")
+
+                            # Zero-loss warmup_hold fallback on ADAPT_RELEASE ABORT_NOISE / SNAPBACK
+                            stop_init = str(trace.get("stop_reason", "CAP")).upper()
+                            if allow_warmup_fallback and stop_init in ("ABORT_NOISE", "SNAPBACK"):
+                                fb_dir = ref_dir / "warmup_fallback"
+                                fb_cifs, fb_trace = self._run_warmup_hold_refine(
+                                    ref_dir=fb_dir,
+                                    seed_mat=eff_seed_mat,
+                                    seed_b=seed_b,
+                                    samples=refine_samples,
+                                    hold_passes=4,
+                                    refine_recycles=24,
+                                    lig_asym=lig_asym,
+                                    msa_max_seqs=br.msa_max_seqs,
+                                )
+                                fb_stop = str(fb_trace.get("stop_reason", "UNKNOWN")).upper()
+                                if fb_cifs and fb_stop not in ("ABORT_NOISE", "SNAPBACK"):
+                                    ref_cifs = fb_cifs
+                                    trace = fb_trace
+
                         stop_r = str(trace.get("stop_reason", "CAP")).upper()
                         is_rev = bool(trace.get("reverted_to_peak", False))
                         if stop_r == "ABORT_NOISE":
@@ -802,9 +982,18 @@ class SteerSession:
                             self._update_cumulative_excl(list(m0_pairs), -10.0)
                         else:
                             self._update_cumulative_excl(list(m0_pairs), -10.0)
-                            is_conv = stop_r == "CONVERGED_PLATEAU"
+                            is_conv = stop_r in ("CONVERGED_PLATEAU", "WARMUP_CLEAN_TAIL")
+                            pinned_pairs = self._pinned_exclude_pairs() or None
                             for c in ref_cifs:
-                                rec = score_model_record(c, self.onto, chain_comp=self.chain_comp, mode=self.mode)
+                                rec = score_model_record(
+                                    c,
+                                    self.onto,
+                                    chain_comp=self.chain_comp,
+                                    mode=self.mode,
+                                    tok_chains=self.tok_chains,
+                                    tok_res=self.tok_res,
+                                    pinned_exclude_pairs=pinned_pairs,
+                                )
                                 rec["arm_tag"] = "refine"
                                 rec["trunk_id"] = f"round_{self.round_idx}_{br.branch_id}"
                                 rec["basin_id"] = br.branch_id
@@ -866,6 +1055,9 @@ class SteerSession:
         samples: int = 5,
         peak: float = 3.0,
         recycles: int = 32,
+        release_mode: str = "adaptive",
+        hold_passes: int = 4,
+        allow_warmup_fallback: bool = True,
     ) -> Dict[str, Any]:
         """Multi-seed gentle (+3.0) unbiased self-refinement on top clash-free candidate basins."""
         compiler = self._get_compiler()
@@ -883,49 +1075,90 @@ class SteerSession:
         r_dir = self.out_dir / f"round_{self.round_idx}_self_refine"
         r_dir.mkdir(parents=True, exist_ok=True)
         branch_diags: List[Dict[str, Any]] = []
+        pinned_pairs = self._pinned_exclude_pairs() or None
 
         for bid in basins:
             cif_str = self.basin_cifs.get(bid)
             if not cif_str or not Path(cif_str).exists():
-                continue
+                if Path(str(bid)).exists():
+                    cif_str = str(bid)
+                else:
+                    continue
             seed_mat, n_pos, _ = build_smooth_gaussian_bias(
                 Path(cif_str), self.tok_chains, self.tok_res, self.chain_comp, peak=peak
             )
             if n_pos <= 0:
                 continue
             cap_n = compiler._compute_cap_pairs(list(zip(*np.where(np.triu(seed_mat, k=1) > 0.0))))
+            eff_seed_mat = self._apply_pinned_excl(seed_mat)
 
             for sd in seeds:
-                sd_dir = r_dir / f"{bid}_seed{sd}"
+                sd_dir = r_dir / f"{Path(str(bid)).stem}_seed{sd}"
                 sd_dir.mkdir(parents=True, exist_ok=True)
-                ref_bias_p = write_fp16_matrix(seed_mat, sd_dir / "refine_bias2d.fp16")
-                trace_p = sd_dir / "thermostat_trace.json"
-                env = {
-                    "AF3_STEER_WHERE": "1",
-                    "AF3_STEER_BIAS2D_BIN": str(ref_bias_p),
-                    "AF3_STEER_BIAS2D_SCALE": "0.5",
-                    "AF3_STEER_BIAS2D_PASS": f"0:{recycles}",
-                    "AF3_STEER_BIAS2D_DIFF": "0",
-                    "AF3_STEER_ADAPT_RELEASE": "1",
-                    "AF3_STEER_ADAPT_MODE": "universal",
-                    "AF3_STEER_ADAPT_REVERT_SNAP": "0",
-                    "AF3_STEER_ADAPT_CAP_PAIRS": str(cap_n),
-                    "AF3_STEER_DIAG_JSON": str(trace_p),
-                    "AF3_STEER_LIG_ASYM": lig_asym,
-                }
-                if self.comp_spec:
-                    env["AF3_STEER_COMP_SPEC"] = self.comp_spec
-                cifs, _ = self._run_arm(
-                    sd_dir, seeds=[int(sd)], samples=int(samples), recycles=int(recycles), env_vars=env
-                )
-                trace = load_thermostat_trace(trace_p, sd_dir / "fold.log")
+
+                if release_mode == "warmup_hold":
+                    cifs, trace = self._run_warmup_hold_refine(
+                        ref_dir=sd_dir,
+                        seed_mat=eff_seed_mat,
+                        seed_b=int(sd),
+                        samples=int(samples),
+                        hold_passes=int(hold_passes),
+                        refine_recycles=int(recycles),
+                        lig_asym=lig_asym,
+                    )
+                else:
+                    ref_bias_p = write_fp16_matrix(eff_seed_mat, sd_dir / "refine_bias2d.fp16")
+                    trace_p = sd_dir / "thermostat_trace.json"
+                    env = {
+                        "AF3_STEER_WHERE": "1",
+                        "AF3_STEER_BIAS2D_BIN": str(ref_bias_p),
+                        "AF3_STEER_BIAS2D_SCALE": "0.5",
+                        "AF3_STEER_BIAS2D_PASS": f"0:{recycles}",
+                        "AF3_STEER_BIAS2D_DIFF": "0",
+                        "AF3_STEER_ADAPT_RELEASE": "1",
+                        "AF3_STEER_ADAPT_MODE": "universal",
+                        "AF3_STEER_ADAPT_REVERT_SNAP": "0",
+                        "AF3_STEER_ADAPT_CAP_PAIRS": str(cap_n),
+                        "AF3_STEER_DIAG_JSON": str(trace_p),
+                        "AF3_STEER_LIG_ASYM": lig_asym,
+                    }
+                    if self.comp_spec:
+                        env["AF3_STEER_COMP_SPEC"] = self.comp_spec
+                    cifs, _ = self._run_arm(
+                        sd_dir, seeds=[int(sd)], samples=int(samples), recycles=int(recycles), env_vars=env
+                    )
+                    trace = load_thermostat_trace(trace_p, sd_dir / "fold.log")
+                    stop_init = str(trace.get("stop_reason", "CAP")).upper()
+                    if allow_warmup_fallback and stop_init in ("ABORT_NOISE", "SNAPBACK"):
+                        fb_cifs, fb_trace = self._run_warmup_hold_refine(
+                            ref_dir=sd_dir / "warmup_fallback",
+                            seed_mat=eff_seed_mat,
+                            seed_b=int(sd),
+                            samples=int(samples),
+                            hold_passes=4,
+                            refine_recycles=24,
+                            lig_asym=lig_asym,
+                        )
+                        fb_stop = str(fb_trace.get("stop_reason", "UNKNOWN")).upper()
+                        if fb_cifs and fb_stop not in ("ABORT_NOISE", "SNAPBACK"):
+                            cifs = fb_cifs
+                            trace = fb_trace
+
                 stop_r = str(trace.get("stop_reason", "CAP")).upper()
                 is_rev = bool(trace.get("reverted_to_peak", False))
                 sd_recs: List[Dict[str, Any]] = []
                 if stop_r not in ("ABORT_NOISE", "SNAPBACK") and not is_rev:
-                    is_conv = stop_r == "CONVERGED_PLATEAU"
+                    is_conv = stop_r in ("CONVERGED_PLATEAU", "WARMUP_CLEAN_TAIL")
                     for c in cifs:
-                        rec = score_model_record(c, self.onto, chain_comp=self.chain_comp, mode=self.mode)
+                        rec = score_model_record(
+                            c,
+                            self.onto,
+                            chain_comp=self.chain_comp,
+                            mode=self.mode,
+                            tok_chains=self.tok_chains,
+                            tok_res=self.tok_res,
+                            pinned_exclude_pairs=pinned_pairs,
+                        )
                         rec["arm_tag"] = "refine"
                         rec["trunk_id"] = f"sr_{bid}_s{sd}"
                         rec["basin_id"] = bid
@@ -969,6 +1202,875 @@ class SteerSession:
         self.save()
         return self.diagnose()
 
+    # ------------------------------------------------------------------
+    # Active Composable Agent Toolbelt Methods (Toolbelt v2)
+    # ------------------------------------------------------------------
+    def probe_biology(
+        self,
+        online: bool = False,
+        blind_eval: bool = False,
+        exclude_ids: Sequence[str] = (),
+        cutoff_date: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Run sequence/structure biophysical & regime probe and persist `biology_dossier.json`."""
+        t0_recs = [r for r in self.all_scored_records() if r.get("arm_tag") == "arm0"] if self.initialized else None
+        dossier: Dict[str, Any]
+        try:
+            from .bio_tools import probe_biology as _probe_bio  # type: ignore
+
+            dossier = _probe_bio(
+                self.job_path,
+                t0_cif=self.t0_cif,
+                t0_records=t0_recs,
+                online=online,
+                blind_eval=blind_eval,
+                exclude_ids=tuple(exclude_ids),
+                cutoff_date=cutoff_date,
+            )
+        except Exception:
+            # Self-contained offline fallback when sibling bio_tools is unavailable
+            chains_info: Dict[str, Any] = {}
+            for p in self.onto.get("polymers", []):
+                seq = p.get("seq", "")
+                cid = p["id"]
+                cdr, _ = detect_cdr_residues(seq) if p["kind"] == "protein" else ([], [])
+                tm = detect_tm_helices(seq) if p["kind"] == "protein" else []
+                sig = detect_signal_peptide(seq) if p["kind"] == "protein" else []
+                chains_info[cid] = {
+                    "kind": p["kind"],
+                    "length": p["length"],
+                    "has_msa": bool(p.get("has_msa", False)),
+                    "is_antibody": bool(cdr),
+                    "tm_helices": tm,
+                    "signal_peptide_end": max(sig) if sig else 0,
+                }
+            # Basic regime classification fallback
+            regime_code = "REGIME_II_LOCKED"
+            if t0_recs:
+                cf_t0 = [r for r in t0_recs if is_clash_free(r)]
+                best_t0 = max(cf_t0 or t0_recs, key=lambda r: float(r.get("s_focal", 0.0)))
+                iptms = [float(r.get("iptm_focal", 0.0)) for r in t0_recs]
+                if float(best_t0.get("iptm_focal", 0.0)) >= 0.80 and float(best_t0.get("pae_min_focal", 99.0)) <= 3.0 and is_clash_free(best_t0):
+                    regime_code = "SOLVED"
+                elif (max(iptms) - min(iptms)) >= 0.12:
+                    regime_code = "REGIME_I_STOCHASTIC"
+                elif all(not p.get("has_msa", False) for p in self.onto.get("polymers", []) if p["kind"] == "protein"):
+                    regime_code = "LOW_MSA_ORPHAN"
+            dossier = {
+                "target": self.tname,
+                "mode": self.mode,
+                "focal_chains": self.onto["focal_chains"],
+                "partner_chains": self.onto["partner_chains"],
+                "chains": chains_info,
+                "regime": {"regime": regime_code},
+                "online": bool(online),
+                "blind_eval": bool(blind_eval),
+            }
+
+        reg = dossier.get("regime_analysis") or dossier.get("regime")
+        if isinstance(reg, dict):
+            self.regime_info = dict(reg)
+        elif isinstance(reg, str):
+            self.regime_info = {"regime": reg}
+        (self.out_dir / "biology_dossier.json").write_text(json.dumps(dossier, indent=2))
+        if self.initialized:
+            self.save()
+        return dossier
+
+    def search_literature(
+        self,
+        query: str = "",
+        uniprot_ids: Optional[Sequence[str]] = None,
+        max_results: int = 10,
+        blind_eval: bool = False,
+        exclude_ids: Sequence[str] = (),
+        cutoff_date: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Search public literature/annotations and persist `literature_hits.json`."""
+        seqs = {p["id"]: p.get("seq", "") for p in self.onto.get("polymers", [])}
+        try:
+            from .lit_search import search_literature as _search_lit  # type: ignore
+
+            res = _search_lit(
+                query=query,
+                sequences=seqs,
+                uniprot_ids=list(uniprot_ids) if uniprot_ids else None,
+                job_path=self.job_path,
+                max_results=int(max_results),
+                blind_eval=bool(blind_eval),
+                exclude_ids=tuple(exclude_ids),
+                cutoff_date=cutoff_date,
+            )
+        except Exception as exc:
+            res = {
+                "query": query,
+                "hits": [],
+                "blind_eval": bool(blind_eval),
+                "status": f"lit_search_unavailable: {exc}",
+            }
+        (self.out_dir / "literature_hits.json").write_text(json.dumps(res, indent=2))
+        return res
+
+    def expand_t0(
+        self,
+        seeds: Sequence[int] = (45, 46, 47, 48, 49),
+        samples: int = 5,
+        recycles: Optional[int] = None,
+        r_novel: float = 1.5,
+    ) -> Dict[str, Any]:
+        """Fast multi-seed unsteered T0 expansion for Regime I stochastic bifurcation targets."""
+        if not self.initialized:
+            self.init_t0(samples=samples, recycles=recycles)
+        seed_list = [int(s) for s in seeds]
+        if seed_list:
+            self.next_seed = max(self.next_seed, max(seed_list) + 1)
+        rec = int(recycles) if recycles else DEFAULT_RECYCLES.get(self.model, 10)
+        self.round_idx += 1
+        exp_dir = self.out_dir / f"phase0_t0_expand_r{self.round_idx}"
+        cifs, _ = self._run_arm(exp_dir, seed_list, samples=int(samples), recycles=rec, env_vars={})
+
+        pinned_pairs = self._pinned_exclude_pairs() or None
+        existing_basins = [self._score_cached({"cif": cp}) for cp in self.basin_cifs.values() if Path(cp).exists()]
+        new_recs: List[Dict[str, Any]] = []
+        for c in cifs:
+            r = score_model_record(
+                c,
+                self.onto,
+                chain_comp=self.chain_comp,
+                mode=self.mode,
+                tok_chains=self.tok_chains,
+                tok_res=self.tok_res,
+                pinned_exclude_pairs=pinned_pairs,
+            )
+            bid = f"t0_{r['trunk_id']}"
+            r["arm_tag"] = "arm0"
+            r["basin_id"] = bid
+            r["is_conv"] = False
+            r["stop_reason"] = "T0"
+            self._scored_cache[str(c)] = r
+            self.records_meta.append({
+                "cif": str(c),
+                "arm_tag": "arm0",
+                "trunk_id": r["trunk_id"],
+                "basin_id": bid,
+                "is_conv": False,
+                "reverted_to_peak": False,
+                "stop_reason": "T0",
+            })
+            new_recs.append(r)
+
+        # Register novel clash-free T0 expansion medoids
+        for cand in sorted(new_recs, key=lambda x: float(x["s_focal"]), reverse=True):
+            if not is_clash_free(cand):
+                continue
+            if not existing_basins or min(
+                focal_rmsd_between(cand, b, is_conf=(self.mode == "conformation")) for b in existing_basins
+            ) > r_novel:
+                tag = f"t0_exp_{len(self.basin_cifs) + 1}"
+                self.basin_cifs[tag] = str(cand["cif"])
+                existing_basins.append(cand)
+
+        self.round_history.append({
+            "round": self.round_idx,
+            "tag": "expand_t0",
+            "seeds": seed_list,
+            "n_cifs": len(new_recs),
+        })
+        self.save()
+        return self.diagnose()
+
+    def _compute_basin_atlas(self) -> List[Dict[str, Any]]:
+        """Summarize discovered basins (well_depth, contacts, rmsd_t0, ipsae, iptm_f)."""
+        all_recs = self.all_scored_records()
+        if not all_recs:
+            return []
+        ranked = UniversalRanker.rank(
+            all_recs,
+            is_conf=(self.mode == "conformation"),
+            tok_chains=self.tok_chains,
+            tok_res=self.tok_res,
+            chain_comp=self.chain_comp,
+            use_evt=True,
+        )
+        t0_recs = [r for r in all_recs if r.get("arm_tag") == "arm0"]
+        t0_top = max(t0_recs, key=lambda r: float(r.get("s_focal", 0.0))) if t0_recs else None
+        by_cif = {m["cif"]: m for m in ranked.get("models", [])}
+        focal = list(self.onto.get("focal_chains", []))
+
+        atlas: List[Dict[str, Any]] = []
+        seen_cifs: Set[str] = set()
+        for cl in ranked.get("clusters", [])[:8]:
+            mcif = cl["medoid_cif"]
+            if mcif in seen_cifs or mcif not in by_cif:
+                continue
+            seen_cifs.add(mcif)
+            m = by_cif[mcif]
+            p = Path(mcif)
+            pairs = (
+                extract_exact2d_pairs(p, self.tok_chains, self.tok_res, self.chain_comp, cutoff=5.0)
+                if p.exists()
+                else set()
+            )
+            contacts = compress_contact_pairs(pairs, self.tok_chains, self.tok_res, focal, max_groups=2)
+            rmsd_t0 = 0.0
+            if t0_top is not None and mcif != t0_top["cif"]:
+                rmsd_t0 = round(
+                    focal_rmsd_between(
+                        self._score_cached({"cif": mcif}), t0_top, is_conf=(self.mode == "conformation")
+                    ),
+                    1,
+                )
+            entry: Dict[str, Any] = {
+                "basin_id": str(m.get("basin_id") or m.get("arm_tag") or f"c{cl['cluster_id']}"),
+                "well_depth": round(float(cl["medoid_score"]), 3),
+                "iptm_f": round(float(m.get("iptm_focal", 0.0)), 2),
+                "rmsd_t0": rmsd_t0,
+                "contacts": contacts,
+                "size": int(cl["size"]),
+            }
+            if m.get("ipsae") is not None:
+                entry["ipsae"] = round(float(m["ipsae"]), 2)
+            atlas.append(entry)
+        return atlas
+
+    def scan_basins(
+        self,
+        rounds: int = 3,
+        exclude: Optional[Sequence[Any]] = None,
+        surface_scan: str = "none",
+        msa_max_seqs: Optional[int] = None,
+        hold_passes: int = 4,
+        scout_samples: int = 1,
+        refine_samples: int = 5,
+        refine_recycles: int = 24,
+    ) -> Dict[str, Any]:
+        """Active basin & gravity-well mapper (scoped peeling or PCA octant surface scan)."""
+        if not self.initialized:
+            self.init_t0()
+
+        excl_items: List[Dict[str, Any]] = []
+        for ex in (exclude or []):
+            if isinstance(ex, str):
+                excl_items.append({"select": ex, "permanent": True})
+            elif isinstance(ex, dict):
+                excl_items.append(dict(ex))
+
+        scan_mode = str(surface_scan or "none").strip().lower()
+        if scan_mode == "pca_octants":
+            partner_ch = (self.onto.get("partner_chains") or self.onto.get("focal_chains") or ["A"])[0]
+            focal_ch = (self.onto.get("focal_chains") or ["A"])[0]
+            poly_ids = {p["id"] for p in self.onto.get("polymers", [])}
+            is_homomer = (
+                focal_ch in poly_ids
+                and partner_ch in poly_ids
+                and focal_ch != partner_ch
+                and self.onto.get("poly_seq_map", {}).get(focal_ch) == self.onto.get("poly_seq_map", {}).get(partner_ch)
+            )
+            patch_labels = [
+                "pc0_pos", "pc0_neg", "pc1_pos", "pc1_neg",
+                "oct_ppp", "oct_nnn", "oct_pnp", "oct_npn",
+            ]
+            opp_map = {
+                "pc0_pos": "pc0_neg", "pc0_neg": "pc0_pos",
+                "pc1_pos": "pc1_neg", "pc1_neg": "pc1_pos",
+                "oct_ppp": "oct_nnn", "oct_nnn": "oct_ppp",
+                "oct_pnp": "oct_npn", "oct_npn": "oct_pnp",
+            }
+            n_hyps = max(2, min(len(patch_labels), int(rounds) * 2))
+            hyps: List[Dict[str, Any]] = []
+            for idx_p, lbl in enumerate(patch_labels[:n_hyps]):
+                if is_homomer:
+                    # Alternate symmetric C2 (same patch) and antiparallel (opposite patch)
+                    f_lbl = lbl if (idx_p % 2 == 0) else opp_map[lbl]
+                    sym_tag = "c2" if (idx_p % 2 == 0) else "anti"
+                    hyps.append({
+                        "id": f"pca_{sym_tag}_{lbl}",
+                        "release_mode": "warmup_hold",
+                        "hold_passes": int(hold_passes),
+                        "attract": [{
+                            "between": [f'pca_patch("{focal_ch}", "{f_lbl}")', f'pca_patch("{partner_ch}", "{lbl}")'],
+                            "peak": 2.6,
+                        }],
+                    })
+                else:
+                    hyps.append({
+                        "id": f"pca_{lbl}",
+                        "release_mode": "warmup_hold",
+                        "hold_passes": int(hold_passes),
+                        "attract": [{
+                            "between": ["focal", f'pca_patch("{partner_ch}", "{lbl}")'],
+                            "peak": 2.6,
+                        }],
+                    })
+            spec = {
+                "round_tag": "scan_pca_octants",
+                "provenance": "PCA octant surface basin scan",
+                "exclude": excl_items,
+                "hypotheses": hyps,
+                "msa_max_seqs": msa_max_seqs,
+                "thermostat": {
+                    "scout_samples": int(scout_samples),
+                    "scout_recycles": 3,
+                    "refine_samples": int(refine_samples),
+                    "refine_recycles": max(int(refine_recycles), int(hold_passes) + 18),
+                    "hold_passes": int(hold_passes),
+                },
+            }
+            self.step_round(spec, use_cumulative_excl=bool(excl_items))
+        else:
+            for r_i in range(1, max(1, int(rounds)) + 1):
+                peel_spec = {
+                    "round_tag": f"scan_peel_{r_i}",
+                    "provenance": "scoped basin peel scan",
+                    "exclude": excl_items,
+                    "scout_mode": "peel_scouts",
+                    "msa_max_seqs": msa_max_seqs,
+                    "thermostat": {
+                        "scout_samples": int(scout_samples),
+                        "scout_recycles": 2,
+                        "refine_samples": int(refine_samples),
+                        "refine_recycles": int(refine_recycles),
+                        "hold_passes": int(hold_passes),
+                    },
+                }
+                self.step_round(peel_spec, use_cumulative_excl=True)
+
+        self.basin_atlas = self._compute_basin_atlas()
+        self.save()
+        diag = self.diagnose()
+        return {
+            "surface_scan": scan_mode,
+            "basin_atlas": self.basin_atlas,
+            "diagnostics": diag,
+        }
+
+    def scan_knobs(
+        self,
+        spec_or_basin: Union[str, Path, Dict[str, Any]],
+        msa_depths: Sequence[Optional[int]] = (None, 64, 32),
+        release_modes: Sequence[str] = ("adaptive", "warmup_hold:4", "warmup_hold:8"),
+        dials: Sequence[float] = (0.0, 0.5),
+        peaks: Sequence[float] = (2.2, 3.0),
+        samples: int = 1,
+    ) -> Dict[str, Any]:
+        """Run fast OFAT micro-probes over knobs, validate shallow-MSA winners on full MSA, emit <250-tok summary."""
+        if not self.initialized:
+            self.init_t0()
+
+        compiler = self._get_compiler()
+        all_recs = self.all_scored_records()
+        t0_recs = [r for r in all_recs if r.get("arm_tag") == "arm0"]
+        t0_top = max(t0_recs, key=lambda r: float(r.get("s_focal", 0.0))) if t0_recs else None
+        lig_asym = (
+            ",".join(str(l["id"]) for l in self.onto["steered_ligs"])
+            if self.onto.get("steered_ligs")
+            else "NONE"
+        )
+
+        # Resolve base spec or basin CIF
+        base_spec: Dict[str, Any]
+        if isinstance(spec_or_basin, dict):
+            base_spec = dict(spec_or_basin)
+        elif str(spec_or_basin) in self.basin_cifs:
+            base_spec = {"round_tag": f"knob_{spec_or_basin}", "seed_cif": self.basin_cifs[str(spec_or_basin)]}
+        else:
+            p = Path(str(spec_or_basin))
+            if p.suffix.lower() == ".cif" and p.exists():
+                base_spec = {"round_tag": f"knob_{p.stem}", "seed_cif": str(p)}
+            else:
+                base_spec = load_spec(p)
+
+        msa_list = list(msa_depths) if msa_depths else [None]
+        rm_list = list(release_modes) if release_modes else ["adaptive"]
+        dial_list = [float(d) for d in (dials if dials else [0.0])]
+        peak_list = [float(p) for p in (peaks if peaks else [3.0])]
+
+        # One-factor-at-a-time (OFAT) probe plan around default anchor (avoiding Cartesian blowup)
+        m0, r0, d0, p0 = msa_list[0], rm_list[0], dial_list[0], peak_list[-1]
+        probe_tuples: List[Tuple[Optional[int], str, float, float]] = [(m0, r0, d0, p0)]
+        for m in msa_list:
+            probe_tuples.append((m, r0, d0, p0))
+        for rm in rm_list:
+            probe_tuples.append((m0, rm, d0, p0))
+        for dl in dial_list:
+            probe_tuples.append((m0, r0, dl, p0))
+        for pk in peak_list:
+            probe_tuples.append((m0, r0, d0, pk))
+        probe_tuples = list(dict.fromkeys(probe_tuples))
+
+        self.round_idx += 1
+        scan_dir = self.out_dir / f"round_{self.round_idx}_knob_scan"
+        scan_dir.mkdir(parents=True, exist_ok=True)
+        pinned_pairs = self._pinned_exclude_pairs() or None
+
+        probe_results: List[Dict[str, Any]] = []
+        for idx_p, (msa_d, rmode, dial_v, peak_v) in enumerate(probe_tuples):
+            p_tag = f"p{idx_p}_m{'full' if msa_d is None else msa_d}_{rmode.replace(':', '')}_d{dial_v:.1f}_k{peak_v:.1f}"
+            p_dir = scan_dir / p_tag
+            p_dir.mkdir(parents=True, exist_ok=True)
+
+            # Build probe spec
+            pspec = json.loads(json.dumps(base_spec))
+            pspec["round_tag"] = p_tag
+            pspec["release_mode"] = rmode
+            pspec["msa_max_seqs"] = msa_d
+            if pspec.get("seed_cif"):
+                pspec["seed_peak"] = peak_v
+            for a_it in (pspec.get("attract") or []):
+                a_it["peak"] = peak_v
+
+            compiled = compiler.compile(pspec, base_excl_mat=None, strict_overmask=False)
+            br = compiled.branches[0]
+            seed_p = self.next_seed
+            self.next_seed += 1
+            eff_mat = self._apply_pinned_excl(br.bias_matrix)
+            extra_env: Dict[str, str] = {}
+            if dial_v > 1e-6:
+                extra_env["AF3_STEER_PP_TEMP"] = f"{1.0 + 1.5 * dial_v:.3f}"
+
+            if br.release_mode == "warmup_hold":
+                cifs, trace = self._run_warmup_hold_refine(
+                    ref_dir=p_dir,
+                    seed_mat=eff_mat,
+                    seed_b=seed_p,
+                    samples=int(samples),
+                    hold_passes=br.hold_passes,
+                    refine_recycles=24,
+                    lig_asym=lig_asym,
+                    msa_max_seqs=msa_d,
+                    extra_env=extra_env,
+                )
+            else:
+                bias_p = write_fp16_matrix(eff_mat, p_dir / "probe_bias2d.fp16")
+                trace_p = p_dir / "thermostat_trace.json"
+                cap_n = br.cap_pairs if br.cap_pairs > 0 else 16
+                env = {
+                    "AF3_STEER_WHERE": "1",
+                    "AF3_STEER_BIAS2D_BIN": str(bias_p),
+                    "AF3_STEER_BIAS2D_SCALE": "0.5",
+                    "AF3_STEER_BIAS2D_PASS": "0:24",
+                    "AF3_STEER_BIAS2D_DIFF": "0",
+                    "AF3_STEER_ADAPT_RELEASE": "1" if br.has_positive else "0",
+                    "AF3_STEER_ADAPT_MODE": "universal",
+                    "AF3_STEER_ADAPT_REVERT_SNAP": "0",
+                    "AF3_STEER_ADAPT_CAP_PAIRS": str(cap_n),
+                    "AF3_STEER_DIAG_JSON": str(trace_p),
+                    "AF3_STEER_LIG_ASYM": lig_asym,
+                    **extra_env,
+                }
+                if self.comp_spec:
+                    env["AF3_STEER_COMP_SPEC"] = self.comp_spec
+                cifs, _ = self._run_arm(
+                    p_dir,
+                    seeds=[seed_p],
+                    samples=int(samples),
+                    recycles=24,
+                    env_vars=env,
+                    msa_max_seqs=msa_d,
+                )
+                trace = load_thermostat_trace(trace_p, p_dir / "fold.log")
+
+            stop_r = str(trace.get("stop_reason", "CAP")).upper()
+            best_rec = None
+            if cifs and stop_r not in ("ABORT_NOISE", "SNAPBACK"):
+                scored = [
+                    score_model_record(
+                        c, self.onto, chain_comp=self.chain_comp, mode=self.mode,
+                        tok_chains=self.tok_chains, tok_res=self.tok_res,
+                        pinned_exclude_pairs=pinned_pairs,
+                    )
+                    for c in cifs
+                ]
+                cf_s = [r for r in scored if is_clash_free(r)]
+                best_rec = max(cf_s or scored, key=lambda r: float(r["s_focal"]))
+
+            rmsd_t0 = 0.0
+            if best_rec is not None and t0_top is not None:
+                rmsd_t0 = round(focal_rmsd_between(best_rec, t0_top, is_conf=(self.mode == "conformation")), 2)
+
+            probe_results.append({
+                "probe": p_tag,
+                "msa_depth": msa_d,
+                "release_mode": rmode,
+                "dial": dial_v,
+                "peak": peak_v,
+                "stop": stop_r,
+                "s_focal": round(float(best_rec["s_focal"]), 4) if best_rec else -99.0,
+                "iptm_f": round(float(best_rec["iptm_focal"]), 3) if best_rec else 0.0,
+                "pae_f": round(float(best_rec["pae_min_focal"]), 2) if best_rec else 31.75,
+                "rmsd_t0": rmsd_t0,
+                "clash": (0 if (best_rec and is_clash_free(best_rec)) else 1),
+                "cif": str(best_rec["cif"]) if best_rec else None,
+            })
+
+        valid_probes = [p for p in probe_results if p["cif"] and p["clash"] == 0]
+        best_p = max(valid_probes, key=lambda x: x["s_focal"]) if valid_probes else (probe_results[0] if probe_results else None)
+
+        # Auto-refine any novel shallow-MSA winner on FULL MSA so rankings stay calibrated
+        full_msa_val: Optional[Dict[str, Any]] = None
+        t0_sf = float(t0_top["s_focal"]) if t0_top else 0.0
+        if (
+            best_p is not None
+            and best_p["cif"]
+            and best_p["msa_depth"] is not None
+            and (best_p["rmsd_t0"] > 1.5 or best_p["s_focal"] > t0_sf)
+        ):
+            seed_mat_w, n_pos_w, _ = build_smooth_gaussian_bias(
+                Path(best_p["cif"]), self.tok_chains, self.tok_res, self.chain_comp, peak=3.0
+            )
+            if n_pos_w > 0:
+                val_dir = scan_dir / "full_msa_validation"
+                val_seed = self.next_seed
+                self.next_seed += 1
+                val_cifs, val_trace = self._run_warmup_hold_refine(
+                    ref_dir=val_dir,
+                    seed_mat=seed_mat_w,
+                    seed_b=val_seed,
+                    samples=max(int(samples), 2),
+                    hold_passes=4,
+                    refine_recycles=24,
+                    lig_asym=lig_asym,
+                    msa_max_seqs=None,
+                )
+                val_recs = []
+                for c in val_cifs:
+                    rec = score_model_record(
+                        c, self.onto, chain_comp=self.chain_comp, mode=self.mode,
+                        tok_chains=self.tok_chains, tok_res=self.tok_res,
+                        pinned_exclude_pairs=pinned_pairs,
+                    )
+                    rec["arm_tag"] = "refine"
+                    rec["trunk_id"] = f"round_{self.round_idx}_knob_fullmsa"
+                    rec["basin_id"] = f"knob_fullmsa_r{self.round_idx}"
+                    rec["is_conv"] = True
+                    rec["reverted_to_peak"] = False
+                    rec["stop_reason"] = str(val_trace.get("stop_reason", "WARMUP_CLEAN_TAIL"))
+                    self._scored_cache[str(c)] = rec
+                    self.records_meta.append({
+                        "cif": str(c),
+                        "arm_tag": "refine",
+                        "trunk_id": rec["trunk_id"],
+                        "basin_id": rec["basin_id"],
+                        "is_conv": True,
+                        "reverted_to_peak": False,
+                        "stop_reason": rec["stop_reason"],
+                    })
+                    val_recs.append(rec)
+                if val_recs:
+                    cf_v = [r for r in val_recs if is_clash_free(r)]
+                    top_v = max(cf_v or val_recs, key=lambda r: float(r["s_focal"]))
+                    self.basin_cifs[f"knob_fullmsa_r{self.round_idx}"] = str(top_v["cif"])
+                    full_msa_val = {
+                        "basin_id": f"knob_fullmsa_r{self.round_idx}",
+                        "s_focal": round(float(top_v["s_focal"]), 4),
+                        "iptm_f": round(float(top_v["iptm_focal"]), 3),
+                        "cif": str(top_v["cif"]),
+                    }
+        elif best_p is not None and best_p["cif"]:
+            self.basin_cifs[f"knob_best_r{self.round_idx}"] = str(best_p["cif"])
+
+        full_report = {
+            "round": self.round_idx,
+            "n_probes": len(probe_results),
+            "probes": probe_results,
+            "best_probe": best_p,
+            "full_msa_validation": full_msa_val,
+        }
+        (self.out_dir / "knob_scan.json").write_text(json.dumps(full_report, indent=2))
+        self.round_history.append({
+            "round": self.round_idx,
+            "tag": "scan_knobs",
+            "n_probes": len(probe_results),
+            "full_msa_validated": bool(full_msa_val),
+        })
+        self.save()
+
+        # Return compact (<250-token) sensitivity summary
+        summary = {
+            "n_probes": len(probe_results),
+            "best": (
+                {
+                    "msa": best_p["msa_depth"] or "full",
+                    "release": best_p["release_mode"],
+                    "dial": best_p["dial"],
+                    "peak": best_p["peak"],
+                    "iptm_f": best_p["iptm_f"],
+                    "s_focal": best_p["s_focal"],
+                    "rmsd_t0": best_p["rmsd_t0"],
+                }
+                if best_p
+                else None
+            ),
+            "full_msa_validated": bool(full_msa_val),
+            "full_msa_basin": full_msa_val["basin_id"] if full_msa_val else None,
+            "n_valid": len(valid_probes),
+        }
+        return summary
+
+    def steer_hypotheses(
+        self,
+        spec_or_hypotheses: Union[str, Path, Dict[str, Any], Sequence[Dict[str, Any]]],
+        exclude: Optional[Sequence[Any]] = None,
+        provenance: str = "",
+        thermostat: Optional[Dict[str, Any]] = None,
+        use_cumulative_excl: bool = False,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """Clean wrapper over `step_round` accepting a SteerSpec or list of hypothesis dicts."""
+        if isinstance(spec_or_hypotheses, (list, tuple)):
+            spec: Union[str, Path, Dict[str, Any]] = {
+                "round_tag": f"hyp_r{self.round_idx + 1}",
+                "provenance": provenance,
+                "exclude": list(exclude or []),
+                "hypotheses": list(spec_or_hypotheses),
+                "thermostat": dict(thermostat or {}),
+            }
+        else:
+            spec = load_spec(spec_or_hypotheses)
+            if exclude:
+                spec["exclude"] = list(spec.get("exclude") or []) + list(exclude)
+            if provenance and not spec.get("provenance"):
+                spec["provenance"] = provenance
+            if thermostat:
+                merged_t = dict(spec.get("thermostat") or {})
+                merged_t.update(thermostat)
+                spec["thermostat"] = merged_t
+        return self.step_round(spec, use_cumulative_excl=use_cumulative_excl, dry_run=dry_run)
+
+    def exclude_region(
+        self,
+        select: Union[str, Sequence[str]],
+        weight: float = -10.0,
+        sustained: bool = False,
+        permanent: bool = True,
+        round_tag: str = "excl_step",
+        use_cumulative_excl: bool = True,
+    ) -> Dict[str, Any]:
+        """Exclude a physical or trap region (pinning into `pinned_excl_mat` if permanent) and step one round."""
+        if not self.initialized:
+            self.init_t0()
+        spec = {
+            "round_tag": round_tag,
+            "provenance": f"exclude_region({select})",
+            "exclude": [
+                {
+                    "select": select,
+                    "weight": float(weight),
+                    "sustained": bool(sustained),
+                    "permanent": bool(permanent),
+                }
+            ],
+        }
+        return self.step_round(spec, use_cumulative_excl=use_cumulative_excl)
+
+    def steer_conformation(
+        self,
+        dial: float = 0.6,
+        domains: Optional[Sequence[str]] = None,
+        hinge_loop: str = "",
+        latch_exclude: float = -8.0,
+        round_tag: str = "conf_step",
+    ) -> Dict[str, Any]:
+        """Step one conformational / hinge-switching round."""
+        if not self.initialized:
+            self.init_t0()
+        conf_cfg: Dict[str, Any] = {
+            "dial": float(dial),
+            "latch_exclude": float(latch_exclude),
+        }
+        if domains:
+            conf_cfg["domains"] = list(domains)
+        if hinge_loop:
+            conf_cfg["hinge_loop"] = str(hinge_loop)
+        spec = {
+            "round_tag": round_tag,
+            "provenance": f"steer_conformation(dial={dial})",
+            "conformation": conf_cfg,
+        }
+        return self.step_round(spec, use_cumulative_excl=False)
+
+    def import_cross_model(
+        self,
+        model_name: str,
+        pred_path: Union[str, Path],
+    ) -> Dict[str, Any]:
+        """Import external model predictions (Boltz-2, OpenFold3, Protenix, etc.) into session."""
+        if not self.initialized:
+            self.init_t0()
+        p = Path(pred_path).expanduser().resolve()
+        try:
+            from .cross_model import import_external_predictions  # type: ignore
+
+            recs = import_external_predictions(
+                p, self.onto, model_name=model_name, chain_comp=self.chain_comp
+            )
+        except Exception:
+            cifs = [p] if p.is_file() else sorted(p.rglob("*.cif"))
+            recs = []
+            for cp in cifs:
+                r = score_model_record(
+                    cp, self.onto, chain_comp=self.chain_comp, mode=self.mode,
+                    tok_chains=self.tok_chains, tok_res=self.tok_res,
+                    pinned_exclude_pairs=self._pinned_exclude_pairs() or None,
+                )
+                r["model"] = model_name
+                r["arm_tag"] = f"xmodel_{model_name}"
+                r["basin_id"] = f"xmodel_{model_name}"
+                recs.append(r)
+
+        stripped = [{k: v for k, v in r.items() if not k.startswith("_")} for r in recs]
+        self.external_records[model_name] = stripped
+        if stripped:
+            cf = [r for r in stripped if is_clash_free(r)]
+            best = max(cf or stripped, key=lambda r: float(r.get("s_focal", r.get("conf_score", 0.0))))
+            self.basin_cifs[f"xmodel_{model_name}"] = str(best["cif"])
+        self.save()
+        return {
+            "model": model_name,
+            "n_imported": len(stripped),
+            "best_cif": self.basin_cifs.get(f"xmodel_{model_name}"),
+        }
+
+    def cross_model_consensus(self) -> Dict[str, Any]:
+        """Compute cross-model structural consensus & propose orthogonal `seed_cif` hypotheses."""
+        if not self.initialized:
+            self.init_t0()
+        primary_recs = self.all_scored_records()
+        records_by_model: Dict[str, List[Dict[str, Any]]] = {self.model: primary_recs}
+        for mname, ext_list in self.external_records.items():
+            rehydrated: List[Dict[str, Any]] = []
+            for r in ext_list:
+                cp = Path(str(r.get("cif", "")))
+                if cp.exists():
+                    sc = self._score_cached({"cif": str(cp), "arm_tag": f"xmodel_{mname}", "basin_id": f"xmodel_{mname}"})
+                    sc["model"] = mname
+                    rehydrated.append(sc)
+                else:
+                    rehydrated.append(dict(r))
+            records_by_model[mname] = rehydrated
+
+        try:
+            from .cross_model import cross_model_consensus as _xm_cons  # type: ignore
+
+            cons = _xm_cons(
+                records_by_model,
+                self.onto,
+                tok_chains=self.tok_chains,
+                tok_res=self.tok_res,
+                chain_comp=self.chain_comp,
+                is_conf=(self.mode == "conformation"),
+                primary_model=self.model,
+            )
+        except Exception:
+            # Pure-geometry fallback consensus across models
+            flat: List[Tuple[str, Dict[str, Any]]] = [
+                (m, r) for m, rlist in records_by_model.items() for r in rlist if is_clash_free(r)
+            ]
+            cif_support: Dict[str, Dict[str, Any]] = {}
+            seed_hyps: List[Dict[str, Any]] = []
+            prim_top = max(primary_recs, key=lambda r: float(r.get("s_focal", 0.0))) if primary_recs else None
+            for i, (mi, ri) in enumerate(flat):
+                sup_models = {mi}
+                for j, (mj, rj) in enumerate(flat):
+                    if i == j or mj == mi:
+                        continue
+                    if focal_rmsd_between(ri, rj, is_conf=(self.mode == "conformation")) <= 3.5:
+                        sup_models.add(mj)
+                if len(sup_models) >= 2:
+                    cif_support[str(ri["cif"])] = {
+                        "n_models": len(sup_models),
+                        "models": sorted(sup_models),
+                        "bonus": round(0.04 * min(len(sup_models) - 1, 3), 4),
+                    }
+            for mname, rlist in records_by_model.items():
+                if mname == self.model or not rlist:
+                    continue
+                best_e = max(rlist, key=lambda r: float(r.get("s_focal", 0.0)))
+                if prim_top is None or focal_rmsd_between(best_e, prim_top, is_conf=(self.mode == "conformation")) > 3.0:
+                    seed_hyps.append({
+                        "id": f"seed_from_{mname}",
+                        "seed_cif": str(best_e["cif"]),
+                        "release_mode": "warmup_hold",
+                        "hold_passes": 4,
+                    })
+            cons = {
+                "models": sorted(records_by_model.keys()),
+                "cif_support": cif_support,
+                "seed_hypotheses": seed_hyps,
+            }
+
+        (self.out_dir / "cross_model_consensus.json").write_text(json.dumps(cons, indent=2))
+        return cons
+
+    def adjudicate(
+        self,
+        auto_match_seeds: bool = False,
+        refine_seeds: Sequence[int] = (71, 72),
+    ) -> Dict[str, Any]:
+        """Final biophysical + physics + multi-seed adjudication of competing basins."""
+        if not self.initialized:
+            self.init_t0()
+
+        xm_support = self.cross_model_consensus() if self.external_records else None
+        pinned_pairs = self._pinned_exclude_pairs() or None
+        all_recs = self.all_scored_records()
+        adj = UniversalRanker.adjudicate(
+            all_recs,
+            self.onto,
+            tok_chains=self.tok_chains,
+            tok_res=self.tok_res,
+            chain_comp=self.chain_comp,
+            pinned_exclude_pairs=pinned_pairs,
+            cross_model_support=xm_support,
+            is_conf=(self.mode == "conformation"),
+        )
+
+        if auto_match_seeds and adj.get("recommend_self_refine"):
+            to_ref = [b for b in adj["recommend_self_refine"] if b in self.basin_cifs][:2]
+            if to_ref:
+                self.self_refine(basins=to_ref, seeds=refine_seeds)
+                all_recs = self.all_scored_records()
+                xm_support = self.cross_model_consensus() if self.external_records else None
+                adj = UniversalRanker.adjudicate(
+                    all_recs,
+                    self.onto,
+                    tok_chains=self.tok_chains,
+                    tok_res=self.tok_res,
+                    chain_comp=self.chain_comp,
+                    pinned_exclude_pairs=pinned_pairs,
+                    cross_model_support=xm_support,
+                    is_conf=(self.mode == "conformation"),
+                )
+
+        (self.out_dir / "adjudication.json").write_text(json.dumps(adj, indent=2))
+        (self.out_dir / "clusters.json").write_text(
+            json.dumps(
+                {
+                    "target": self.tname,
+                    "M1": adj["M1"],
+                    "B5": adj["B5"],
+                    "clusters": adj["clusters"],
+                    "radii": adj["radii"],
+                },
+                indent=2,
+            )
+        )
+        summary = {
+            "target": self.tname,
+            "model": self.model,
+            "mode": self.mode,
+            "focal": self.onto["focal_chains"],
+            "partner": self.onto["partner_chains"],
+            "cofactors_protected": [c["id"] for c in self.onto["cofactors"]],
+            "comp_spec": self.comp_spec,
+            "rounds_completed": self.round_idx,
+            "round_history": self.round_history,
+            **adj,
+        }
+        (self.out_dir / "steer_summary.json").write_text(json.dumps(summary, indent=2))
+        self.diagnose()
+        return adj
+
     def diagnose(self) -> Dict[str, Any]:
         """Build & persist compact `<out>/steer_diagnostics.json`."""
         compiler = self._get_compiler()
@@ -1004,6 +2106,8 @@ class SteerSession:
             compiler=compiler,
             excl_mat=self.excl_mat,
             visited_partner_tokens=visited_partner,
+            regime=self.regime_info or None,
+            basin_atlas=self.basin_atlas or None,
         )
         (self.out_dir / self.DIAG_FILE).write_text(json.dumps(packet, indent=2))
         return packet

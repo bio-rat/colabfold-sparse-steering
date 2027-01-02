@@ -473,8 +473,9 @@ def _recommend_next_actions(
     branches: Sequence[Dict[str, Any]],
     masked_surf_frac: float,
     unvisited_patches: Sequence[Dict[str, Any]],
+    regime_code: Optional[str] = None,
 ) -> List[str]:
-    """Generate 1-3 concrete, deterministic next_actions from causal telemetry."""
+    """Generate 1-3 concrete, deterministic next_actions from causal telemetry & regime."""
     actions: List[str] = []
     validated_ids = [
         b["id"] for b in branches if b.get("why", {}).get("code") == "VALIDATED_BY_UNBIASED_TRUNK"
@@ -507,7 +508,16 @@ def _recommend_next_actions(
             actions.append(f"Reject {bid} (weak unbiased physics); try alternative biological patch")
 
     if not actions:
-        if t0_entry and t0_entry.get("iptm_f", 0.0) >= 0.80 and t0_entry.get("pae_f", 99.0) <= 3.0 and t0_entry.get("clash", 0) == 0:
+        rc = (regime_code or "").upper()
+        if "SOLVED" in rc:
+            actions.append("Regime SOLVED: verify biological interface or stop (do not over-steer)")
+        elif "REGIME_I" in rc or "STOCHASTIC" in rc:
+            actions.append("Regime I (Stochastic): run expand_t0(seeds=[45..52]) + adjudicate()")
+        elif "ORPHAN" in rc or "LOW_MSA" in rc:
+            actions.append("Low-MSA orphan: run scan_basins(surface_scan='pca_octants') + cross_model")
+        elif "REGIME_II" in rc or "LOCKED" in rc:
+            actions.append("Regime II (Locked): exclude T0 trap + branch biological hypotheses or scan_basins")
+        elif t0_entry and t0_entry.get("iptm_f", 0.0) >= 0.80 and t0_entry.get("pae_f", 99.0) <= 3.0 and t0_entry.get("clash", 0) == 0:
             actions.append("T0 is already high-confidence & clash-free; verify biological site or stop")
         elif unvisited_patches:
             top_p = unvisited_patches[0]["select"]
@@ -534,8 +544,10 @@ def build_diagnostic_packet(
     compiler: BioPriorCompiler,
     excl_mat: Optional[np.ndarray] = None,
     visited_partner_tokens: Optional[Set[int]] = None,
+    regime: Optional[Any] = None,
+    basin_atlas: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Assemble the compact (<350-token) `steer_diagnostics.json` packet."""
+    """Assemble the compact (<380-token) `steer_diagnostics.json` packet."""
     focal = list(onto.get("focal_chains", []))
     partner = list(onto.get("partner_chains", []))
     cofs = [
@@ -556,7 +568,7 @@ def build_diagnostic_packet(
         rmsd_t0 = 0.0
         if t0_rec is not None and rec["cif"] != t0_rec["cif"]:
             rmsd_t0 = round(focal_rmsd_between(rec, t0_rec, is_conf=(mode == "conformation")), 1)
-        out = {
+        out: Dict[str, Any] = {
             "id": str(rec.get("basin_id") or rec.get("arm_tag") or label_fallback),
             "score": round(float(rec.get("s_m1", rec.get("s_focal", 0.0))), 3),
             "iptm_f": round(float(rec.get("iptm_focal", 0.0)), 2),
@@ -568,10 +580,18 @@ def build_diagnostic_packet(
             "rmsd_t0": rmsd_t0,
             "contacts": contacts,
         }
+        if rec.get("ipsae") is not None:
+            out["ipsae"] = round(float(rec["ipsae"]), 2)
         return out
 
     m1_entry = _summarize_pose(ranked.get("M1"), "m1")
     t0_entry = _summarize_pose(t0_rec, "t0_m1")
+
+    regime_code: Optional[str] = None
+    if isinstance(regime, dict):
+        regime_code = str(regime.get("regime") or regime.get("code") or "") or None
+    elif isinstance(regime, str) and regime.strip():
+        regime_code = regime.strip()
 
     # Compute masked_surf_frac and unvisited exposed conserved patches
     exp_partner = compiler._exposed_partner_tokens(sasa_thr=0.20)
@@ -590,7 +610,7 @@ def build_diagnostic_packet(
     ]
 
     next_actions = _recommend_next_actions(
-        m1_entry, t0_entry, branch_diags, masked_surf_frac, unvisited_patches
+        m1_entry, t0_entry, branch_diags, masked_surf_frac, unvisited_patches, regime_code=regime_code
     )
 
     packet: Dict[str, Any] = {
@@ -612,4 +632,8 @@ def build_diagnostic_packet(
         },
         "next_actions": next_actions,
     }
+    if regime_code:
+        packet["regime"] = regime_code
+    if basin_atlas:
+        packet["basin_atlas"] = list(basin_atlas)[:5]
     return packet

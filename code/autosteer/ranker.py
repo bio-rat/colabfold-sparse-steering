@@ -55,13 +55,43 @@ def is_clash_free(rec: Dict[str, Any]) -> bool:
     )
 
 
+def _fallback_pdockq(c45: int, plddt_focal: float) -> float:
+    """Lightweight Brysbaert/Bryant pDockQ approximation when physics_metrics is unavailable."""
+    if c45 <= 0:
+        return 0.0
+    x = float(plddt_focal) * math.log10(max(1.0, float(c45)))
+    val = 0.724 / (1.0 + math.exp(-0.052 * (x - 152.611))) + 0.018
+    return round(float(np.clip(val, 0.0, 1.0)), 4)
+
+
+def _compute_excl_violation_pairs(
+    cif_path: Path,
+    tok_chains: Optional[Sequence[str]],
+    tok_res: Optional[Sequence[int]],
+    chain_comp: Optional[Dict[str, int]],
+    pinned_exclude_pairs: Optional[Sequence[Tuple[int, int]]],
+) -> float:
+    if not pinned_exclude_pairs or not tok_chains or not tok_res or not chain_comp:
+        return 0.0
+    if not Path(cif_path).exists():
+        return 0.0
+    obs = extract_exact2d_pairs(Path(cif_path), tok_chains, tok_res, chain_comp, cutoff=5.0)
+    if not obs:
+        return 0.0
+    excl_set = {(min(int(i), int(j)), max(int(i), int(j))) for i, j in pinned_exclude_pairs}
+    return round(len(obs & excl_set) / float(len(obs)), 4)
+
+
 def score_model_record(
     cif_path: Path,
     onto: Dict[str, Any],
     chain_comp: Optional[Dict[str, int]] = None,
     mode: str = "coupled",
+    tok_chains: Optional[Sequence[str]] = None,
+    tok_res: Optional[Sequence[int]] = None,
+    pinned_exclude_pairs: Optional[Sequence[Tuple[int, int]]] = None,
 ) -> Dict[str, Any]:
-    """Parse mmCIF + summary confidences and compute universal focal + clash metrics."""
+    """Parse mmCIF + summary confidences and compute universal focal + clash + physics metrics."""
     cif_p = Path(cif_path)
     sum_path = cif_p.with_name(cif_p.stem + "_summary_confidences.json")
     conf = json.loads(sum_path.read_text()) if sum_path.exists() else {}
@@ -221,7 +251,7 @@ def score_model_record(
             focal_chain_rgs.append(float(np.sqrt(np.mean(np.sum((pts_fc - c_fc) ** 2, axis=-1)))))
     focal_rg = float(np.median(focal_chain_rgs)) if focal_chain_rgs else 10.0
 
-    return {
+    rec: Dict[str, Any] = {
         "cif": str(cif_p),
         "trunk_id": trunk_id_from_cif(cif_p),
         "has_clash": has_clash,
@@ -247,6 +277,49 @@ def score_model_record(
         "_focal_xyz": focal_xyz,
         "_focal_ca_map": focal_ca_map,
     }
+
+    # Enrich with deterministic interface physics metrics when sibling module is available
+    phys_enriched = False
+    try:
+        from .physics_metrics import score_interface_physics  # type: ignore
+
+        phys = score_interface_physics(
+            cif_p,
+            onto,
+            chain_comp=cmap,
+            tok_chains=tok_chains,
+            tok_res=tok_res,
+            pinned_exclude_pairs=pinned_exclude_pairs,
+        )
+        if isinstance(phys, dict):
+            for k in (
+                "ipsae", "ipsae_min", "ilis", "lis", "pdockq", "pdockq2",
+                "pb_lite_valid", "geometry_valid", "excl_violation",
+                "pocket_enclosure", "pae_source", "flags",
+            ):
+                if k in phys:
+                    rec[k] = phys[k]
+            phys_enriched = True
+    except Exception:
+        phys_enriched = False
+
+    if not phys_enriched:
+        rec["ipsae"] = None
+        rec["ipsae_min"] = None
+        rec["ilis"] = None
+        rec["lis"] = None
+        rec["pdockq"] = _fallback_pdockq(c45, plddt_focal) if not is_conf else 0.0
+        rec["pdockq2"] = rec["pdockq"]
+        rec["pb_lite_valid"] = bool((not poly_clash) and n_clash_eff == 0)
+        rec["geometry_valid"] = bool(not poly_clash)
+        rec["excl_violation"] = _compute_excl_violation_pairs(
+            cif_p, tok_chains, tok_res, cmap, pinned_exclude_pairs
+        )
+        rec["pocket_enclosure"] = 0.0
+        rec["pae_source"] = "summary_only"
+        rec["flags"] = []
+
+    return rec
 
 
 def score_trunk_consensus_and_evt(
@@ -347,19 +420,48 @@ class UniversalRanker:
         s_rank = np.empty(n, dtype=np.float64)
         c_size = np.ones(n, dtype=np.int32)
         c_id_of = np.zeros(n, dtype=np.int32)
+        c_trunks_of = np.ones(n, dtype=np.int32)
         cluster_objs: List[Dict[str, Any]] = []
         for cid, members in enumerate(clusters):
             sz = len(members)
             cb = 0.0015 * math.log1p(sz)
+            all_trunks = {recs[mi]["_trunk_id"] for mi in members}
+            conv_steered_trunks = {
+                recs[mi]["_trunk_id"]
+                for mi in members
+                if recs[mi].get("arm_tag") != "arm0"
+                and bool(recs[mi].get("is_conv", False))
+                and float(recs[mi].get("excl_violation", 0.0) or 0.0) <= 0.15
+                and is_clash_free(recs[mi])
+            }
+            n_verified_trunks = len(conv_steered_trunks)
+            # Multi-seed-aware delta_EVT: attenuate EVT gap by 1 / n_cluster_trunks on verified >=3-trunk clusters
+            evt_atten_bonus = (
+                delta_evt * (1.0 - 1.0 / float(n_verified_trunks))
+                if (delta_evt > 0.0 and n_verified_trunks >= 3)
+                else 0.0
+            )
             for mi in members:
                 c_size[mi] = sz
                 c_id_of[mi] = cid
-                s_rank[mi] = recs[mi]["_s_rank_base"] + cb
+                c_trunks_of[mi] = len(all_trunks)
+                extra = (
+                    evt_atten_bonus
+                    if (
+                        recs[mi].get("arm_tag") != "arm0"
+                        and bool(recs[mi].get("is_conv", False))
+                        and float(recs[mi].get("excl_violation", 0.0) or 0.0) <= 0.15
+                    )
+                    else 0.0
+                )
+                s_rank[mi] = recs[mi]["_s_rank_base"] + cb + extra
             members_sorted = sorted(members, key=lambda idx: float(s_rank[idx]), reverse=True)
             rep = members_sorted[0]
             cluster_objs.append({
                 "cluster_id": cid,
                 "size": sz,
+                "n_trunks": len(all_trunks),
+                "n_verified_steered_trunks": n_verified_trunks,
                 "medoid_cif": recs[rep]["cif"],
                 "medoid_score": round(float(s_rank[rep]), 5),
                 "members": [recs[m]["cif"] for m in members_sorted],
@@ -503,6 +605,7 @@ class UniversalRanker:
             d["s_trunk"] = round(float(recs[idx]["_s_trunk"]), 5)
             d["cluster_id"] = int(c_id_of[idx])
             d["cluster_size"] = int(c_size[idx])
+            d["n_cluster_trunks"] = int(c_trunks_of[idx])
             return d
 
         b5_out = [_strip(ci) for ci in chosen_i[:5]]
@@ -515,4 +618,384 @@ class UniversalRanker:
             "delta_evt": round(float(delta_evt), 5),
             "m_steered": int(m_steered),
             "radii": radii,
+        }
+
+    @staticmethod
+    def _extract_cross_model_bonus(
+        rec: Dict[str, Any],
+        cross_model_support: Optional[Dict[str, Any]],
+    ) -> Tuple[float, int]:
+        """Resolve cross-model consensus bonus & supporting model count for a record."""
+        if not cross_model_support or not isinstance(cross_model_support, dict):
+            return 0.0, 1
+        cif = str(rec.get("cif", ""))
+        bid = str(rec.get("basin_id", ""))
+
+        def _parse_entry(val: Any) -> Tuple[float, int]:
+            if isinstance(val, (int, float)):
+                b = float(val)
+                return b, (2 if b > 0.0 else 1)
+            if isinstance(val, dict):
+                n_mod = int(val.get("n_models", len(val.get("models", [])) or 1))
+                if "bonus" in val:
+                    return float(val["bonus"]), max(1, n_mod)
+                if "cross_model_bonus" in val:
+                    return float(val["cross_model_bonus"]), max(1, n_mod)
+                if n_mod >= 2:
+                    return round(0.04 * min(n_mod - 1, 3), 4), n_mod
+            return 0.0, 1
+
+        for key in (cif, bid):
+            if key and key in cross_model_support:
+                return _parse_entry(cross_model_support[key])
+
+        for subkey in ("cif_support_map", "cif_support", "basin_support", "by_cif", "by_basin"):
+            sub = cross_model_support.get(subkey)
+            if isinstance(sub, dict):
+                for key in (cif, bid):
+                    if key and key in sub:
+                        return _parse_entry(sub[key])
+
+        for list_key in ("consensus_clusters", "clusters", "consensus_basins"):
+            cl_list = cross_model_support.get(list_key)
+            if isinstance(cl_list, list):
+                for cl in cl_list:
+                    if not isinstance(cl, dict):
+                        continue
+                    members = cl.get("members") or cl.get("cifs") or []
+                    n_mod = int(cl.get("n_models", len(cl.get("models", [])) or 1))
+                    if n_mod >= 2 and (
+                        cif in members
+                        or cif == cl.get("medoid_cif")
+                        or (bid and bid in (cl.get("basins") or []))
+                    ):
+                        bonus = float(cl.get("bonus", 0.04 * min(n_mod - 1, 3)))
+                        return round(bonus, 4), n_mod
+        return 0.0, 1
+
+    @classmethod
+    def adjudicate(
+        cls,
+        records: Sequence[Dict[str, Any]],
+        onto: Dict[str, Any],
+        tok_chains: Optional[Sequence[str]] = None,
+        tok_res: Optional[Sequence[int]] = None,
+        chain_comp: Optional[Dict[str, int]] = None,
+        pinned_exclude_pairs: Optional[Sequence[Tuple[int, int]]] = None,
+        cross_model_support: Optional[Dict[str, Any]] = None,
+        is_conf: bool = False,
+        dist_matrix: Optional[np.ndarray] = None,
+    ) -> Dict[str, Any]:
+        """Adjudicate competing basins with trunk consensus + interface physics + biophysical vetting."""
+        recs = cls.filter_valid_records(records)
+        if not recs:
+            return {
+                "M1": None,
+                "B5": [],
+                "clusters": [],
+                "models": [],
+                "delta_evt": 0.0,
+                "m_steered": 0,
+                "radii": {},
+                "recommend_self_refine": [],
+                "evidence_ledger": [],
+            }
+
+        # Enrich real CIF records with physics_metrics / pinned_exclude_pairs when available
+        phys_fn = None
+        try:
+            from .physics_metrics import score_interface_physics  # type: ignore
+
+            phys_fn = score_interface_physics
+        except Exception:
+            phys_fn = None
+
+        for r in recs:
+            cif_p = Path(str(r.get("cif", "")))
+            if cif_p.exists():
+                if phys_fn is not None and (r.get("ipsae") is None or pinned_exclude_pairs):
+                    try:
+                        phys = phys_fn(
+                            cif_p,
+                            onto,
+                            chain_comp=chain_comp,
+                            tok_chains=tok_chains,
+                            tok_res=tok_res,
+                            pinned_exclude_pairs=pinned_exclude_pairs,
+                        )
+                        if isinstance(phys, dict):
+                            for k in (
+                                "ipsae", "ipsae_min", "ilis", "lis", "pdockq", "pdockq2",
+                                "pb_lite_valid", "geometry_valid", "excl_violation",
+                                "pocket_enclosure", "pae_source", "flags",
+                            ):
+                                if k in phys:
+                                    r[k] = phys[k]
+                    except Exception:
+                        pass
+                elif pinned_exclude_pairs and r.get("excl_violation") is None:
+                    r["excl_violation"] = _compute_excl_violation_pairs(
+                        cif_p, tok_chains, tok_res, chain_comp, pinned_exclude_pairs
+                    )
+            if r.get("excl_violation") is None and pinned_exclude_pairs and cif_p.exists():
+                r["excl_violation"] = _compute_excl_violation_pairs(
+                    cif_p, tok_chains, tok_res, chain_comp, pinned_exclude_pairs
+                )
+
+        delta_evt, m_steered = score_trunk_consensus_and_evt(recs, use_evt=True)
+        n = len(recs)
+
+        cf_all = [r for r in recs if is_clash_free(r)]
+        rg_ref = max(cf_all if cf_all else recs, key=lambda r: r["_s_trunk"])
+        rg = float(rg_ref.get("focal_rg") or compute_focal_rg(rg_ref) or 8.0)
+        r_clust = float(np.clip(0.20 * rg, 1.5, 4.0))
+        r_macro = float(np.clip(0.25 * rg, 1.5, 4.0))
+        r_fine = float(np.clip(0.15 * rg, 0.8, 1.2))
+        radii = {
+            "rg": round(rg, 3),
+            "r_clust": round(r_clust, 3),
+            "r_macro": round(r_macro, 3),
+            "r_fine": round(r_fine, 3),
+        }
+
+        if dist_matrix is not None and dist_matrix.shape == (n, n):
+            dist = np.asarray(dist_matrix, dtype=np.float64)
+        else:
+            dist = np.zeros((n, n), dtype=np.float64)
+            for i in range(n):
+                for j in range(i + 1, n):
+                    d = focal_rmsd_between(recs[i], recs[j], is_conf=is_conf)
+                    dist[i, j] = dist[j, i] = d
+
+        clusters = average_linkage_clusters(dist, r_clust)
+
+        s_adj = np.empty(n, dtype=np.float64)
+        c_size = np.ones(n, dtype=np.int32)
+        c_id_of = np.zeros(n, dtype=np.int32)
+        c_trunks_of = np.ones(n, dtype=np.int32)
+        xm_bonus_of = np.zeros(n, dtype=np.float64)
+        xm_nmod_of = np.ones(n, dtype=np.int32)
+        cluster_objs: List[Dict[str, Any]] = []
+
+        for cid, members in enumerate(clusters):
+            sz = len(members)
+            cb = 0.0015 * math.log1p(sz)
+            all_trunks = {recs[mi]["_trunk_id"] for mi in members}
+            conv_steered_trunks = {
+                recs[mi]["_trunk_id"]
+                for mi in members
+                if recs[mi].get("arm_tag") != "arm0"
+                and bool(recs[mi].get("is_conv", False))
+                and float(recs[mi].get("excl_violation", 0.0) or 0.0) <= 0.15
+                and is_clash_free(recs[mi])
+            }
+            n_verified_trunks = len(conv_steered_trunks)
+
+            for mi in members:
+                r = recs[mi]
+                c_size[mi] = sz
+                c_id_of[mi] = cid
+                c_trunks_of[mi] = len(all_trunks)
+
+                excl_v = float(r.get("excl_violation", 0.0) or 0.0)
+                pb_ok = r.get("pb_lite_valid")
+                if pb_ok is None:
+                    pb_ok = is_clash_free(r)
+
+                score = float(r["_s_rank_base"]) + cb
+
+                # In adjudicate, matched multi-seed clusters (>=3 independent clean trunks) cancel EVT penalty
+                if (
+                    delta_evt > 0.0
+                    and n_verified_trunks >= 3
+                    and r.get("arm_tag") != "arm0"
+                    and bool(r.get("is_conv", False))
+                    and excl_v <= 0.15
+                ):
+                    score += delta_evt
+
+                # Interface-specific physics blend
+                if not is_conf:
+                    if r.get("pae_source") == "full_2d" and r.get("ipsae") is not None:
+                        score += 0.12 * float(r["ipsae"]) + 0.06 * float(r.get("ilis", 0.0) or 0.0)
+                    elif r.get("pdockq") is not None:
+                        score += 0.08 * float(r["pdockq"])
+
+                # Deterministic biophysical constraint penalties
+                if excl_v > 0.20:
+                    score -= 0.35 * excl_v
+                if pb_ok is False:
+                    score -= 0.25
+
+                # Cross-model consensus bonus
+                xmb, xmn = cls._extract_cross_model_bonus(r, cross_model_support)
+                xm_bonus_of[mi] = xmb
+                xm_nmod_of[mi] = xmn
+                score += xmb
+
+                s_adj[mi] = score
+
+            members_sorted = sorted(members, key=lambda idx: float(s_adj[idx]), reverse=True)
+            rep = members_sorted[0]
+            cluster_objs.append({
+                "cluster_id": cid,
+                "size": sz,
+                "n_trunks": len(all_trunks),
+                "n_verified_steered_trunks": n_verified_trunks,
+                "rep_idx": rep,
+                "basin_id": str(recs[rep].get("basin_id") or recs[rep].get("arm_tag") or f"cluster_{cid}"),
+                "medoid_cif": recs[rep]["cif"],
+                "medoid_score": round(float(s_adj[rep]), 5),
+                "members": [recs[m]["cif"] for m in members_sorted],
+            })
+        cluster_objs.sort(key=lambda c: c["medoid_score"], reverse=True)
+
+        all_order = sorted(range(n), key=lambda i: float(s_adj[i]), reverse=True)
+        cf_order = [i for i in all_order if is_clash_free(recs[i])]
+        pool_order = cf_order if cf_order else all_order
+
+        cp_cache: Dict[int, Set[Tuple[int, int]]] = {}
+        has_grid = bool(tok_chains and tok_res and chain_comp)
+
+        def _get_pairs(i: int) -> Set[Tuple[int, int]]:
+            if i not in cp_cache:
+                if has_grid and Path(str(recs[i]["cif"])).exists():
+                    try:
+                        cp_cache[i] = extract_exact2d_pairs(
+                            Path(recs[i]["cif"]), tok_chains or (), tok_res or (), chain_comp or {}, cutoff=5.0
+                        )
+                    except Exception:
+                        cp_cache[i] = set()
+                else:
+                    cp_cache[i] = set()
+            return cp_cache[i]
+
+        def _is_macro_distinct(i: int, chosen: List[int]) -> bool:
+            for ci in chosen:
+                d = dist[i, ci]
+                if d >= r_macro:
+                    continue
+                if d >= r_fine and has_grid:
+                    if contact_jaccard(_get_pairs(i), _get_pairs(ci)) < 0.55:
+                        continue
+                return False
+            return True
+
+        def _is_fine_distinct(i: int, chosen: List[int]) -> bool:
+            return all(dist[i, ci] >= r_fine for ci in chosen)
+
+        m1_i = pool_order[0]
+        m1_score = float(s_adj[m1_i])
+        chosen_i: List[int] = [m1_i]
+        chosen_trunks: Set[str] = {recs[m1_i]["_trunk_id"]}
+
+        # Select macro-distinct B5
+        for i in pool_order:
+            if len(chosen_i) >= 5:
+                break
+            if i in chosen_i:
+                continue
+            if _is_macro_distinct(i, chosen_i):
+                chosen_i.append(i)
+                chosen_trunks.add(recs[i]["_trunk_id"])
+        for i in all_order:
+            if len(chosen_i) >= 5:
+                break
+            if i not in chosen_i and _is_fine_distinct(i, chosen_i):
+                chosen_i.append(i)
+        for i in all_order:
+            if len(chosen_i) >= 5:
+                break
+            if i not in chosen_i:
+                chosen_i.append(i)
+
+        # Check trunk-count balance across top-3 macro-distinct clusters
+        top_macro_clusters: List[Dict[str, Any]] = []
+        top_macro_reps: List[int] = []
+        for cobj in cluster_objs:
+            ri = int(cobj["rep_idx"])
+            if not top_macro_reps or _is_macro_distinct(ri, top_macro_reps):
+                top_macro_clusters.append(cobj)
+                top_macro_reps.append(ri)
+            if len(top_macro_clusters) >= 3:
+                break
+
+        recommend_self_refine: List[str] = []
+        for cobj in top_macro_clusters:
+            ri = int(cobj["rep_idx"])
+            bid = str(cobj["basin_id"])
+            if int(cobj["n_trunks"]) <= 1 and float(s_adj[ri]) >= m1_score - 0.08:
+                if recs[ri].get("arm_tag") != "arm0" and bid not in recommend_self_refine:
+                    recommend_self_refine.append(bid)
+
+        def _strip_adj(idx: int) -> Dict[str, Any]:
+            d = {k: v for k, v in recs[idx].items() if not k.startswith("_")}
+            d["s_m1"] = round(float(s_adj[idx]), 5)
+            d["s_adjudicated"] = round(float(s_adj[idx]), 5)
+            d["s_trunk"] = round(float(recs[idx]["_s_trunk"]), 5)
+            d["cluster_id"] = int(c_id_of[idx])
+            d["cluster_size"] = int(c_size[idx])
+            d["n_cluster_trunks"] = int(c_trunks_of[idx])
+            d["cross_model_bonus"] = round(float(xm_bonus_of[idx]), 4)
+            d["cross_model_n"] = int(xm_nmod_of[idx])
+            return d
+
+        b5_out = [_strip_adj(ci) for ci in chosen_i[:5]]
+        models_out = [_strip_adj(i) for i in all_order]
+
+        evidence_ledger: List[Dict[str, Any]] = []
+        for rank_k, entry in enumerate(b5_out, start=1):
+            excl_v = float(entry.get("excl_violation", 0.0) or 0.0)
+            pb_ok = entry.get("pb_lite_valid", True)
+            n_tr = int(entry.get("n_cluster_trunks", 1))
+            xm_n = int(entry.get("cross_model_n", 1))
+            bid = str(entry.get("basin_id") or entry.get("arm_tag") or f"b{rank_k}")
+            if excl_v > 0.20:
+                verdict = "DEMOTED_EXCL_VIOLATION"
+            elif pb_ok is False:
+                verdict = "DEMOTED_PB_LITE"
+            elif xm_n >= 2:
+                verdict = "CROSS_MODEL_CONFIRMED"
+            elif entry.get("arm_tag") != "arm0" and n_tr >= 3:
+                verdict = "MULTI_SEED_CONFIRMED"
+            elif bid in recommend_self_refine:
+                verdict = "NEEDS_SELF_REFINE"
+            elif entry.get("arm_tag") == "arm0":
+                verdict = "BASELINE_T0"
+            else:
+                verdict = "CANDIDATE"
+
+            evidence_ledger.append({
+                "rank": rank_k,
+                "basin_id": bid,
+                "cif": entry["cif"],
+                "arm_tag": entry.get("arm_tag", ""),
+                "s_adjudicated": entry["s_adjudicated"],
+                "s_trunk": entry["s_trunk"],
+                "iptm_focal": entry.get("iptm_focal", 0.0),
+                "pae_min_focal": entry.get("pae_min_focal", 15.0),
+                "ipsae": entry.get("ipsae"),
+                "ilis": entry.get("ilis"),
+                "pdockq": entry.get("pdockq"),
+                "pb_lite_valid": pb_ok,
+                "excl_violation": round(excl_v, 3),
+                "cross_model_bonus": entry["cross_model_bonus"],
+                "n_trunks": n_tr,
+                "cluster_size": entry["cluster_size"],
+                "flags": list(entry.get("flags") or []),
+                "verdict": verdict,
+            })
+
+        # Remove internal rep_idx before returning clusters
+        clean_clusters = [{k: v for k, v in c.items() if k != "rep_idx"} for c in cluster_objs]
+        return {
+            "M1": b5_out[0],
+            "B5": b5_out,
+            "clusters": clean_clusters,
+            "models": models_out,
+            "delta_evt": round(float(delta_evt), 5),
+            "m_steered": int(m_steered),
+            "radii": radii,
+            "recommend_self_refine": recommend_self_refine,
+            "evidence_ledger": evidence_ledger,
         }

@@ -176,9 +176,13 @@ def parse_job_ontology(
     pep_chains = [p["id"] for p in prots if p["length"] < 35]
     non_pep_prots = [p for p in prots if p["length"] >= 35]
 
+    na_chains = [p["id"] for p in polymers if p["kind"] in ("rna", "dna")]
     mobile_binders: List[str] = []
     if len(polymers) >= 2:
-        if pep_chains and non_pep_prots and not ab_chains:
+        if has_nucleic and not steered_ligs and na_chains and prots:
+            # Protein-nucleic-acid cut: nucleic acid is focal, all protein subunits are partner
+            mobile_binders = list(na_chains)
+        elif pep_chains and non_pep_prots and not ab_chains:
             mobile_binders = list(pep_chains)
         elif ab_chains and ag_chains:
             mobile_binders = list(ab_chains)
@@ -452,6 +456,8 @@ def infer_rigid_components(top_cif: Path, onto: Dict[str, Any]) -> Tuple[List[Li
                 tau_gap = 0.5 * (hi + lo)
 
     edges.sort(key=lambda x: -x[0])
+    focal_set = set(onto.get("focal_chains", []))
+    partner_set = set(onto.get("partner_chains", []))
     parent = {c: c for c in poly_ids}
     n_comp = len(poly_ids)
 
@@ -461,7 +467,29 @@ def infer_rigid_components(top_cif: Path, onto: Dict[str, Any]) -> Tuple[List[Li
             x = parent[x]
         return x
 
+    def _is_cross_role(x: str, y: str) -> bool:
+        if not focal_set or not partner_set:
+            return False
+        return (x in focal_set and y in partner_set) or (x in partner_set and y in focal_set)
+
+    # Recompute spectral-gap threshold on same-role edges when >=2 same-role edges exist
+    sr_vals = sorted((e[0] for e in edges if not _is_cross_role(e[1], e[2])), reverse=True)
+    if len(sr_vals) >= 2:
+        tau_gap = 0.18
+        best_lgap = 0.35
+        for k in range(len(sr_vals) - 1):
+            hi, lo = sr_vals[k], sr_vals[k + 1]
+            if 0.08 <= hi <= 0.55:
+                lgap = math.log((hi + 0.02) / (lo + 0.02))
+                if lgap > best_lgap:
+                    best_lgap = lgap
+                    tau_gap = 0.5 * (hi + lo)
+    elif sr_vals:
+        tau_gap = 0.18
+
     for aff, a, b in edges:
+        if _is_cross_role(a, b):
+            continue
         if aff < tau_gap or n_comp <= 2:
             break
         ra, rb = find(a), find(b)
@@ -642,14 +670,17 @@ def compute_relative_sasa(
     tok_res: Sequence[int],
     tok_comps: Optional[Sequence[str]] = None,
     polymer_chains: Optional[Set[str]] = None,
+    focal_chains: Optional[Set[str]] = None,
     probe_radius: float = 1.4,
     n_sphere: int = 64,
 ) -> np.ndarray:
     """Compute per-token relative SASA in [0, 1] using Shrake-Rupley on heavy atoms.
 
-    Non-polymer (ligand/cofactor) tokens receive 1.0. For polymer tokens, per-chain
-    isolation is used (matching monomeric receptor exposure before docking) so a ligand
-    bound at T0 does not artificially bury its own pocket!
+    Non-polymer (ligand/cofactor) tokens receive 1.0. When `focal_chains` is provided,
+    polymer heavy atoms are grouped into two role assemblies (`focal_assembly` vs
+    `partner_assembly`) so obligate multi-subunit partner cores are accurately buried,
+    exposed quaternary grooves stay exposed, and a docked focal binder/ligand at T0
+    never artificially buries its own receptor pocket.
     """
     n_tok = len(tok_chains)
     rel_sasa = np.ones(n_tok, dtype=np.float32)
@@ -658,13 +689,18 @@ def compute_relative_sasa(
 
     xyz, _, atom_tok = map_atoms_to_tokens(atoms, tok_chains, tok_res)
     sphere = _fibonacci_sphere(n_sphere)
-    # Group heavy atoms by polymer chain so each polymer's intrinsic surface exposure is measured
+    # Group heavy atoms by role assembly (focal vs partner) when focal_chains is provided,
+    # otherwise fall back to per-chain isolation.
     chain_atoms: Dict[str, List[int]] = {}
     for k, a in enumerate(atoms):
         c = a["chain"]
         if polymer_chains is None or c in polymer_chains:
             if a.get("group", "ATOM") == "ATOM":
-                chain_atoms.setdefault(c, []).append(k)
+                if focal_chains is not None:
+                    grp = "focal" if c in focal_chains else "partner"
+                else:
+                    grp = c
+                chain_atoms.setdefault(grp, []).append(k)
 
     tok_asa = np.zeros(n_tok, dtype=np.float64)
     tok_seen = np.zeros(n_tok, dtype=bool)

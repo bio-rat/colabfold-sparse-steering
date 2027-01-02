@@ -10,165 +10,189 @@ description: >-
   without peeking at ground-truth structures.
 ---
 
-# AF3-Tier Attention Steering (Unified `autosteer` Agent Skill)
+# AF3-Tier Attention Steering (Toolbelt v2 Closed-Loop Skill)
 
-Steer AlphaFold3-class co-folding models at inference time by injecting a sparse
-2D Pairformer triangle-attention logit bias $B \in \mathbb{R}^{N \times N}$ —
-**zero extra weights, zero retraining, zero coordinate restraints**.
+Steer AlphaFold3-class co-folding models (`openbind0`, `openfold3`, `boltz2`,
+`protenix2`, `esmfold2`, `rosettafold3`, `chai1`, `intellifold2`) at inference
+time by injecting a sparse 2D Pairformer triangle-attention logit bias
+$B \in \mathbb{R}^{N \times N}$ — **zero extra weights, zero retraining, zero
+coordinate restraints**.
 
-All steering workflows share one persisted engine (`code/autosteer/session.py`
-via `code/steer_af3.py`) and one `<350`-token telemetry contract
-(`steer_diagnostics.json`):
-- **AI-Agent Closed-Loop Steering (`init` → `step --spec` → `refine` → `rank`):**
-  Inspect unsteered `T0`, write declarative 10-line `SteerSpec` YAML files with
-  symbolic biological selectors and isolated `hypotheses`, read causal
-  `why.code` diagnostics after every round, and lock Top-1 via unbiased
-  multi-seed self-refinement.
-- **Blind / Guided Basin Peeling (`auto [--spec base.yaml]`):**
-  Run `auto_peel` for high-throughput blind discovery across many targets, or
-  `guided_peel` (`auto --spec`) to pin biological exclusions/priors while
-  peeling alternate basins inside the valid biological subspace.
+All workflows share one persisted session (`code/autosteer/session.py` via
+`code/steer_af3.py`), one compact `<380`-token telemetry contract
+(`steer_diagnostics.json`), and one biophysical adjudication engine
+(`adjudicate`).
 
 Read references only as needed:
 - [references/knobs_and_thermostat.md](references/knobs_and_thermostat.md) —
-  exact bias values, `mw_cap` capacity normalization, `why.code` causal table,
-  `AF3_STEER_DIAG_JSON`, and CLI reference.
+  complete CLI reference, `release_mode` (`adaptive` vs. `warmup_hold`),
+  `mw_cap` thermostat, `why.code` causal table, and adjudication scoring.
 - [references/biology_priors.md](references/biology_priors.md) —
-  symbolic bio-selectors and leak-free sequence/literature priors by modality.
+  symbolic bio-selectors, permanent exclusions, and per-category playbooks.
 
 ---
 
-## Closed-Loop Agent Protocol
+## Two-Regime Closed-Loop Agent Protocol
 
-### Step 1 — Initialize Unsteered Baseline (`T0`)
-Always fold an unsteered baseline first (`3` seeds × `5` samples = `15` models).
-Never steer blind before inspecting `steer_diagnostics.json`.
+### Step 1 — Initialize `T0`, Probe Biology & Gather Public Literature
+Always fold an unsteered `T0` baseline first (`3` seeds × `5` samples = `15`
+models), then run `probe-bio` and `search-lit`. Production runs are unrestricted
+by default; add `--blind-eval --exclude-ids <IDS> --cutoff-date <YYYY-MM-DD>`
+only when running blind benchmark evaluations.
 
 ```bash
 python3 code/steer_af3.py init --job target.json --out run_dir --seeds 42,43,44 --samples 5
+python3 code/steer_af3.py probe-bio --out run_dir --online
+python3 code/steer_af3.py search-lit --out run_dir --query "<protein/family binding site mutagenesis>"
 ```
 
-This creates `run_dir/session_state.json`, computes `T0` per-residue SASA,
-pLDDT, MSA conservation, and rigid components, and writes
-`run_dir/steer_diagnostics.json`.
+This creates `session_state.json`, computes role-assembled `T0` SASA, rigid
+components (never merging focal and partner roles), biophysical flags, regime
+classification (`biology_dossier.json`), and `steer_diagnostics.json`.
 
-### Step 2 — Read `steer_diagnostics.json` (WHAT / WHEN / WHY / SPACE)
-Inspect `leaderboard` (`M1`, `T0`), `space.unvisited_patches`, and `next_actions`:
+### Step 2 — Branch by Diagnosed `regime`
+Inspect `regime`, `leaderboard` (`M1`, `T0`, `ipsae`), `space.unvisited_patches`,
+and `next_actions` in `steer_diagnostics.json`:
 
-| `T0` Diagnostic Signature | Root Cause | Next Steering Action |
+| Diagnosed `regime` | Physical Signature | Primary Toolbelt Action |
 | :--- | :--- | :--- |
-| High confidence (`iptm_f >= 0.80`, `pae_f <= 3.0`, `clash == 0`) **AND** biologically valid site | Already solved | **Stop.** Do not over-steer easy targets. |
-| High confidence, **wrong site** (e.g., ligand stuck in ATP/cofactor/thalidomide cleft) | **Orthostery burnout** | Exclude `pocket_of("t0_m1", radius=10.0)` (`-10.0`); use `sustained: true` if `RECAPTURED_BY_MASKED_TRAP`. |
-| Low/medium confidence (`iptm_f < 0.65` or `pae_f > 8`) **OR** non-physiological contact (Ab framework, signal peptide, disordered tail, TM belt) | Non-physiological trap / weak prior | Write a `SteerSpec` combining symbolic `exclude` + soft `attract` (`+2.0` to `+3.0`, auto SASA-attenuated) in isolated `hypotheses`. |
-| Collapsed `T0` with no strong site prior | Single-basin attractor trap | Run `steer_af3.py auto --job target.json --out run_dir --max-rounds 12`. |
-| 2–3 competing clash-free basins | Ambiguous ranking | Run `steer_af3.py refine --out run_dir --basins B1,B2 --seeds 61,62,63`. |
+| **`SOLVED`** | High unbiased interface confidence (`iptm_f >= 0.80`, `pae_f <= 3.0`, clash-free) **and** zero biophysical violation | **Stop.** Run `adjudicate` to verify physics and finalize. Do not over-steer. |
+| **Regime I — Stochastic Bifurcation** | Multi-basin `T0` dispersion (`n_macro_basins >= 2` or broad seed variance); model already knows the basin but under-samples it | Expand unsteered seeds first: `steer_af3.py expand-t0 --out run_dir --seeds 45-52 --samples 5`, then `adjudicate`. |
+| **Regime II — Deterministic Attractor Lock** | Collapsed `T0` trapped in a single wrong pocket, orthosteric cleft, framework/TM/propeptide decoy, or weak basin | Pin permanent physical exclusions (`exclude-region`) + test isolated biological `hypotheses` (`steer-hypotheses` / `step`) or map gravity wells (`scan-basins`) & probe MSA/release sensitivity (`scan-knobs`). |
+| **Low-MSA Orphan** | Missing or shallow MSA (`N_eff < 16`) with flat `T0` interface confidence | Run PCA octant surface scan (`scan-basins --surface-scan pca_octants`) and recruit orthogonal models (`cross-model --probe` / `--import-model`). |
 
-### Step 3 — Write a 10-Line `SteerSpec` YAML & Branch Competing Hypotheses
-Compile biological clues from **input sequences, MSA conservation, and prior
-public literature only** (strictly zero target-structure leakage). Never merge
-mutually exclusive hypotheses into one `attract` block — list them under
-`hypotheses: [H1, H2, ...]` so each branch runs an isolated cheap `samples=1`
-scout sharing `exclude`, then refines unbiased with `ADAPT_RELEASE=1`:
+### Step 3 — Surgical Steering, Basin Mapping & Knob Sensitivity
+
+#### A. Pin Permanent Physical Exclusions & Branch Competing Hypotheses
+List mutually exclusive biological hypotheses under `hypotheses: [H1, H2, ...]`.
+Exclusions using `framework(...)`, `tm_belt(...)`, `signal_peptide(...)`, or
+`propeptide(...)` default to `permanent: true` and persist automatically into
+Stage-2 `refine`, `self_refine`, and `adjudicate` (`pinned_excl.fp16`):
 
 ```yaml
-round_tag: r1_allo_branch
-provenance: "Walker-A ATP site; Zn HxHxD + loop B mutagenesis (prior literature)"
+round_tag: r1_bio_branch
+provenance: "Sequence motifs, conserved surface patches, and pre-existing functional literature"
 exclude:
-  - {select: 'pocket_of("t0_m1", radius=10.0)', weight: -10.0, sustained: false}
+  - {select: 'pocket_of("t0_m1", radius=10.0)', weight: -10.0}
   - {select: 'signal_peptide("A")'}
+  - {select: 'propeptide("A")'}
 hypotheses:
-  - id: H1_zn_site
+  - id: H1_cofactor_cleft
     attract: [{between: ["focal", 'cofactor_shell("ZN", radius=8.0)'], peak: 2.8}]
-  - id: H2_loopB
-    attract: [{between: ["focal", "A:242-258"], peak: 2.5, surface_only: true}]
-thermostat: {scout_samples: 1, scout_recycles: 3, refine_samples: 5}
+  - id: H2_conserved_loop
+    attract: [{between: ["focal", 'conserved_patches("A", top_k=1)'], peak: 2.5}]
+thermostat: {scout_samples: 1, scout_recycles: 3, refine_samples: 5, refine_recycles: 32}
 ```
-
-Execute the step (use `--dry-run` first to verify selector token counts and
-`<35%` exposed surface coverage):
 
 ```bash
-python3 code/steer_af3.py step --out run_dir --spec r1.yaml
+python3 code/steer_af3.py steer-hypotheses --out run_dir --spec r1.yaml --dry-run
+python3 code/steer_af3.py steer-hypotheses --out run_dir --spec r1.yaml
 ```
 
-Available symbolic selectors compiled automatically against `T0`:
-`focal`, `partner`, `"A:242-258"`, `pocket_of("t0_m1", radius=10.0)`,
-`cdr("H","L")`, `framework("H","L")`, `tm_belt("A")`,
-`soluble_loops("A", "extra")`, `signal_peptide("A")`,
-`low_plddt_tails("A", lt=55)`, `cofactor_shell("ZN", radius=8.0)`,
-`motif("A", "H.H.D")`, `conserved_patches("A", top_k=2)`.
-For HDX/XL-MS restraints, use `distance_band: [{between: ["A:80-95", "B:210-225"], d_max: 15.0}]`
-(automatically expands a surface halo at `+1.8` rather than forcing 4 Å contact).
+**Release-mode automation & zero-loss scouts:**
+- Broad regional priors (`n_pos > 150`) automatically select `release_mode: warmup_hold`
+  (bias only on passes `0:hold_passes`, followed by `>= 18` clean zero-bias tail
+  recycles, avoiding rectangular-block `ABORT_NOISE`).
+- Narrow priors (`0 < n_pos <= 150`) use `release_mode: adaptive` (`ADAPT_RELEASE=1`),
+  with automatic 1-seed `warmup_hold` (`hold_passes=4, recycles=24`) fallback on
+  `ABORT_NOISE` or `SNAPBACK`, and every clash-free novel scout is registered as
+  `scout_<id>` in `basin_cifs`.
 
-### Step 4 — Read `steer_diagnostics.json` and Act on `why.code`
-After every `step`, `run_dir/steer_diagnostics.json` returns a compact `<350`-token
-packet — even on 0-CIF `SNAPBACK` / `ABORT_NOISE` runs (from host-RAM
-`thermostat_trace.json`):
+#### B. Map Basins & Probe Knob Sensitivity
+```bash
+# Scoped basin peeling with permanent exclusions pinned:
+python3 code/steer_af3.py scan-basins --out run_dir --rounds 3 --exclude 'tm_belt("A")'
 
-```json
-{
-  "target": "kinase_lig", "round": 1, "model": "openbind0", "mode": "coupled",
-  "focal": ["B"], "partner": ["A"], "cofactors_protected": ["C:MG"],
-  "leaderboard": {
-    "M1": {"id": "H2_loopB", "score": 0.812, "iptm_f": 0.83, "iptm_g": 0.80, "pae_f": 2.1, "plddt_f": 86.4, "clash": 0, "n_clust": 5, "rmsd_t0": 18.4, "contacts": ["B:*↔A:244-255"]},
-    "T0": {"id": "t0_m1", "score": 0.774, "iptm_f": 0.79, "iptm_g": 0.79, "pae_f": 2.4, "plddt_f": 85.1, "clash": 0, "n_clust": 5, "rmsd_t0": 0.0, "contacts": ["B:*↔A:743-748,791-795,854-856"]}
-  },
-  "branches": [
-    {"id": "H1_zn_site", "when": {"stop": "SNAPBACK", "p_star": 5, "r_stop": 9, "mw": [0.05, 0.16, 0.18, 0.03], "m_neg_max": [0.48, 0.04, 0.03, 0.79]}, "why": {"code": "RECAPTURED_BY_MASKED_TRAP", "recaptured_by": "t0_m1", "top_pairs_rstop": ["B:1↔A:745(0.81)", "B:1↔A:793(0.76)"]}},
-    {"id": "H2_loopB", "when": {"stop": "CONVERGED_PLATEAU", "p_star": 6, "r_stop": 12, "clean": 6, "mw": [0.04, 0.15, 0.22, 0.24], "m_neg_max": [0.46, 0.03, 0.02, 0.01], "trunk_diff_jaccard": 0.82, "intra_rmsd": 0.9}, "why": {"code": "VALIDATED_BY_UNBIASED_TRUNK", "prior_recall": 0.91, "excl_violation": 0.0, "survival": 1.09, "delta_iptm_vs_t0": 0.04}}
-  ],
-  "space": {"masked_surf_frac": 0.19, "unvisited_patches": [{"select": "A:308-322", "cons": 0.86, "sasa": 0.44}]},
-  "next_actions": ["self_refine(basins=['H2_loopB'], seeds=[61,62,63]) to lock Top-1 over 3-seed T0", "For H1_zn_site retry, set exclude[0].sustained=true (orthostery trap)"]
-}
+# Orphan-MSA / homomer PCA octant surface scan (symmetric C2 + antiparallel):
+python3 code/steer_af3.py scan-basins --out run_dir --rounds 4 --surface-scan pca_octants
+
+# Fast micro-probe sensitivity scan (auto-validates shallow-MSA winners on FULL MSA):
+python3 code/steer_af3.py scan-knobs --out run_dir --basin scout_H2_conserved_loop \
+  --msa-depths full,64,32 --release-modes adaptive,warmup_hold:4,warmup_hold:8
 ```
 
-Deterministic response table for `why.code`:
-- **`VALIDATED_BY_UNBIASED_TRUNK`:** Genuine unbiased basin found. Lock Top-1
-  with `steer_af3.py refine --out run_dir --basins <id> --seeds 61,62,63`.
-- **`RECAPTURED_BY_MASKED_TRAP`:** `T0`'s cleft recaptured the binder upon
-  release (exact recapturing residue pairs listed in `top_pairs_rstop`). Retry
-  with `exclude[0].sustained: true` (`ADAPT_RELEASE=0`, pure exclusion only).
-- **`LATERAL_CLEFT_SLIDE`:** Binder slid 5–10 Å laterally inside `T0`'s cleft.
-  Widen `pocket_of("t0_m1", radius=5.0)` → `radius=10.0`.
-- **`HIJACKED_BY_UNMASKED_BASIN`:** Trunk jumped to an unmasked site `>10 Å`
-  away (`new_patch`). Promote `new_patch` as a fresh scout hypothesis!
-- **`OVER_MASKED_TIEBREAK`:** Cumulative exclusions exceeded `35%` of exposed
-  partner surface. Reset mask and narrow to targeted biological priors.
-- **`BURIED_MOTIF`:** Attracted residues are buried in `T0` (`rel_sasa < 0.18`).
-  Target adjacent exposed surface loops or use `distance_band`.
-- **`RIGID_MSA_LOCK`:** Unmasked contacts pinned at `m_alt_max > 0.75`. Add
-  `msa_max_seqs: 64` (or `32`) to the `SteerSpec`.
-- **`INCOMPATIBLE_CONJUNCTIVE_PRIORS`:** Split `attract` clauses into isolated
-  `hypotheses: [H1, H2]`.
-- **`DIFFUSION_DRIFT` / `WEAK_FORCED_CONTACT`:** Trunk contacts did not pack
-  clash-free or scored poorly unbiased (`iptm_f < 0.45` / `pae_f > 10`). Reject
-  and pivot to `space.unvisited_patches`.
+#### C. Single-Action Surgical Tools & Cross-Model Consensus
+```bash
+python3 code/steer_af3.py exclude-region --out run_dir --select 'framework("H","L")' --weight -10.0
+python3 code/steer_af3.py steer-conformation --out run_dir --dial 0.6 --domains A:1-140,A:141-290
+python3 code/steer_af3.py cross-model --out run_dir --probe --import-model boltz2=/path/to/boltz_preds
+```
 
-### Step 5 — Multi-Seed Self-Refinement & Final Universal Ranking
-Confirm winning clash-free basins across fresh seeds and finalize `clusters.json`
-+ `steer_summary.json` (universal trunk-consensus + EVT parsimony + `Rg`-scaled
-macro-diversity `B5`):
+### Step 4 — Read Causal Telemetry (`why.code`) and Iterate
+Act deterministically on each branch's `why.code` in `steer_diagnostics.json`:
+- **`VALIDATED_BY_UNBIASED_TRUNK`:** Genuine unbiased basin. Lock Top-1 with `refine` (`seeds=61,62,63`).
+- **`RECAPTURED_BY_MASKED_TRAP`:** `T0` cleft recaptured the binder upon release. Retry pure negative exclusion with `sustained: true` (`exclude-region --sustained`).
+- **`LATERAL_CLEFT_SLIDE`:** Binder slid 5–10 Å laterally inside `T0`'s cleft. Widen `pocket_of("t0_m1", radius=10.0)`.
+- **`HIJACKED_BY_UNMASKED_BASIN`:** Trunk jumped to an unmasked site `> 10 Å` away (`new_patch`). Promote `new_patch` as a fresh hypothesis.
+- **`OVER_MASKED_TIEBREAK`:** Cumulative exclusions exceeded `35%` exposed surface. Reset mask and narrow to biological priors.
+- **`BURIED_MOTIF`:** Attracted polymer residues buried in `T0` (`rel_sasa < 0.18`). Target adjacent exposed loops, `pocket_patches`, or `distance_band`.
+- **`RIGID_MSA_LOCK`:** Unmasked contacts pinned at `m_alt_max > 0.75`. Probe shallower MSA via `scan-knobs` (`msa_max_seqs: 64` or `32`), then validate winners on full MSA.
+- **`INCOMPATIBLE_CONJUNCTIVE_PRIORS`:** Split `attract` clauses into isolated `hypotheses: [H1, H2]`.
+- **`DIFFUSION_DRIFT` / `WEAK_FORCED_CONTACT`:** Reject confirmation bias; pivot to `space.unvisited_patches`.
+
+### Step 5 — Multi-Seed Refinement & Final Physics Adjudication
+Confirm top contenders across matched seeds and run `adjudicate` (combining
+trunk consensus, multi-seed-aware EVT, interface-specific `ipSAE` + `iLIS` /
+`pDockQ`, PB-lite geometry checks, permanent exclusion-violation demotion, and
+cross-model consensus):
 
 ```bash
-python3 code/steer_af3.py refine --out run_dir --basins H2_loopB --seeds 61,62,63 --samples 5
-python3 code/steer_af3.py rank --out run_dir
+python3 code/steer_af3.py refine --out run_dir --basins H2_conserved_loop --seeds 61,62,63 --samples 5
+python3 code/steer_af3.py adjudicate --out run_dir --auto-match-seeds
 ```
 
 ---
 
-## Hard Anti-Confirmation-Bias Invariants (Enforced by `BioPriorCompiler`)
+## General Per-Category Playbooks
 
-1. **NEVER rank `REVERT_SNAP=1` or aborted/snapped trunks:** Restoring a biased
-   trunk hallucinates `ipTM = 0.55–0.64`. Always keep `REVERT_SNAP=0`.
-2. **Hard positive clamp (`<= +3.5` raw, `fence = 0.0`) + automatic `T0` SASA
-   attenuation:** Buried polymer core residues (`rel_sasa < 0.10`) receive zero
-   pull (`w_surf = clip((rel_sasa - 0.10)/0.20, 0, 1)` on polymers `>= 40` aa).
-3. **Mandatory unbiased release when `max(B) > 0`:** `sustained: true`
-   (`ADAPT_RELEASE=0`) is strictly restricted to pure negative exclusions
-   (`max(B) <= 0`).
+1. **`antibody_antigen`:** Pin `exclude: [framework("H","L")]` (`permanent: true`).
+   Steer `cdr("H","L")` against `conserved_patches` or epitope spans; keep `VH+VL`
+   co-rigid (never merged with antigen). Use `warmup_hold` for broad CDR × domain
+   priors and demote any framework-docked `T0` pose via `adjudicate`.
+2. **`membrane_complex`:** Pin `exclude: [tm_belt("A", core_only=True)]` (trims
+   3 rim residues per helix end so soluble loop entrances remain open). Branch
+   `soluble_loops("A", "extra")` vs. `soluble_loops("A", "intra")` or target
+   named loops (`loop("A", "ICL3")`, `loop("A", "ECL2")`).
+3. **`small_molecule_ligand`:** Protect physiological cofactors (`MG`, `ZN`,
+   `HEM`, `ATP`) automatically. For active-site rescue, attract cleft-floor
+   selectors (`cofactor_shell`, `pocket_patches`, `motif`, which use relaxed
+   cleft-floor SASA weighting on ligands) while excluding `signal_peptide` /
+   `propeptide`. For allosteric escape ("orthostery burnout"), exclude
+   `pocket_of("t0_m1", radius=10.0)` with `sustained: true` if recaptured.
+4. **`protein_nucleic_acid`:** Nucleic acid chains (`rna`/`dna`) are strictly
+   assigned as `focal` against all protein subunits (`partner`), never merged
+   with a protein subunit. Attract basic/RRM/motif patches while excluding
+   non-physiological tails or competing active-site decoys.
+5. **`multimer`:** Role-assembled SASA buries obligate subunit cores while
+   keeping quaternary grooves accessible. For Regime I stochastic multimers,
+   run `expand-t0` first; for low-MSA or orphan homomers, run
+   `scan-basins --surface-scan pca_octants` (symmetric `C2` + antiparallel) and
+   check `cross-model` consensus.
+6. **`conformation`:** Use `steer-conformation --dial 0.6` with explicit
+   `--domains` (auto-excluding closed-state `T0` inter-domain latches) or omit
+   `--domains` for automatic Pass-0 Fiedler hinge bisection; if locked by deep
+   co-evolutionary MSA, probe shallower MSA in `scan-knobs` and re-validate on
+   full MSA.
+
+---
+
+## Hard Anti-Confirmation-Bias Invariants (Enforced by Engine)
+
+1. **NEVER rank `REVERT_SNAP=1` or aborted/snapped trunks:** Always keep
+   `REVERT_SNAP=0`.
+2. **Hard positive clamp (`<= +3.5` raw, `fence = 0.0`) + role-assembled `T0`
+   SASA attenuation:** Polymer–polymer buried cores (`rel_sasa < 0.10`) receive
+   zero pull; small-molecule cleft-floor selectors (`cofactor_shell`,
+   `pocket_patches`, `motif`) allow recessed pocket-floor attraction without
+   relaxing polymer–polymer burial guards.
+3. **Mandatory zero-bias tail when `max(B) > 0`:** `sustained: true`
+   (`0` clean recycles) is strictly forbidden whenever `max(B) > 0`. Both
+   `adaptive` and `warmup_hold` enforce `>= 12` completely unbiased clean tail
+   recycles.
 4. **`<35%` exposed-surface circuit breaker:** Cumulative exclusions are guarded
-   at `<= 35%` of exposed partner surface to prevent flat `-10.0` tiebreaks back
-   to `T0`.
-5. **EVT parsimony protection:** Native `T0` retains `M1` unless an unbiased,
-   clash-free steered basin genuinely beats `T0 + delta_EVT` with trunk
-   consensus.
+   at `<= 35%` of exposed partner surface.
+5. **Biophysical vetting & multi-seed EVT:** Single-seed steered basins must
+   beat `T0 + delta_EVT`; multi-seed verified clusters (`>= 3` independent clean
+   trunks, `excl_violation <= 0.15`) attenuate EVT, while any basin violating
+   permanent physical exclusions (`excl_violation > 0.20`) or PB-lite geometry
+   is deterministically demoted in `adjudicate`.

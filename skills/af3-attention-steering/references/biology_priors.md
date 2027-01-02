@@ -1,85 +1,101 @@
-# Symbolic Bio-Selectors & Leak-Free Biological Priors by Modality
+# Symbolic Bio-Selectors & Per-Category Biological Priors
 
-When steering a hard target, synthesize **sequence-only**, **MSA-conservation**,
-and **pre-structure literature** priors — **never peeking at the target
-structure or any source citing it**. `BioPriorCompiler` compiles all symbolic
-selectors below directly against unsteered `T0` and input sequences.
-
----
-
-## 1. Symbolic Selector Quick Reference
-
-| Selector | What It Resolves (Zero Target Leakage) | Typical Primitive |
-| :--- | :--- | :--- |
-| `pocket_of("t0_m1", radius=5.0\|10.0)` | Partner residues within `radius` Å of focal heavy atoms in `t0_m1` (or any registered basin ID) | `exclude` |
-| `cdr("H", "L")` / `framework("H", "L")` | Sequence-only IMGT/Chothia CDR1/2/3 vs. non-CDR framework via `Cys23`, `Trp41`, `Y[YFH]C...WG.G/FG.G` | `attract` / `exclude` |
-| `tm_belt("A")` | Kyte–Doolittle hydropathy transmembrane helical spans (lipid-buried belt) | `exclude` |
-| `soluble_loops("A", "extra"\|"intra")` | Non-TM exposed extracellular or intracellular loops | `attract` |
-| `signal_peptide("A")` | N-terminal hydrophobic cleaved signal peptide (`residues 1..30`) | `exclude` |
-| `low_plddt_tails("A", lt=55)` | Terminal contiguous disordered tails with `T0` `pLDDT < lt` | `exclude` |
-| `cofactor_shell("ZN", radius=8.0)` | Partner residues within `radius` Å of a cofactor chain/CCD (`ZN`, `MG`, `HEM`, `ATP`) in `T0` | `attract` / `exclude` |
-| `motif("A", "H.H.D")` | Regex match on chain sequence (`1`-indexed residues; supports `pad=2`) | `attract` / `exclude` |
-| `conserved_patches("A", top_k=2)` | Top-`k` exposed (`rel_sasa >= 0.25`, `pLDDT >= 65`) patches ranked by `MSA_conservation × concavity` | `attract` |
-| `"A:242-258"` / `"focal"` / `"partner"` | Explicit 1-indexed residue spans or topology roles | `attract` / `exclude` / `distance_band` |
+`BioPriorCompiler` compiles all symbolic selectors directly against input
+sequences, MSA conservation, and unsteered `T0` geometry (using role-assembled
+Shrake–Rupley SASA where obligate partner subunits are assembled together and
+focal chains are isolated separately).
 
 ---
 
-## 2. Modality Recipes (`SteerSpec` Patterns)
+## 1. Symbolic Selector Reference
 
-### Antibodies & Nanobodies (Ab–Ag)
-- **Exclude:** `framework("H", "L")` (`-10.0`) + `pocket_of("t0_m1", radius=5.0)`
-  if `T0` docked the antigen onto the framework or constant domain.
-- **Attract:** `between: ['cdr("H","L")', 'conserved_patches("A", top_k=2)']`
-  (or mutagenesis/HDX epitope span `"A:135-160"`, `peak: 2.5, surface_only: true`).
-- **Guided peel:** Pass the `exclude: [framework("H","L")]` spec to
-  `steer_af3.py auto --spec ab_base.yaml` to peel epitopes strictly through the
-  real paratope.
+| Selector | What It Resolves | Default Persistence | Typical Primitive |
+| :--- | :--- | :---: | :--- |
+| `pocket_of("t0_m1", radius=5.0\|10.0)` | Partner residues within `radius` Å of focal heavy atoms in `t0_m1` (or any basin ID) | per-round | `exclude` |
+| `cdr("H", "L")` / `framework("H", "L")` | Sequence-only IMGT/Chothia CDR1/2/3 vs. non-CDR Ig framework | `framework`: **permanent** | `attract` / `exclude` |
+| `tm_belt("A", core_only=True)` | Kyte–Doolittle hydrophobic TM core (trims 3 rim residues per helix end by default so loop entrances stay open) | **permanent** | `exclude` |
+| `loop("A", "ICL3")` / `soluble_loops("A", "extra"\|"intra")` | Individual named loops (`N_term`, `ECL1..k`, `ICL1..k`, `C_term`) or all loops on one membrane face | per-round | `attract` |
+| `signal_peptide("A")` | N-terminal hydrophobic cleaved signal peptide (`residues 1..30`) | **permanent** | `exclude` |
+| `propeptide("A")` | N-terminal cleaved zymogen pro-peptide (dibasic/furin cleavage + `T0` pLDDT drop) | **permanent** | `exclude` |
+| `low_plddt_tails("A", lt=55)` | Terminal contiguous disordered tails with `T0` `pLDDT < lt` | per-round | `exclude` |
+| `cofactor_shell("ZN", radius=8.0)` | Partner residues within `radius` Å of a cofactor chain/CCD (`ZN`, `MG`, `HEM`, `ATP`) in `T0` (cleft-floor SASA on ligands) | per-round | `attract` / `exclude` |
+| `pocket_patches("A", top_k=2)` | Top-`k` concave surface pockets ranked by heavy-atom enclosure & accessibility (cleft-floor SASA on ligands) | per-round | `attract` |
+| `motif("A", "H.H.D", pad=0)` | Regex match on chain sequence (`1`-indexed residues; cleft-floor SASA on ligands) | per-round | `attract` / `exclude` |
+| `conserved_patches("A", top_k=2)` | Top-`k` exposed (`rel_sasa >= 0.25`, `pLDDT >= 65`) patches ranked by `MSA_conservation × concavity` | per-round | `attract` |
+| `pca_patch("A", "pc0_pos"\|"oct_ppp")` | Monomer PCA cardinal (`pc0..2_pos\|neg`) or octant (`oct_[pn][pn][pn]`) exposed surface patches | per-round | `attract` |
+| `"A:242-258"` / `"focal"` / `"partner"` | Explicit 1-indexed residue spans or topology roles | per-round | `attract` / `exclude` / `distance_band` |
 
-### Membrane Proteins (GPCRs, Ion Channels, Transporters)
-- **Exclude:** `tm_belt("A")` (`-10.0`) so soluble binders cannot stick to the
-  hydrophobic lipid belt.
-- **Branch hypotheses:** When pharmacology does not specify extracellular vs.
-  intracellular face, test both cleanly in one round:
+---
+
+## 2. Per-Category Steering Playbooks
+
+### `antibody_antigen`
+- **Permanent exclusion:** `exclude: [{select: 'framework("H","L")'}]` (pinned
+  across Stage-2 `refine`, `self_refine`, and `adjudicate`).
+- **Topology:** `VH+VL` form one focal rigid component; antigen chains stay
+  strictly in the partner role (never merged with Ab chains).
+- **Strategy:** If `T0` docks antigen onto constant/framework surfaces, exclude
+  `framework` + `pocket_of("t0_m1", radius=5.0)` and branch `cdr("H","L")`
+  against top `conserved_patches` or literature mutagenesis spans. Broad
+  CDR × domain priors auto-select `warmup_hold` (`>= 18` clean tail recycles).
+
+### `membrane_complex`
+- **Permanent exclusion:** `exclude: [{select: 'tm_belt("A", core_only=True)'}]`
+  blocks lipid-facing TM cores while leaving juxtamembrane loop rims open.
+- **Strategy:** Branch extracellular vs. intracellular faces cleanly, or target
+  specific named loops (`loop("A", "ICL3")`, `loop("A", "ECL2")`):
   ```yaml
-  exclude: [{select: 'tm_belt("A")'}]
+  exclude: [{select: 'tm_belt("A", core_only=True)'}]
   hypotheses:
-    - id: H1_ecl
+    - id: H1_extra
       attract: [{between: ["focal", 'soluble_loops("A", "extra")'], peak: 2.5}]
-    - id: H2_icl
+    - id: H2_intra
       attract: [{between: ["focal", 'soluble_loops("A", "intra")'], peak: 2.5}]
   ```
 
-### Enzymes & Small-Molecule Ligands
-- **Active-site rescue (`T0` trapped on signal peptide or decoy):**
-  `exclude: [signal_peptide("A"), pocket_of("t0_m1", radius=5.0)]` +
-  `attract: [{between: ["focal", 'cofactor_shell("ZN", radius=8.0)'], peak: 2.8}]`
-  (or `motif("A", "H.H.D")`, `motif("A", "DTG")`, Walker A `motif("A", "G....GK[TS]")`).
-- **Allosteric escape ("orthostery burnout"):**
-  `exclude: [{select: 'pocket_of("t0_m1", radius=10.0)', weight: -10.0, sustained: true}]`
-  (widening to `10.0 Å` stops lateral sliding inside deep ATP/cofactor clefts).
+### `small_molecule_ligand`
+- **Cofactor protection:** Ions and physiological cofactors (`ZN`, `MG`, `HEM`,
+  `ATP`, etc.) are automatically protected when a non-cofactor ligand is present.
+- **Active-site rescue:** Exclude `signal_peptide("A")` / `propeptide("A")` /
+  `pocket_of("t0_m1", radius=5.0)` and attract `cofactor_shell`, `pocket_patches`,
+  or catalytic `motif` (all three use relaxed cleft-floor SASA weighting when a
+  small-molecule ligand is steered).
+- **Allosteric escape ("orthostery burnout"):** Exclude
+  `pocket_of("t0_m1", radius=10.0)` with `sustained: true` if `SNAPBACK` reports
+  `RECAPTURED_BY_MASKED_TRAP`.
 
-### Protein–RNA / DNA Complexes
-- **Attract** nucleic acid (`focal`) toward sequence motifs (e.g., `[KR]FRD[ILV]`,
-  RRM `RNP1/RNP2`, basic patches) at `peak: 2.8`, while **excluding** catalytic
-  pockets if `T0` mis-docked RNA into an enzyme cleft.
+### `protein_nucleic_acid`
+- **Canonical cut:** When both nucleic acid (`rna`/`dna`) and protein polymers
+  are present (and no steered small-molecule ligand), nucleic acid chains are
+  strictly assigned as `focal` and all protein subunits as `partner` (never
+  merging RNA/DNA into one protein subunit).
+- **Strategy:** Attract basic / RRM / sequence motifs at `peak: 2.8` while
+  excluding disordered tails or mis-docked catalytic pockets.
 
-### Homomers, Heteromers & Viral–Host PPIs
-- **Exclude** `low_plddt_tails("A", lt=55)` + `pocket_of("t0_m1", radius=5.0)`.
-- **Attract** `conserved_patches("A", top_k=2)` or functional loops from prior
-  mutagenesis, or use `distance_band` for XL-MS / HDX restraints (`d_max: 15.0`).
-- If `why.code == "RIGID_MSA_LOCK"`, set `msa_max_seqs: 64` (or `32`).
+### `multimer`
+- **Role-assembled SASA:** Multi-subunit partner assemblies accurately bury
+  internal subunit cores (`rel_sasa < 0.15`) while preserving exposed quaternary
+  grooves (`rel_sasa >= 0.20`).
+- **Regime routing:** If `probe-bio` diagnoses Regime I (multi-basin `T0`
+  dispersion), run `expand-t0` + `adjudicate` before any steering. For low-MSA
+  orphan homomers/heteromers, run `scan-basins --surface-scan pca_octants`
+  (symmetric `C2` + antiparallel patches) and check `cross-model` consensus.
 
-### Conformational / Hinge Switching
-- Use `conformation: {dial: 0.6, domains: ["A:1-140", "A:141-290"], latch_exclude: -8.0}`
-  (or omit `domains` for automatic Pass-0 Fiedler spectral hinge bisection).
+### `conformation`
+- **Hinge & latch switch:** Run `steer-conformation --dial 0.6` with explicit
+  `--domains A:1-140,A:141-290` (which automatically excludes closed-state `T0`
+  inter-domain contacts) or omit `--domains` for Pass-0 Fiedler bisection.
+- **MSA lock:** If `RIGID_MSA_LOCK` occurs, run `scan-knobs --msa-depths full,64,32`
+  (any novel shallow-MSA basin is automatically re-validated on full MSA).
 
 ---
 
-## 3. Anti-Leakage Audit Checklist (Mandatory for Benchmarks)
+## 3. Production vs. Blind-Benchmark Policy
 
-1. Verify **zero** queries, files, or citations mention the target's PDB ID or
-   blind challenge ID.
-2. Verify **zero** ground-truth coordinates or crystal contacts were read.
-3. Record exact sequence motifs and pre-existing citations in `SteerSpec.provenance`.
-4. Freeze blind `M1` and `B5` selections (`steer_af3.py rank`) before computing
-   ground-truth metrics.
+- **Production (default):** `probe-bio --online` and `search-lit` query public
+  databases (UniProt, PDB, InterPro, Europe PMC, PubMed) without restrictions to
+  maximize biological accuracy.
+- **Blind evaluation (`--blind-eval` opt-in):** Pass `--blind-eval`,
+  `--exclude-ids <IDS>`, and `--cutoff-date <YYYY-MM-DD>` to filter target IDs
+  and post-cutoff publications, record provenance in `SteerSpec.provenance`, and
+  freeze `adjudicate` selections before computing ground-truth metrics.

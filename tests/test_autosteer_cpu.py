@@ -910,5 +910,452 @@ class TestSessionPoliciesAndCLI(unittest.TestCase):
         self.assertEqual(len(leg_payload["arms"]), 3)
 
 
+class TestToolbeltV2CoreUpgrades(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_dir = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_protein_na_cut_no_cross_role_merge_and_role_assembled_sasa(self) -> None:
+        from autosteer.geometry import infer_rigid_components
+
+        # 2 protein subunits (A, B) + 1 RNA chain (C)
+        seq_p1 = "A" * 60
+        seq_p2 = "A" * 50
+        seq_rna = "GGCCAAGGCCUU"
+        job = {
+            "name": "prot_rna_dimer",
+            "sequences": [
+                {"protein": {"id": "A", "sequence": seq_p1}},
+                {"protein": {"id": "B", "sequence": seq_p2}},
+                {"rna": {"id": "C", "sequence": seq_rna}},
+            ],
+        }
+        jp = self.tmp_dir / "prot_rna.json"
+        jp.write_text(json.dumps(job))
+        onto = parse_job_ontology(jp)
+
+        # 1. Protein-NA cut: RNA (C) is focal, ALL protein subunits (A, B) are partner
+        self.assertEqual(onto["focal_chains"], ["C"])
+        self.assertEqual(onto["partner_chains"], ["A", "B"])
+
+        # 2. No cross-role merge in infer_rigid_components even if A-C has high T0 affinity
+        ca_a = make_globular_receptor(seq_p1, radius=14.0)
+        ca_b = make_globular_receptor(seq_p2, radius=14.0) + np.array([22.0, 0.0, 0.0])
+        ca_c = np.array([[float(i) * 1.8, 20.0, 0.0] for i in range(len(seq_rna))], dtype=np.float64)
+        cif = write_synthetic_cif(
+            self.tmp_dir / "prot_rna_t0.cif",
+            {
+                "A": (seq_p1, ca_a, np.full(len(seq_p1), 85.0)),
+                "B": (seq_p2, ca_b, np.full(len(seq_p2), 85.0)),
+                "C": ("A" * len(seq_rna), ca_c, np.full(len(seq_rna), 82.0)),
+            },
+        )
+        # Artificially high A-C affinity (0.90, pae=1.0) AND high A-B affinity (0.80, pae=1.5)
+        write_summary_conf(
+            cif,
+            ["A", "B", "C"],
+            [[0.90, 0.80, 0.90], [0.80, 0.90, 0.10], [0.90, 0.10, 0.90]],
+            [[1.0, 1.5, 1.0], [1.5, 1.0, 18.0], [1.0, 18.0, 1.0]],
+        )
+        groups, _, _ = infer_rigid_components(cif, onto)
+        # A and B may merge (both partner), but C (focal) MUST NEVER merge with A or B!
+        for g in groups:
+            if "C" in g:
+                self.assertEqual(g, ["C"], f"Focal chain C merged with partner in {groups}")
+        self.assertIn(["A", "B"], [sorted(g) for g in groups])
+
+        # 3. Role-assembled Shrake-Rupley SASA:
+        # Place subunit B directly against chain A res 30 (interface buried between partner A & B),
+        # and place focal chain C right next to chain A res 40 (must NOT bury partner res 40!).
+        ca_a2 = np.array([[float(i) * 4.0, 0.0, 0.0] for i in range(12)], dtype=np.float64)
+        # Surround residue 5 of A tightly with atoms from partner chain B (radius ~2.2 A)
+        ring_b = np.array([
+            ca_a2[5] + np.array([2.2 * math.cos(a), 2.2 * math.sin(a), z])
+            for z in (-2.0, 0.0, 2.0)
+            for a in np.linspace(0, 2 * math.pi, 6, endpoint=False)
+        ], dtype=np.float64)
+        # Surround residue 9 of A tightly with atoms from FOCAL chain C (must NOT occlude A when focal_chains={"C"})
+        ring_c = np.array([
+            ca_a2[9] + np.array([2.2 * math.cos(a), 2.2 * math.sin(a), z])
+            for z in (-2.0, 0.0, 2.0)
+            for a in np.linspace(0, 2 * math.pi, 6, endpoint=False)
+        ], dtype=np.float64)
+        job2 = {
+            "name": "sasa_asm",
+            "sequences": [
+                {"protein": {"id": "A", "sequence": "A" * len(ca_a2)}},
+                {"protein": {"id": "B", "sequence": "A" * len(ring_b)}},
+                {"rna": {"id": "C", "sequence": "G" * len(ring_c)}},
+            ],
+        }
+        jp2 = self.tmp_dir / "sasa_asm.json"
+        jp2.write_text(json.dumps(job2))
+        onto2 = parse_job_ontology(jp2)
+        cif2 = write_synthetic_cif(
+            self.tmp_dir / "sasa_asm.cif",
+            {
+                "A": ("A" * len(ca_a2), ca_a2, np.full(len(ca_a2), 85.0)),
+                "B": ("A" * len(ring_b), ring_b, np.full(len(ring_b), 85.0)),
+                "C": ("A" * len(ring_c), ring_c, np.full(len(ring_c), 85.0)),
+            },
+        )
+        atoms2 = parse_cif_atoms(cif2)
+        tc2, tr2, tcomp2 = build_token_grid(cif2, onto2)
+        sasa_iso = compute_relative_sasa(atoms2, tc2, tr2, tcomp2, polymer_chains={"A", "B", "C"}, focal_chains=None)
+        sasa_role = compute_relative_sasa(atoms2, tc2, tr2, tcomp2, polymer_chains={"A", "B", "C"}, focal_chains={"C"})
+        # Residue 6 (idx 5) is buried by obligate partner B in role-assembled SASA, exposed in isolated SASA
+        self.assertLess(float(sasa_role[5]), float(sasa_iso[5]) - 0.15)
+        # Residue 10 (idx 9) is NOT occluded by focal chain C in role-assembled SASA
+        self.assertAlmostEqual(float(sasa_role[9]), float(sasa_iso[9]), places=2)
+
+    def test_warmup_hold_new_selectors_cleft_floor_and_pinned_exclude(self) -> None:
+        # Build enzyme with signal peptide + propeptide (dibasic KR cleavage) + TM belt + motif + ligand
+        job_path, t0_cif, onto = make_kinase_fixture(self.tmp_dir)
+        chain_comp = build_chain_component_map(onto["focal_chains"], onto["partner_chains"], [["A"]])
+        tok_c, tok_r, tok_comp = build_token_grid(t0_cif, onto)
+        compiler = BioPriorCompiler(onto, t0_cif, tok_c, tok_r, tok_comp, chain_comp, job_path=job_path)
+
+        # 1. warmup_hold auto-selected when n_pos > 150 (8 ligand tokens x 30 partner tokens = 240 pairs)
+        compiler.rel_sasa[:] = 0.65
+        cs_broad = compiler.compile({
+            "round_tag": "broad_prior",
+            "attract": [{"between": ["focal", "A:40-75"], "peak": 2.6}],
+            "thermostat": {"refine_recycles": 24},
+        })
+        br_b = cs_broad.branches[0]
+        self.assertGreater(br_b.n_pos, 150)
+        self.assertEqual(br_b.release_mode, "warmup_hold")
+        self.assertFalse(br_b.adapt_release)
+        self.assertLessEqual(br_b.hold_passes, 12)  # 24 - 12 >= 12 clean tail
+
+        # Explicit hold_passes clamp when refine_recycles=20
+        cs_clamp = compiler.compile({
+            "round_tag": "clamp_hold",
+            "release_mode": "warmup_hold",
+            "hold_passes": 15,
+            "attract": [{"between": ["focal", "A:60-66"], "peak": 2.5}],
+            "thermostat": {"refine_recycles": 20},
+        })
+        self.assertEqual(cs_clamp.branches[0].hold_passes, 8)  # 20 - 8 == 12 clean tail
+
+        # release_mode="sustained" with positive attract MUST still raise SpecValidationError
+        with self.assertRaises(SpecValidationError):
+            compiler.compile({
+                "round_tag": "bad_rm",
+                "release_mode": "sustained",
+                "attract": [{"between": ["focal", "A:60-66"], "peak": 2.5}],
+            })
+
+        # 2. Cleft-floor SASA on ligand motif / pocket_patches vs strict polymer-polymer SASA
+        compiler.rel_sasa[60:65] = 0.05  # recessed cleft floor
+        cs_cleft = compiler.compile({
+            "round_tag": "cleft_test",
+            "attract": [{"between": ["focal", 'motif("A", "H.H.D")'], "peak": 3.0}],
+        })
+        f0 = compiler.focal_tokens[0]
+        # Recessed cleft floor gets >= 0.25 * 3.0 = 0.75 weight on small-molecule ligand
+        self.assertGreater(float(cs_cleft.branches[0].bias_matrix[f0, 62]), 0.70)
+
+        # 3. pocket_patches & pca_patch selectors
+        pp_toks = compiler.resolve_selector('pocket_patches("A", top_k=2)')
+        self.assertGreater(len(pp_toks), 0)
+        pca_pos = compiler.resolve_selector('pca_patch("A", "pc0_pos")')
+        pca_oct = compiler.resolve_selector('pca_patch("A", "oct_ppp")')
+        self.assertGreater(len(pca_pos), 0)
+        self.assertGreater(len(pca_oct), 0)
+
+        # 4. Pinned permanent exclusion defaults: signal_peptide permanent=True by default
+        cs_pin = compiler.compile({
+            "round_tag": "pin_test",
+            "exclude": [
+                {"select": 'signal_peptide("A")'},
+                {"select": 'pocket_of("t0_m1", radius=5.0)'},  # non-permanent by default
+            ],
+        })
+        br_p = cs_pin.branches[0]
+        self.assertGreater(len(br_p.pinned_exclude_pairs), 0)
+        self.assertLess(len(br_p.pinned_exclude_pairs), len(br_p.exclude_pairs))
+
+        # 5. seed_cif smooth Gaussian prior
+        cs_seed = compiler.compile({"round_tag": "seed_test", "seed_cif": "t0_m1"})
+        self.assertGreater(cs_seed.branches[0].n_pos, 0)
+
+        # 6. tm_belt core_only=True trims rim residues vs core_only=False, plus loop("A", "ICL1")
+        gpcr_seq = (
+            "DSEKNQPTREDKSQPTREDSQPTK"      # 1..24 N_term
+            + "ILLVVFFIILLVVFFIILLVVFF"     # 25..47 TM1 (23 aa)
+            + "KDRNQSPEDKRNQSPEDKRNQSPEDKR" # 48..74 ICL1
+            + "VVLLIIFFVVLLIIFFVVLLIIF"     # 75..97 TM2 (23 aa)
+            + "EDKRNQSPEDKRNQSPEDKRNQS"     # 98..120 C_term
+        )
+        jp_m = self.tmp_dir / "mem_pro.json"
+        jp_m.write_text(json.dumps({
+            "name": "mem_pro",
+            "sequences": [
+                {"protein": {"id": "A", "sequence": gpcr_seq}},
+                {"ligand": {"id": "B", "smiles": "CCO"}},
+            ],
+        }))
+        onto_m = parse_job_ontology(jp_m)
+        ca_m = make_globular_receptor(gpcr_seq, radius=18.0)
+        cif_m = write_synthetic_cif(
+            self.tmp_dir / "mem_pro_t0.cif",
+            {"A": (gpcr_seq, ca_m, np.full(len(gpcr_seq), 88.0))},
+            {"B": ("LIG", np.array([ca_m[60] + np.array([4.0, 0.0, 0.0])]), 85.0)},
+        )
+        tc_m, tr_m, tcomp_m = build_token_grid(cif_m, onto_m)
+        cc_m = build_chain_component_map(onto_m["focal_chains"], onto_m["partner_chains"], [["A"]])
+        comp_m = BioPriorCompiler(onto_m, cif_m, tc_m, tr_m, tcomp_m, cc_m, job_path=jp_m)
+
+        tm_core = comp_m.resolve_selector('tm_belt("A", core_only=True)')
+        tm_full = comp_m.resolve_selector('tm_belt("A", core_only=False)')
+        self.assertGreater(len(tm_core), 0)
+        self.assertLess(len(tm_core), len(tm_full))
+        icl1_toks = comp_m.resolve_selector('loop("A", "ICL1")')
+        icl1_res = {tr_m[t] for t in icl1_toks}
+        self.assertIn(60, icl1_res)
+
+        # 7. propeptide("A") on a realistic secreted zymogen (signal + 40-aa propeptide ending in KR + DTG catalytic motif)
+        zym_seq = (
+            "MRLLLLIIIIVVVVLLASAA"            # 1..20 signal peptide
+            + "DSEKNQPTREDKSQPTREDSEKNQPTREDKSQPTREKR"  # 21..60 propeptide (40 aa, dibasic KR)
+            + ("A" * 20) + "DTG" + ("A" * 60) # 61..143 mature protease with DTG motif at 81..83
+        )
+        jp_z = self.tmp_dir / "zymogen.json"
+        jp_z.write_text(json.dumps({
+            "name": "zymogen",
+            "sequences": [
+                {"protein": {"id": "A", "sequence": zym_seq}},
+                {"ligand": {"id": "B", "smiles": "CCO"}},
+            ],
+        }))
+        onto_z = parse_job_ontology(jp_z)
+        ca_z = make_globular_receptor(zym_seq, radius=18.0)
+        plddt_z = np.full(len(zym_seq), 88.0)
+        plddt_z[20:60] = 52.0
+        cif_z = write_synthetic_cif(
+            self.tmp_dir / "zymogen_t0.cif",
+            {"A": (zym_seq, ca_z, plddt_z)},
+            {"B": ("LIG", np.array([ca_z[82] + np.array([4.0, 0.0, 0.0])]), 85.0)},
+        )
+        tc_z, tr_z, tcomp_z = build_token_grid(cif_z, onto_z)
+        cc_z = build_chain_component_map(onto_z["focal_chains"], onto_z["partner_chains"], [["A"]])
+        comp_z = BioPriorCompiler(onto_z, cif_z, tc_z, tr_z, tcomp_z, cc_z, job_path=jp_z)
+        pro_toks = comp_z.resolve_selector('propeptide("A")')
+        pro_res = {tr_z[t] for t in pro_toks}
+        self.assertTrue(any(21 <= r <= 60 for r in pro_res), f"expected propeptide in 21..60, got {pro_res}")
+
+    def test_adjudicate_demotion_multiseed_evt_and_cross_model(self) -> None:
+        anchor = np.array([[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [0.0, 5.0, 0.0]], dtype=np.float64)
+
+        def _mk(cid, arm, trunk, bid, conf, pos_x, excl_v=0.0, pb_ok=True, ipsae=0.65, ilis=0.60, is_conv=True):
+            return {
+                "cif": f"/virtual/{cid}.cif",
+                "arm_tag": arm,
+                "trunk_id": trunk,
+                "basin_id": bid,
+                "conf_score": conf,
+                "s_focal": conf,
+                "ranking_score": conf,
+                "iptm_focal": conf,
+                "pae_min_focal": 2.2,
+                "has_clash": 0.0,
+                "n_clash_eff": 0,
+                "poly_clash": False,
+                "is_conv": is_conv,
+                "reverted_to_peak": False,
+                "focal_rg": 8.0,
+                "excl_violation": excl_v,
+                "pb_lite_valid": pb_ok,
+                "ipsae": ipsae,
+                "ilis": ilis,
+                "pae_source": "full_2d",
+                "_anchor_ca": anchor,
+                "_focal_xyz": anchor + np.array([pos_x, 0.0, 0.0]),
+            }
+
+        # T0 decoy violates pinned exclusion (excl_violation=0.75) despite high raw conf=0.86
+        recs = [
+            _mk("t0_decoy", "arm0", "t0_s42", "t0_m1", 0.86, 0.0, excl_v=0.75, ipsae=0.70, is_conv=False),
+            # 3-seed verified steered basin (clean excl_v=0.0)
+            _mk("st_s1", "refine", "sr_H1_s61", "H1_clean", 0.83, 18.0, excl_v=0.0, ipsae=0.76, ilis=0.70),
+            _mk("st_s2", "refine", "sr_H1_s62", "H1_clean", 0.83, 18.2, excl_v=0.0, ipsae=0.76, ilis=0.70),
+            _mk("st_s3", "refine", "sr_H1_s63", "H1_clean", 0.83, 18.1, excl_v=0.0, ipsae=0.76, ilis=0.70),
+            # Single-trunk contender close to M1 -> should appear in recommend_self_refine
+            _mk("st_single", "refine", "round_1_H2", "H2_single", 0.82, 32.0, excl_v=0.0, ipsae=0.72, ilis=0.65),
+            # PB-lite invalid decoy -> demoted
+            _mk("pb_bad", "refine", "round_1_H3", "H3_pbbad", 0.85, 45.0, excl_v=0.0, pb_ok=False, ipsae=0.70),
+        ]
+        xm_sup = {"/virtual/st_s1.cif": {"n_models": 2, "bonus": 0.04}}
+        adj = UniversalRanker.adjudicate(recs, onto={}, cross_model_support=xm_sup)
+        self.assertEqual(adj["M1"]["basin_id"], "H1_clean")
+        self.assertIn("H2_single", adj["recommend_self_refine"])
+        # Rank-1 M1 is st_s1 (CROSS_MODEL_CONFIRMED); preserve first occurrence per basin_id
+        ledger_first: Dict[str, Dict[str, Any]] = {}
+        for e in adj["evidence_ledger"]:
+            ledger_first.setdefault(e["basin_id"], e)
+        self.assertEqual(adj["evidence_ledger"][0]["verdict"], "CROSS_MODEL_CONFIRMED")
+        self.assertEqual(ledger_first["t0_m1"]["verdict"], "DEMOTED_EXCL_VIOLATION")
+        self.assertEqual(ledger_first["H3_pbbad"]["verdict"], "DEMOTED_PB_LITE")
+
+    def test_zero_loss_fallback_pinned_refine_and_active_toolbelt_methods(self) -> None:
+        job_path, t0_cif, onto = make_kinase_fixture(self.tmp_dir)
+        ca_a = np.array([a["xyz"] for a in parse_cif_atoms(t0_cif) if a["chain"] == "A" and a["name"] == "CA"])
+        seq_a = onto["polymers"][0]["seq"]
+        plddt_a = np.full(len(seq_a), 88.0)
+        zn_c = np.array([ca_a[62] + np.array([2.6, 0.0, 0.0])])
+
+        observed_envs: List[Tuple[str, Dict[str, str], str]] = []
+
+        def mock_runner(
+            arm_dir: Path,
+            eff_job: Path,
+            seeds: List[int],
+            samples: int,
+            recycles: int,
+            steps: int,
+            env_vars: Dict[str, str],
+        ) -> Tuple[List[Path], float]:
+            observed_envs.append((str(arm_dir), dict(env_vars), str(eff_job)))
+            # Simulate ADAPT_RELEASE=1 ABORT_NOISE on H_abort branch so warmup_hold fallback triggers!
+            if "H_abort" in str(arm_dir) and env_vars.get("AF3_STEER_ADAPT_RELEASE") == "1":
+                tp = Path(env_vars["AF3_STEER_DIAG_JSON"])
+                tp.write_text(json.dumps({
+                    "stop_reason": "ABORT_NOISE", "p_star": None, "r_stop": 10, "passes": [], "keyframes": {}
+                }))
+                return [], 0.02
+
+            # Distinguish shallow-MSA winning pose vs T0 vs normal poses
+            if "phase0_t0" in str(arm_dir) and "expand" not in str(arm_dir):
+                anchor_res, iptm_v, pae_v, rank_v = 36, 0.72, 3.8, 0.74
+            elif "msa64" in str(eff_job) or "msa32" in str(eff_job) or "full_msa_validation" in str(arm_dir):
+                anchor_res, iptm_v, pae_v, rank_v = 90, 0.89, 1.7, 0.89
+            else:
+                anchor_res, iptm_v, pae_v, rank_v = 86, 0.84, 2.1, 0.84
+
+            cifs: List[Path] = []
+            for s in seeds:
+                for k in range(samples):
+                    p = arm_dir / f"syn_enzyme_seed{s}_sample{k}.cif"
+                    u_anc = ca_a[anchor_res] / (np.linalg.norm(ca_a[anchor_res]) + 1e-8)
+                    base = ca_a[anchor_res] + (4.2 + 0.05 * k) * u_anc
+                    lig = np.array([base + 0.6 * u_anc * (m % 3) + np.array([0.0, 0.6 * (m // 3), 0.3 * (m % 2)]) for m in range(8)])
+                    write_synthetic_cif(p, {"A": (seq_a, ca_a, plddt_a)}, {"B": ("LIG", lig, 86.0), "C": ("ZN", zn_c, 92.0)})
+                    write_summary_conf(
+                        p, ["A", "B", "C"],
+                        [[0.90, iptm_v, 0.90], [iptm_v, 0.86, 0.20], [0.90, 0.20, 0.92]],
+                        [[1.0, pae_v, 1.5], [pae_v, 1.0, 14.0], [1.5, 14.0, 1.0]],
+                        ptm=0.87, iptm=iptm_v, ranking_score=rank_v,
+                    )
+                    cifs.append(p)
+            if "AF3_STEER_DIAG_JSON" in env_vars:
+                Path(env_vars["AF3_STEER_DIAG_JSON"]).write_text(json.dumps({
+                    "stop_reason": "CONVERGED_PLATEAU", "p_star": 4, "r_stop": recycles, "clean_passes": max(1, recycles - 4),
+                    "release_mw": 0.22, "passes": [], "keyframes": {},
+                }))
+            return cifs, 0.02
+
+        out_dir = self.tmp_dir / "v2_session"
+        sess = SteerSession(job_path, out_dir, model="openbind0", runner=mock_runner)
+        sess.init_t0(seeds=[42], samples=2)
+
+        # 1. probe_biology & expand_t0
+        dossier = sess.probe_biology(online=False)
+        self.assertTrue((out_dir / "biology_dossier.json").exists())
+        self.assertTrue("regime_analysis" in dossier or "regime" in dossier)
+        self.assertTrue(bool(sess.regime_info.get("regime")))
+        d_exp = sess.expand_t0(seeds=[45, 46], samples=2)
+        self.assertGreaterEqual(len(sess.records_meta), 6)
+        self.assertIn("leaderboard", d_exp)
+
+        # 2. exclude_region pins permanent signal_peptide exclusion into pinned_excl.fp16
+        sess.exclude_region('signal_peptide("A")', weight=-10.0, permanent=True, round_tag="pin_sig")
+        self.assertTrue((out_dir / SteerSession.PINNED_EXCL_FILE).exists())
+        self.assertGreater(len(sess._pinned_exclude_pairs()), 0)
+
+        # 3. Zero-loss scout registration + warmup_hold fallback on ADAPT_RELEASE ABORT_NOISE
+        d_fb = sess.steer_hypotheses(
+            [{"id": "H_abort", "attract": [{"between": ["focal", "A:85-90"], "peak": 2.5}]}],
+            thermostat={"scout_samples": 1, "scout_recycles": 2, "refine_samples": 2, "refine_recycles": 24},
+        )
+        self.assertIn("scout_H_abort", sess.basin_cifs)
+        self.assertEqual(d_fb["branches"][0]["when"]["stop"], "WARMUP_CLEAN_TAIL")
+        # Verify pinned exclusion was preserved inside the warmup_fallback bias matrix
+        fb_bias_p = next(Path(out_dir).rglob("warmup_fallback/warmup_bias2d.fp16"))
+        from autosteer.geometry import read_fp16_matrix
+        fb_mat = read_fp16_matrix(fb_bias_p, len(sess.tok_chains))
+        self.assertLess(float(fb_mat.min()), -5.0)
+
+        # 4. scan_basins (pca_octants) -> emits basin_atlas
+        sb_res = sess.scan_basins(rounds=1, surface_scan="pca_octants", hold_passes=4, scout_samples=1, refine_samples=1, refine_recycles=22)
+        self.assertGreaterEqual(len(sb_res["basin_atlas"]), 1)
+
+        # 5. scan_knobs -> auto-refines shallow-MSA winner on FULL MSA & returns compact <250-tok summary
+        sk_res = sess.scan_knobs(
+            "scout_H_abort",
+            msa_depths=(None, 64),
+            release_modes=("warmup_hold:4",),
+            dials=(0.0,),
+            peaks=(3.0,),
+            samples=1,
+        )
+        self.assertTrue((out_dir / "knob_scan.json").exists())
+        self.assertTrue(sk_res["full_msa_validated"])
+        self.assertLess(len(json.dumps(sk_res)) / 4.0, 250)
+
+        # 6. steer_conformation + import_cross_model + adjudicate
+        sess.steer_conformation(dial=0.5, domains=["A:1-60", "A:61-120"], round_tag="conf_try")
+        imp = sess.import_cross_model("boltz2", t0_cif)
+        self.assertEqual(imp["n_imported"], 1)
+        adj = sess.adjudicate(auto_match_seeds=False)
+        self.assertIsNotNone(adj["M1"])
+        self.assertTrue((out_dir / "adjudication.json").exists())
+        self.assertGreaterEqual(len(adj["evidence_ledger"]), 1)
+
+    def test_v2_cli_subcommands_cpu(self) -> None:
+        job_path, t0_cif, _ = make_kinase_fixture(self.tmp_dir)
+        steer_py = CODE_DIR / "steer_af3.py"
+
+        # probe-bio --job
+        r_pb = subprocess.run(
+            [sys.executable, str(steer_py), "probe-bio", "--job", str(job_path)],
+            capture_output=True, text=True, check=True,
+        )
+        pb_out = json.loads(r_pb.stdout)
+        self.assertTrue("chain_features" in pb_out or "chains" in pb_out)
+
+        # score-physics --job --cif
+        r_sp = subprocess.run(
+            [sys.executable, str(steer_py), "score-physics", "--job", str(job_path), "--cif", str(t0_cif)],
+            capture_output=True, text=True, check=True,
+        )
+        sp_out = json.loads(r_sp.stdout)
+        self.assertIn("pdockq", sp_out)
+        self.assertIn("pb_lite_valid", sp_out)
+
+        # cross-model --probe
+        r_xm = subprocess.run(
+            [sys.executable, str(steer_py), "cross-model", "--probe"],
+            capture_output=True, text=True, check=True,
+        )
+        xm_out = json.loads(r_xm.stdout)
+        self.assertIn("installed_models", xm_out)
+
+        # Verify all new subcommands register cleanly in argparse (--help exits 0)
+        for cmd_name in (
+            "probe-bio", "search-lit", "expand-t0", "scan-basins", "scan-knobs",
+            "steer-hypotheses", "exclude-region", "steer-conformation",
+            "score-physics", "cross-model", "adjudicate",
+        ):
+            r_h = subprocess.run(
+                [sys.executable, str(steer_py), cmd_name, "--help"],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(r_h.returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

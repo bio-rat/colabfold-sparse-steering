@@ -32,18 +32,22 @@ import numpy as np
 
 SUPPORTED_MODELS = (
     "openbind0",
+    "openfold3",
     "boltz2",
+    "protenix2",
+    "esmfold2",
     "rosettafold3",
     "chai1",
-    "protenix2",
     "intellifold2",
 )
 
 DEFAULT_RECYCLES = {
     "openbind0": 10,
+    "openfold3": 10,
     "boltz2": 10,
-    "rosettafold3": 10,
     "protenix2": 10,
+    "esmfold2": 10,
+    "rosettafold3": 10,
     "intellifold2": 10,
     "chai1": 3,
 }
@@ -818,7 +822,39 @@ def run_cf_arm(
     return cifs, dt
 
 
-SUBCOMMANDS = ("auto", "init", "step", "refine", "rank")
+SUBCOMMANDS = (
+    "auto",
+    "init",
+    "step",
+    "refine",
+    "rank",
+    "probe-bio",
+    "search-lit",
+    "expand-t0",
+    "scan-basins",
+    "scan-knobs",
+    "steer-hypotheses",
+    "exclude-region",
+    "steer-conformation",
+    "score-physics",
+    "cross-model",
+    "adjudicate",
+)
+
+
+def _parse_csv_list(val: str) -> List[str]:
+    return [x.strip() for x in (val or "").split(",") if x.strip()]
+
+
+def _parse_msa_depths(val: str) -> List[Optional[int]]:
+    out: List[Optional[int]] = []
+    for tok in _parse_csv_list(val):
+        low = tok.lower()
+        if low in ("full", "none", "all", "0"):
+            out.append(None)
+        else:
+            out.append(int(tok))
+    return out or [None]
 
 
 def _run_subcommand(argv: List[str]) -> None:
@@ -826,10 +862,16 @@ def _run_subcommand(argv: List[str]) -> None:
     if code_dir not in sys.path:
         sys.path.insert(0, code_dir)
     from autosteer import SteerSession, auto_peel, guided_peel  # type: ignore
+    from autosteer.geometry import (  # type: ignore
+        build_chain_component_map,
+        build_token_grid,
+        parse_job_ontology as _parse_onto,
+    )
+    from autosteer.ranker import score_model_record as _score_rec  # type: ignore
 
     ap = argparse.ArgumentParser(
         prog="steer_af3.py",
-        description="Unified AF3-class attention steering engine (blind auto-peel & closed-loop agent CLI).",
+        description="Unified AF3-class attention steering engine (Toolbelt v2 CLI & blind auto-peel).",
     )
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -885,7 +927,206 @@ def _run_subcommand(argv: List[str]) -> None:
     p_rank = sub.add_parser("rank", help="Run universal ranker and write clusters.json + steer_summary.json")
     p_rank.add_argument("--out", required=True, help="Initialized session directory")
 
+    # 6. probe-bio
+    p_pb = sub.add_parser("probe-bio", help="Probe target biology, motifs, TM topology, pockets, and regime classification")
+    p_pb.add_argument("--job", default="", help="Input AF3-format job JSON (optional if --out has session_state.json)")
+    p_pb.add_argument("--out", default="", help="Optional initialized session directory")
+    p_pb.add_argument("--online", action="store_true", help="Allow online UniProt/PDB/InterPro enrichment")
+    p_pb.add_argument("--blind-eval", action="store_true", help="Enable benchmark leakage guard (opt-in)")
+    p_pb.add_argument("--exclude-ids", default="", help="Comma-separated PDB/benchmark IDs to filter under --blind-eval")
+    p_pb.add_argument("--cutoff-date", default="", help="ISO cutoff date YYYY-MM-DD under --blind-eval")
+
+    # 7. search-lit
+    p_sl = sub.add_parser("search-lit", help="Search public literature & functional annotations")
+    p_sl.add_argument("--query", default="", help="Free-text literature query")
+    p_sl.add_argument("--job", default="", help="Optional AF3-format job JSON")
+    p_sl.add_argument("--out", default="", help="Optional initialized session directory")
+    p_sl.add_argument("--uniprot", default="", help="Comma-separated UniProt accessions")
+    p_sl.add_argument("--max-results", type=int, default=10, help="Max results (default: 10)")
+    p_sl.add_argument("--blind-eval", action="store_true", help="Enable benchmark leakage guard (opt-in)")
+    p_sl.add_argument("--exclude-ids", default="", help="Comma-separated IDs to exclude under --blind-eval")
+    p_sl.add_argument("--cutoff-date", default="", help="ISO cutoff date YYYY-MM-DD under --blind-eval")
+
+    # 8. expand-t0
+    p_exp = sub.add_parser("expand-t0", help="Expand unsteered T0 seeds (Regime I stochastic bifurcation)")
+    p_exp.add_argument("--out", required=True, help="Initialized session directory")
+    p_exp.add_argument("--seeds", default="45-52", help="Extra T0 seeds or range (default: 45-52)")
+    p_exp.add_argument("--samples", type=int, default=5, help="Diffusion samples per seed (default: 5)")
+    p_exp.add_argument("--recycles", type=int, default=0, help="Trunk recycles (0 = model default)")
+
+    # 9. scan-basins
+    p_sb = sub.add_parser("scan-basins", help="Active basin & gravity-well scan (scoped peeling or PCA octants)")
+    p_sb.add_argument("--out", required=True, help="Initialized session directory")
+    p_sb.add_argument("--rounds", type=int, default=3, help="Number of scan rounds (default: 3)")
+    p_sb.add_argument("--exclude", action="append", default=[], help="Exclusion selector expression (repeatable)")
+    p_sb.add_argument("--surface-scan", default="none", choices=("none", "pca_octants"), help="Surface scan mode")
+    p_sb.add_argument("--msa-max-seqs", type=int, default=0, help="Optional shallow MSA cap (0 = full MSA)")
+    p_sb.add_argument("--hold-passes", type=int, default=4, help="Warmup hold passes for PCA scouts (default: 4)")
+
+    # 10. scan-knobs
+    p_sk = sub.add_parser("scan-knobs", help="Fast micro-probe sensitivity scan across MSA/release/dial/peak knobs")
+    p_sk.add_argument("--out", required=True, help="Initialized session directory")
+    p_sk.add_argument("--basin", default="", help="Registered basin ID (e.g. t0_m1, scout_H1)")
+    p_sk.add_argument("--spec", default="", help="Path to SteerSpec YAML/JSON")
+    p_sk.add_argument("--msa-depths", default="full,64,32", help="Comma-separated MSA depths (default: full,64,32)")
+    p_sk.add_argument("--release-modes", default="adaptive,warmup_hold:4,warmup_hold:8", help="Comma-separated release modes")
+    p_sk.add_argument("--dials", default="0.0,0.5", help="Comma-separated dial values (default: 0.0,0.5)")
+    p_sk.add_argument("--peaks", default="2.2,3.0", help="Comma-separated peak values (default: 2.2,3.0)")
+    p_sk.add_argument("--samples", type=int, default=1, help="Samples per micro-probe (default: 1)")
+
+    # 11. steer-hypotheses
+    p_sh = sub.add_parser("steer-hypotheses", help="Execute multi-hypothesis SteerSpec round")
+    p_sh.add_argument("--out", required=True, help="Initialized session directory")
+    p_sh.add_argument("--spec", required=True, help="Path to SteerSpec YAML/JSON")
+    p_sh.add_argument("--use-cumulative-excl", action="store_true", help="Layer onto cumulative exclusion mask")
+    p_sh.add_argument("--dry-run", action="store_true", help="Compile spec without running folds")
+
+    # 12. exclude-region
+    p_ex = sub.add_parser("exclude-region", help="Pin/apply a region exclusion and step one steering round")
+    p_ex.add_argument("--out", required=True, help="Initialized session directory")
+    p_ex.add_argument("--select", required=True, help="Symbolic selector or residue span to exclude")
+    p_ex.add_argument("--weight", type=float, default=-10.0, help="Exclusion bias weight (default: -10.0)")
+    p_ex.add_argument("--sustained", action="store_true", help="Sustained pure-exclusion mode (ADAPT_RELEASE=0)")
+    p_ex.add_argument("--no-permanent", action="store_true", help="Do not persist into session pinned_excl_mat")
+    p_ex.add_argument("--round-tag", default="excl_step", help="Round tag (default: excl_step)")
+
+    # 13. steer-conformation
+    p_sc = sub.add_parser("steer-conformation", help="Run conformational / hinge-switching steering round")
+    p_sc.add_argument("--out", required=True, help="Initialized session directory")
+    p_sc.add_argument("--dial", type=float, default=0.6, help="Conformation dial in [0, 1] (default: 0.6)")
+    p_sc.add_argument("--domains", default="", help="Comma-separated domain spans (e.g. A:1-140,A:141-290)")
+    p_sc.add_argument("--hinge-loop", default="", help="Explicit hinge loop span (e.g. A:135-145)")
+    p_sc.add_argument("--latch-exclude", type=float, default=-8.0, help="Closed-state latch exclusion weight (default: -8.0)")
+    p_sc.add_argument("--round-tag", default="conf_step", help="Round tag (default: conf_step)")
+
+    # 14. score-physics
+    p_sp = sub.add_parser("score-physics", help="Score interface physics (ipSAE, iLIS, pDockQ, PB-lite) on CIF or directory")
+    p_sp.add_argument("--job", required=True, help="Input AF3-format job JSON")
+    p_sp.add_argument("--cif", required=True, help="Path to a .cif file or directory of .cif files")
+
+    # 15. cross-model
+    p_xm = sub.add_parser("cross-model", help="Probe installed co-folding models, import external CIFs, and compute consensus")
+    p_xm.add_argument("--out", default="", help="Initialized session directory (required unless --probe only)")
+    p_xm.add_argument("--probe", action="store_true", help="Probe locally installed AF3-tier models/bundles")
+    p_xm.add_argument("--import-model", action="append", default=[], help="Import external predictions as <model_name>=<path> (repeatable)")
+    p_xm.add_argument("--binary", default="", help="Optional engine binary hint for --probe")
+    p_xm.add_argument("--bundle-root", default="", help="Optional bundle cache directory hint for --probe")
+
+    # 16. adjudicate
+    p_adj = sub.add_parser("adjudicate", help="Adjudicate basins with ipSAE/iLIS/pDockQ + biophysical vetting + trunk consensus")
+    p_adj.add_argument("--out", required=True, help="Initialized session directory")
+    p_adj.add_argument("--auto-match-seeds", action="store_true", help="Automatically self-refine under-sampled top contenders")
+    p_adj.add_argument("--refine-seeds", default="71,72", help="Seeds used when --auto-match-seeds triggers (default: 71,72)")
+
     args = ap.parse_args(argv)
+
+    # Standalone / job-optional commands
+    if args.cmd == "probe-bio":
+        excl_ids = tuple(_parse_csv_list(args.exclude_ids))
+        cutoff = args.cutoff_date.strip() or None
+        if args.out and (Path(args.out) / SteerSession.STATE_FILE).exists():
+            sess = SteerSession.load(args.out)
+            dossier = sess.probe_biology(
+                online=args.online, blind_eval=args.blind_eval, exclude_ids=excl_ids, cutoff_date=cutoff
+            )
+            print(json.dumps(dossier, indent=2))
+            return
+        if not args.job:
+            ap.error("probe-bio requires --job or an initialized --out directory")
+        try:
+            from autosteer.bio_tools import probe_biology as _pb  # type: ignore
+
+            dossier = _pb(
+                Path(args.job), online=args.online, blind_eval=args.blind_eval,
+                exclude_ids=excl_ids, cutoff_date=cutoff,
+            )
+        except Exception:
+            out_tmp = Path(args.out) if args.out else Path(args.job).parent
+            sess = SteerSession(job_path=args.job, out_dir=out_tmp)
+            dossier = sess.probe_biology(
+                online=args.online, blind_eval=args.blind_eval, exclude_ids=excl_ids, cutoff_date=cutoff
+            )
+        print(json.dumps(dossier, indent=2))
+        return
+
+    if args.cmd == "search-lit":
+        excl_ids = tuple(_parse_csv_list(args.exclude_ids))
+        uniprots = _parse_csv_list(args.uniprot) or None
+        cutoff = args.cutoff_date.strip() or None
+        if args.out and (Path(args.out) / SteerSession.STATE_FILE).exists():
+            sess = SteerSession.load(args.out)
+            res = sess.search_literature(
+                query=args.query, uniprot_ids=uniprots, max_results=args.max_results,
+                blind_eval=args.blind_eval, exclude_ids=excl_ids, cutoff_date=cutoff,
+            )
+            print(json.dumps(res, indent=2))
+            return
+        try:
+            from autosteer.lit_search import search_literature as _sl  # type: ignore
+
+            res = _sl(
+                query=args.query,
+                uniprot_ids=uniprots,
+                job_path=Path(args.job) if args.job else None,
+                max_results=args.max_results,
+                blind_eval=args.blind_eval,
+                exclude_ids=excl_ids,
+                cutoff_date=cutoff,
+            )
+        except Exception as exc:
+            res = {"query": args.query, "hits": [], "status": f"lit_search_unavailable: {exc}"}
+        print(json.dumps(res, indent=2))
+        return
+
+    if args.cmd == "score-physics":
+        jp = Path(args.job).expanduser().resolve()
+        onto = _parse_onto(jp)
+        cif_arg = Path(args.cif).expanduser().resolve()
+        cifs = [cif_arg] if cif_arg.is_file() else sorted(cif_arg.rglob("*.cif"))
+        results: List[Dict[str, Any]] = []
+        for cp in cifs:
+            tok_c, tok_r, _ = build_token_grid(cp, onto)
+            cmap = build_chain_component_map(onto["focal_chains"], onto["partner_chains"], [[p["id"]] for p in onto["polymers"]])
+            rec = _score_rec(cp, onto, chain_comp=cmap, tok_chains=tok_c, tok_res=tok_r)
+            clean_rec = {k: v for k, v in rec.items() if not k.startswith("_")}
+            results.append(clean_rec)
+        if cif_arg.is_file() and results:
+            print(json.dumps(results[0], indent=2))
+        else:
+            results.sort(key=lambda r: (float(r.get("ipsae") or 0.0), float(r.get("s_focal", 0.0))), reverse=True)
+            print(json.dumps({"target": onto["name"], "count": len(results), "models": results}, indent=2))
+        return
+
+    if args.cmd == "cross-model":
+        out_payload: Dict[str, Any] = {}
+        if args.probe:
+            try:
+                from autosteer.cross_model import probe_models  # type: ignore
+
+                out_payload["installed_models"] = probe_models(
+                    binary_hint=args.binary, bundle_root=args.bundle_root
+                )
+            except Exception:
+                out_payload["installed_models"] = {
+                    "supported_models": list(SUPPORTED_MODELS),
+                    "binary": resolve_binary(args.binary),
+                    "bundle_root": args.bundle_root or str(Path("~/.cache/localfold").expanduser()),
+                }
+        if args.out:
+            sess = SteerSession.load(args.out)
+            imported: List[Dict[str, Any]] = []
+            for spec_im in args.import_model:
+                if "=" not in spec_im:
+                    ap.error(f"--import-model expects <model_name>=<path>, got {spec_im!r}")
+                mname, mpath = spec_im.split("=", 1)
+                imported.append(sess.import_cross_model(mname.strip(), mpath.strip()))
+            if imported:
+                out_payload["imported"] = imported
+            out_payload["consensus"] = sess.cross_model_consensus()
+        elif not args.probe:
+            ap.error("cross-model requires --probe and/or --out")
+        print(json.dumps(out_payload, indent=2))
+        return
 
     if args.cmd in ("auto", "init"):
         explicit_ligs = [c.strip() for c in args.lig_chains.split(",") if c.strip()] if args.lig_chains else None
@@ -981,6 +1222,75 @@ def _run_subcommand(argv: List[str]) -> None:
             "B5_count": len(summary["B5"]),
             "clusters": len(summary["clusters"]),
             "delta_evt": summary["delta_evt"],
+        }, indent=2))
+    elif args.cmd == "expand-t0":
+        seeds = parse_seeds(args.seeds)
+        diag = sess.expand_t0(
+            seeds=seeds,
+            samples=args.samples,
+            recycles=(args.recycles if args.recycles > 0 else None),
+        )
+        print(json.dumps(diag, indent=2))
+    elif args.cmd == "scan-basins":
+        res = sess.scan_basins(
+            rounds=args.rounds,
+            exclude=args.exclude or None,
+            surface_scan=args.surface_scan,
+            msa_max_seqs=(args.msa_max_seqs if args.msa_max_seqs > 0 else None),
+            hold_passes=args.hold_passes,
+        )
+        print(json.dumps(res, indent=2))
+    elif args.cmd == "scan-knobs":
+        target_sb = args.spec or args.basin
+        if not target_sb:
+            ap.error("scan-knobs requires --basin <id> or --spec <yaml>")
+        res = sess.scan_knobs(
+            spec_or_basin=target_sb,
+            msa_depths=_parse_msa_depths(args.msa_depths),
+            release_modes=_parse_csv_list(args.release_modes),
+            dials=[float(x) for x in _parse_csv_list(args.dials)],
+            peaks=[float(x) for x in _parse_csv_list(args.peaks)],
+            samples=args.samples,
+        )
+        print(json.dumps(res, indent=2))
+    elif args.cmd == "steer-hypotheses":
+        res = sess.steer_hypotheses(
+            args.spec,
+            use_cumulative_excl=args.use_cumulative_excl,
+            dry_run=args.dry_run,
+        )
+        print(json.dumps(res, indent=2))
+    elif args.cmd == "exclude-region":
+        res = sess.exclude_region(
+            select=args.select,
+            weight=args.weight,
+            sustained=args.sustained,
+            permanent=not args.no_permanent,
+            round_tag=args.round_tag,
+        )
+        print(json.dumps(res, indent=2))
+    elif args.cmd == "steer-conformation":
+        domains = _parse_csv_list(args.domains) or None
+        res = sess.steer_conformation(
+            dial=args.dial,
+            domains=domains,
+            hinge_loop=args.hinge_loop,
+            latch_exclude=args.latch_exclude,
+            round_tag=args.round_tag,
+        )
+        print(json.dumps(res, indent=2))
+    elif args.cmd == "adjudicate":
+        ref_seeds = parse_seeds(args.refine_seeds)
+        res = sess.adjudicate(
+            auto_match_seeds=args.auto_match_seeds,
+            refine_seeds=ref_seeds,
+        )
+        print(json.dumps({
+            "target": sess.tname,
+            "M1": res["M1"],
+            "B5_count": len(res["B5"]),
+            "recommend_self_refine": res["recommend_self_refine"],
+            "evidence_ledger": res["evidence_ledger"],
         }, indent=2))
 
 
