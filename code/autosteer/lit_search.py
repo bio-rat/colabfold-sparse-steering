@@ -535,7 +535,12 @@ def search_literature(
     warnings: List[str] = []
 
     fetch_n = max(int(max_results), 1) * (2 if blind_eval else 1)
-    raw_articles = _fetch_europe_pmc(effective_query, fetch_n, getter, warnings)
+    epmc_query = effective_query
+    if blind_eval and cutoff_date and effective_query:
+        cut_iso = _normalize_iso_date(cutoff_date)
+        if cut_iso and "FIRST_PDATE:" not in effective_query.upper():
+            epmc_query = f"({effective_query}) AND FIRST_PDATE:[1900-01-01 TO {cut_iso}]"
+    raw_articles = _fetch_europe_pmc(epmc_query, fetch_n, getter, warnings)
     if not raw_articles and effective_query:
         raw_articles = _fetch_pubmed_fallback(effective_query, fetch_n, getter, warnings)
 

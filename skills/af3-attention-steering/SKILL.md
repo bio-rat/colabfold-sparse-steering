@@ -120,7 +120,8 @@ python3 code/steer_af3.py cross-model --out run_dir --probe --import-model boltz
 
 ### Step 4 — Read Causal Telemetry (`why.code`) and Iterate
 Act deterministically on each branch's `why.code` in `steer_diagnostics.json`:
-- **`VALIDATED_BY_UNBIASED_TRUNK`:** Genuine unbiased basin. Lock Top-1 with `refine` (`seeds=61,62,63`).
+- **`VALIDATED_BY_UNBIASED_TRUNK`:** Genuine unbiased basin (geometrically retained vs. seed). Lock Top-1 with `refine` (`seeds=61,62,63`, or `--release-mode warmup_hold --hold-passes 6 --exclude <trap>`).
+- **`RECAPTURED_BY_T0` / `DRIFTED_OFF_SEED`:** Refined structure snapped back to `T0` or drifted off the seeded basin (`rmsd_vs_seed > 2*r_macro` and contact Jaccard `< 0.35`). Retry `refine --release-mode warmup_hold --hold-passes 6` with an optional warmup-only `--exclude` (auto-zeroed during the `>= 12` clean tail recycles).
 - **`RECAPTURED_BY_MASKED_TRAP`:** `T0` cleft recaptured the binder upon release. Retry pure negative exclusion with `sustained: true` (`exclude-region --sustained`).
 - **`LATERAL_CLEFT_SLIDE`:** Binder slid 5–10 Å laterally inside `T0`'s cleft. Widen `pocket_of("t0_m1", radius=10.0)`.
 - **`HIJACKED_BY_UNMASKED_BASIN`:** Trunk jumped to an unmasked site `> 10 Å` away (`new_patch`). Promote `new_patch` as a fresh hypothesis.
@@ -137,7 +138,8 @@ trunk consensus, multi-seed-aware EVT, interface-specific `ipSAE` + `iLIS` /
 cross-model consensus):
 
 ```bash
-python3 code/steer_af3.py refine --out run_dir --basins H2_conserved_loop --seeds 61,62,63 --samples 5
+python3 code/steer_af3.py refine --out run_dir --basins H2_conserved_loop --seeds 61,62,63 --samples 5 \
+  --release-mode auto --hold-passes 6
 python3 code/steer_af3.py adjudicate --out run_dir --auto-match-seeds
 ```
 
@@ -191,8 +193,11 @@ python3 code/steer_af3.py adjudicate --out run_dir --auto-match-seeds
    recycles.
 4. **`<35%` exposed-surface circuit breaker:** Cumulative exclusions are guarded
    at `<= 35%` of exposed partner surface.
-5. **Biophysical vetting & multi-seed EVT:** Single-seed steered basins must
-   beat `T0 + delta_EVT`; multi-seed verified clusters (`>= 3` independent clean
-   trunks, `excl_violation <= 0.15`) attenuate EVT, while any basin violating
-   permanent physical exclusions (`excl_violation > 0.20`) or PB-lite geometry
-   is deterministically demoted in `adjudicate`.
+5. **Biophysical vetting, tiered PB-lite & multi-seed EVT:** Single-seed steered
+   basins must beat `T0 + delta_EVT`; multi-seed verified clusters (`>= 3`
+   independent clean trunks, `excl_violation <= 0.15`) attenuate EVT, while
+   permanent exclusion violations (`excl_violation > 0.20`) and gross PB-lite
+   clashes (`-0.25`) are deterministically demoted in `adjudicate` (minor 1–2
+   non-backbone polar pinches in `1.20–1.50 Å` receive a gentle `-0.03` penalty
+   and `"MINOR_POLAR_PINCH_RESAMPLE"` flag; per-CIF physics scores persist in
+   `physics_cache.json`).

@@ -4,6 +4,7 @@ Zero external dependencies beyond NumPy and the Python standard library.
 """
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import re
@@ -375,6 +376,128 @@ def focal_rmsd_between(r1: Dict[str, Any], r2: Dict[str, Any], is_conf: bool = F
         R, t = kabsch_transform(A1, A2)
         return float(np.sqrt(np.mean(np.sum((F1 @ R + t - F2) ** 2, axis=-1))))
     return 99.0
+
+
+def _paired_folded_ca_permuted(
+    m1: Dict[Tuple[str, int], Tuple[Tuple[float, float, float], float]],
+    m2: Dict[Tuple[str, int], Tuple[Tuple[float, float, float], float]],
+    chain_map: Dict[str, str],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Pair folded CA coordinates between m1 and m2 under a partner chain permutation."""
+    by_chain: Dict[str, List[Tuple[Tuple[str, int], Tuple[str, int]]]] = {}
+    for k1 in m1:
+        c2 = chain_map.get(k1[0], k1[0])
+        k2 = (c2, k1[1])
+        if k2 in m2:
+            by_chain.setdefault(k1[0], []).append((k1, k2))
+    sel: List[Tuple[Tuple[str, int], Tuple[str, int]]] = []
+    for _, pairs in by_chain.items():
+        core = [(k1, k2) for k1, k2 in pairs if m1[k1][1] >= 50.0 and m2[k2][1] >= 50.0]
+        sel.extend(core if len(core) >= 5 else pairs)
+    if not sel:
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
+    return (
+        np.array([m1[k1][0] for k1, _ in sel], dtype=np.float64),
+        np.array([m2[k2][0] for _, k2 in sel], dtype=np.float64),
+    )
+
+
+def _equivalent_partner_chain_maps(
+    onto: Optional[Dict[str, Any]],
+    max_perms: int = 24,
+) -> List[Dict[str, str]]:
+    """Generate chain-label permutations across identical-sequence partner chains."""
+    if not onto:
+        return []
+    partner_chains = list(onto.get("partner_chains") or [])
+    if len(partner_chains) < 2:
+        return []
+    seq_map: Dict[str, str] = dict(onto.get("poly_seq_map") or {})
+    if not seq_map:
+        for p in onto.get("polymers") or []:
+            if p.get("id") and p.get("seq"):
+                seq_map[str(p["id"])] = str(p["seq"])
+
+    groups_by_seq: Dict[str, List[str]] = {}
+    for ch in partner_chains:
+        sq = seq_map.get(ch, "")
+        if sq:
+            groups_by_seq.setdefault(sq, []).append(ch)
+    sym_groups = [chs for chs in groups_by_seq.values() if len(chs) >= 2]
+    if not sym_groups:
+        return []
+
+    # Build bounded per-group permutations (full permutations for <=4, cyclic+swaps for larger)
+    group_perms: List[List[Tuple[str, ...]]] = []
+    for grp in sym_groups:
+        if len(grp) <= 4:
+            group_perms.append(list(itertools.permutations(grp)))
+        else:
+            perms_g: List[Tuple[str, ...]] = [tuple(grp)]
+            n_g = len(grp)
+            for sh in range(1, n_g):
+                perms_g.append(tuple(grp[sh:] + grp[:sh]))
+            for i in range(n_g):
+                for j in range(i + 1, n_g):
+                    if len(perms_g) >= max_perms:
+                        break
+                    sw = list(grp)
+                    sw[i], sw[j] = sw[j], sw[i]
+                    t_sw = tuple(sw)
+                    if t_sw not in perms_g:
+                        perms_g.append(t_sw)
+            group_perms.append(perms_g[:max_perms])
+
+    maps: List[Dict[str, str]] = []
+    for combo in itertools.product(*group_perms):
+        cmap = {ch: ch for ch in partner_chains}
+        for grp, perm in zip(sym_groups, combo):
+            for src, dst in zip(grp, perm):
+                cmap[src] = dst
+        maps.append(cmap)
+        if len(maps) >= max_perms:
+            break
+    return maps
+
+
+def focal_rmsd_between_symmetric(
+    r1: Dict[str, Any],
+    r2: Dict[str, Any],
+    onto: Optional[Dict[str, Any]] = None,
+    is_conf: bool = False,
+) -> float:
+    """Symmetry-aware anchor-aligned focal RMSD across identical-sequence partner chains."""
+    base = focal_rmsd_between(r1, r2, is_conf=is_conf)
+    if is_conf or onto is None:
+        return base
+    m1 = r1.get("_anchor_ca_map")
+    m2 = r2.get("_anchor_ca_map")
+    if not m1 or not m2:
+        return base
+    perm_maps = _equivalent_partner_chain_maps(onto)
+    if len(perm_maps) <= 1:
+        return base
+
+    if r1.get("_focal_ca_map") is not None and r2.get("_focal_ca_map") is not None:
+        F1, F2 = _paired_folded_ca(r1["_focal_ca_map"], r2["_focal_ca_map"])
+    else:
+        F1 = np.asarray(r1.get("_focal_xyz", np.empty((0, 3))), dtype=np.float64)
+        F2 = np.asarray(r2.get("_focal_xyz", np.empty((0, 3))), dtype=np.float64)
+    if len(F1) == 0 or len(F1) != len(F2):
+        return base
+
+    best = base
+    for cmap in perm_maps:
+        if all(k == v for k, v in cmap.items()):
+            continue
+        A1, A2 = _paired_folded_ca_permuted(m1, m2, cmap)
+        if len(A1) < 3:
+            continue
+        R, t = kabsch_transform(A1, A2)
+        d = float(np.sqrt(np.mean(np.sum((F1 @ R + t - F2) ** 2, axis=-1))))
+        if d < best:
+            best = d
+    return best
 
 
 def compute_focal_rg(rec: Dict[str, Any]) -> float:

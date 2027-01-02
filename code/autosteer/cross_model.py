@@ -337,6 +337,7 @@ def import_external_predictions(
             **{c: 1 for c in focal_chains},
         }
         w_sum = ip_wsum = pae_wsum = 0.0
+        uw_sum = uw_ip_wsum = uw_pae_wsum = 0.0
         if cp_ip and cp_pae and not is_conf:
             for fc in focal_chains:
                 if fc not in c2i:
@@ -360,14 +361,23 @@ def import_external_predictions(
                 nh = ch_nheavy.get(fc, 0)
                 pld_f = (ch_plddt_sum.get(fc, 0.0) / nh) if nh > 0 else 0.0
                 cf = max(0.0, min(1.0, (pld_f - 30.0) / 30.0))
-                wf = math.log1p(nh) * (cf * cf)
+                base_w = math.log1p(nh)
+                wf = base_w * (cf * cf)
                 w_sum += wf
                 ip_wsum += wf * max(ips)
                 pae_wsum += wf * min(paes)
+                uw_sum += base_w
+                uw_ip_wsum += base_w * max(ips)
+                uw_pae_wsum += base_w * min(paes)
 
         if w_sum > 0.0:
             iptm_focal = ip_wsum / w_sum
             pae_min_focal = pae_wsum / w_sum
+            focal_conf = iptm_focal
+            pae_term = min(pae_min_focal, 10.0)
+        elif uw_sum > 0.0:
+            iptm_focal = uw_ip_wsum / uw_sum
+            pae_min_focal = uw_pae_wsum / uw_sum
             focal_conf = iptm_focal
             pae_term = min(pae_min_focal, 10.0)
         else:

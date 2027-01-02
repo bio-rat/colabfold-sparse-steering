@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 import numpy as np
 
 from .geometry import (
+    IG_V_DOMAIN_RE,
     build_smooth_gaussian_bias,
     compute_msa_conservation,
     compute_relative_sasa,
@@ -110,6 +111,7 @@ class CompiledBranch:
     pinned_exclude_mat: Optional[np.ndarray] = None
     pinned_exclude_pairs: List[Tuple[int, int]] = field(default_factory=list)
     seed_cif: Optional[str] = None
+    has_explicit_attract: bool = False
     distance_bands: List[Dict[str, Any]] = field(default_factory=list)
     conformation_env: Dict[str, str] = field(default_factory=dict)
     msa_max_seqs: Optional[int] = None
@@ -157,7 +159,7 @@ def detect_cdr_residues(seq: str) -> Tuple[List[int], List[int]]:
     search_prefix = seq[: max(0, cdr3_start - 35)]
     c1_idx = -1
     w1_idx = -1
-    for mw in re.finditer(r"W[YFIHVLM][RQK]", search_prefix):
+    for mw in re.finditer(r"W[YFIHVLM][RQKL]", search_prefix):
         # Look backwards 10..22 residues for conserved Cys
         lo = max(0, mw.start() - 22)
         hi = max(0, mw.start() - 8)
@@ -577,31 +579,35 @@ class BioPriorCompiler:
         if "(" in s and s.endswith(")"):
             return self._eval_func_selector(s)
 
-        # Comma-separated chain/residue spans: "A:242-258,A:300,B:*"
+        # Comma/semicolon-separated chain/residue spans: "A:242-258,300;B:*" or "A:242-258,A:300,B:*"
         toks_out: Set[int] = set()
-        for part in s.split(","):
-            part = part.strip()
+        cur_ch: Optional[str] = None
+        for seg in s.replace(";", ",").split(","):
+            part = seg.strip()
             if not part:
                 continue
             if ":" in part:
                 ch_raw, rspec = part.split(":", 1)
-                ch = self._resolve_chain_id(ch_raw)
+                cur_ch = self._resolve_chain_id(ch_raw)
                 rspec = rspec.strip()
-                if rspec == "*":
-                    toks_out.update(self.chain_to_toks.get(ch, []))
-                elif "-" in rspec:
-                    a_s, b_s = rspec.split("-", 1)
-                    a_i, b_i = int(a_s), int(b_s)
-                    for r in range(min(a_i, b_i), max(a_i, b_i) + 1):
-                        if (ch, r) in self.ch_res_to_tok:
-                            toks_out.add(self.ch_res_to_tok[(ch, r)])
-                else:
-                    r_i = int(rspec)
-                    if (ch, r_i) in self.ch_res_to_tok:
-                        toks_out.add(self.ch_res_to_tok[(ch, r_i)])
+            elif cur_ch is not None and (part == "*" or re.fullmatch(r"\d+(?:-\d+)?", part)):
+                rspec = part
             else:
-                ch = self._resolve_chain_id(part)
-                toks_out.update(self.chain_to_toks.get(ch, []))
+                cur_ch = self._resolve_chain_id(part)
+                toks_out.update(self.chain_to_toks.get(cur_ch, []))
+                continue
+            if rspec == "*":
+                toks_out.update(self.chain_to_toks.get(cur_ch, []))
+            elif "-" in rspec:
+                a_s, b_s = rspec.split("-", 1)
+                a_i, b_i = int(a_s), int(b_s)
+                for r in range(min(a_i, b_i), max(a_i, b_i) + 1):
+                    if (cur_ch, r) in self.ch_res_to_tok:
+                        toks_out.add(self.ch_res_to_tok[(cur_ch, r)])
+            else:
+                r_i = int(rspec)
+                if (cur_ch, r_i) in self.ch_res_to_tok:
+                    toks_out.add(self.ch_res_to_tok[(cur_ch, r_i)])
         return sorted(toks_out)
 
     def _eval_func_selector(self, call_str: str) -> List[int]:
@@ -1094,7 +1100,11 @@ class BioPriorCompiler:
         if not exp_partner:
             return excl_mat, 0.0, 0.0, False
 
+        focal_idx = np.asarray(self.focal_tokens, dtype=np.int64) if self.focal_tokens else None
+
         def _masked_set(mat: np.ndarray) -> List[int]:
+            if focal_idx is not None and focal_idx.size > 0:
+                return [t for t in exp_partner if float(np.max(mat[t, focal_idx])) < -0.5]
             return [t for t in exp_partner if float(np.min(mat[t])) < -0.5]
 
         masked = _masked_set(excl_mat)
@@ -1294,6 +1304,7 @@ class BioPriorCompiler:
             pos_mat = np.zeros((self.n_tok, self.n_tok), dtype=np.float32)
             attract_sasa_vals: List[float] = []
             n_attract_terms = 0
+            has_explicit_attract = bool(bspec.get("attract") or bspec.get("distance_band"))
             distance_bands_meta: List[Dict[str, Any]] = []
             conf_env: Dict[str, str] = {}
 
@@ -1505,6 +1516,7 @@ class BioPriorCompiler:
                     pinned_exclude_mat=pinned_mat.astype(np.float32),
                     pinned_exclude_pairs=pinned_pairs,
                     seed_cif=seed_cif_resolved,
+                    has_explicit_attract=has_explicit_attract,
                     distance_bands=distance_bands_meta,
                     conformation_env=conf_env,
                     msa_max_seqs=bspec.get("msa_max_seqs", global_msa),

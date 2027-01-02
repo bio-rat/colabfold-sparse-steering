@@ -14,7 +14,7 @@
 | `steer_af3.py exclude-region --out <d> --select <expr> [--weight -10] [--sustained]` | Pins physical/trap exclusion (persisted in `pinned_excl.fp16` unless `--no-permanent`) and steps one round. |
 | `steer_af3.py steer-conformation --out <d> [--dial 0.6] [--domains ...] [--hinge-loop ...]` | Steps conformational / hinge-switching round with automatic closed-state latch exclusion. |
 | `steer_af3.py step --out <d> --spec <yaml>` | Compiles arbitrary `SteerSpec` YAML/JSON and runs one round. |
-| `steer_af3.py refine --out <d> --basins <ids> [--seeds 61,62,63]` | Multi-seed gentle (`+3.0`) unbiased self-refinement with pinned exclusions retained and `warmup_hold` fallback. |
+| `steer_af3.py refine --out <d> --basins <ids> [--seeds 61,62,63] [--release-mode auto\|adaptive\|warmup_hold] [--hold-passes 6] [--exclude <expr>]` | Multi-seed gentle (`+3.0`) unbiased self-refinement with pinned exclusions retained, optional warmup-only `--exclude` (auto-zeroed during `>= 12` clean tail recycles), and `warmup_hold` fallback. |
 | `steer_af3.py score-physics --job <j> --cif <cif_or_dir>` | Computes deterministic interface physics (`ipSAE`, `iLIS`, `pDockQ`, PB-lite, geometry flags). |
 | `steer_af3.py cross-model --out <d> [--probe] [--import-model name=path]` | Probes installed AF3-tier models, imports external predictions, computes cross-model consensus & orthogonal `seed_cif` hypotheses. |
 | `steer_af3.py adjudicate --out <d> [--auto-match-seeds]` | Final adjudication blending trunk consensus, `ipSAE`/`iLIS`/`pDockQ`, biophysical vetting, cross-model bonus, and top-5 `evidence_ledger`. |
@@ -64,7 +64,9 @@ pairs at keyframes `{0, p_star, r_stop}`, and final `stop_reason`
 
 | `why.code` | Trigger Condition | Recommended Next Action |
 | :--- | :--- | :--- |
-| `VALIDATED_BY_UNBIASED_TRUNK` | Post-release contacts survived (`CONVERGED_PLATEAU` / `WARMUP_CLEAN_TAIL`), clash-free, prior satisfied, strong unbiased confidence | `steer_af3.py refine --basins <id> --seeds 61,62,63` |
+| `VALIDATED_BY_UNBIASED_TRUNK` | Post-release contacts survived (`CONVERGED_PLATEAU` / `WARMUP_CLEAN_TAIL`), geometrically retained vs. seed (`rmsd_vs_seed <= 2*r_macro` or Jaccard `>= 0.35`), clash-free, strong unbiased confidence | `steer_af3.py refine --basins <id> --seeds 61,62,63` |
+| `RECAPTURED_BY_T0` | Refined structure snapped back onto `T0` after release (`rmsd_vs_seed > 2*r_macro`, Jaccard `< 0.35`, close to `T0`) | Retry `refine --release-mode warmup_hold --hold-passes 6 --exclude <T0_trap>` |
+| `DRIFTED_OFF_SEED` | Refined structure drifted away from both seeded basin and `T0` | Re-seed with `--release-mode warmup_hold --hold-passes 6` or inspect drifted basin |
 | `RECAPTURED_BY_MASKED_TRAP` | `SNAPBACK` with `>=50%` `r_stop` mass back inside excluded trap | Retry pure negative exclusion with `sustained: true` |
 | `LATERAL_CLEFT_SLIDE` | `SNAPBACK` outside `5 Å` mask but `<=10 Å` from `T0` trap | Widen `pocket_of("t0_m1", radius=10.0)` |
 | `HIJACKED_BY_UNMASKED_BASIN` | `SNAPBACK` locked onto an unmasked site `>10 Å` away | Promote `why.new_patch` as a fresh scout hypothesis |
@@ -87,10 +89,14 @@ pairs at keyframes `{0, p_star, r_stop}`, and final `stop_reason`
    `adjudicate`).
 3. **Interface physics blend:** `+ 0.12 * ipsae + 0.06 * ilis` when full 2D pAE
    is available (`pae_source == "full_2d"`), or `+ 0.08 * pdockq` fallback.
-4. **Deterministic biophysical vetting:** `- 0.35 * excl_violation` whenever
-   `excl_violation > 0.20` (against pinned `framework`, `tm_belt`,
-   `signal_peptide`, `propeptide` exclusions) and `- 0.25` when `pb_lite_valid`
-   is False.
+4. **Deterministic biophysical vetting & tiered PB-lite:** `- 0.35 * excl_violation`
+   whenever `excl_violation > 0.20` (against pinned `framework`, `tm_belt`,
+   `signal_peptide`, `propeptide` exclusions); gross PB-lite failures (backbone/CA
+   `< 2.0 Å`, heavy-heavy `< 1.2 Å`, `>= 3` contacts `< 1.5 Å`, chain breaks, or
+   exploded/clashing ligand) incur `- 0.25` (`pb_lite_valid=False`), while minor
+   1–2 non-backbone polar diffusion pinches in `1.20–1.50 Å` incur `- 0.03`
+   (`pb_lite_minor_pinch=True`, flag `"MINOR_POLAR_PINCH_RESAMPLE"`). Per-CIF
+   physics results are cached in `<session>/physics_cache.json`.
 5. **Cross-model consensus:** `+ cross_model_bonus` when `>= 2` independent
    AF3-tier models converge on the same macro-basin.
 6. **Trunk-count balance check:** Emits `recommend_self_refine` for any

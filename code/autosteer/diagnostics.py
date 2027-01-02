@@ -19,6 +19,7 @@ import numpy as np
 from .geometry import (
     compress_contact_pairs,
     compress_residue_list,
+    compute_focal_rg,
     contact_jaccard,
     extract_exact2d_pairs,
     focal_rmsd_between,
@@ -242,6 +243,9 @@ def diagnose_branch(
     known_basin_pairs: Optional[Dict[str, Set[Tuple[int, int]]]] = None,
     t0_rep_xyz: Optional[np.ndarray] = None,
     focal_tokens: Optional[Sequence[int]] = None,
+    seed_rec: Optional[Dict[str, Any]] = None,
+    r_macro: Optional[float] = None,
+    is_conf: bool = False,
 ) -> Dict[str, Any]:
     """Produce compact `when` and `why` telemetry for one steering branch."""
     ch_res_to_tok = {(c, r): idx for idx, (c, r) in enumerate(zip(tok_chains, tok_res))}
@@ -444,10 +448,75 @@ def diagnose_branch(
             else True
         )
 
+        # Geometric retention check against seeded CIF (guards against false VALIDATED_BY_UNBIASED_TRUNK on snapback)
+        rmsd_vs_seed: Optional[float] = None
+        seed_jacc: Optional[float] = None
+        rmsd_vs_t0: Optional[float] = None
+        seed_retained = True
+        if best_rec is not None and seed_rec is not None:
+            r_macro_eff = (
+                float(r_macro)
+                if r_macro is not None
+                else float(np.clip(0.25 * compute_focal_rg(best_rec), 1.5, 4.0))
+            )
+            has_seed_coords = bool(
+                seed_rec.get("_anchor_ca_map")
+                or (seed_rec.get("_anchor_ca") is not None and len(seed_rec["_anchor_ca"]) >= 3)
+            )
+            has_best_coords = bool(
+                best_rec.get("_anchor_ca_map")
+                or (best_rec.get("_anchor_ca") is not None and len(best_rec["_anchor_ca"]) >= 3)
+            )
+            if has_seed_coords and has_best_coords:
+                rmsd_vs_seed = round(focal_rmsd_between(best_rec, seed_rec, is_conf=is_conf), 2)
+                why_obj["rmsd_vs_seed"] = rmsd_vs_seed
+
+            seed_cif_str = str(seed_rec.get("cif", "") or "")
+            if seed_cif_str and Path(seed_cif_str).exists() and Path(str(best_rec.get("cif", ""))).exists():
+                seed_pairs_5a = extract_exact2d_pairs(
+                    Path(seed_cif_str), tok_chains, tok_res, chain_comp, cutoff=5.0
+                )
+                if seed_pairs_5a or cif_pairs_5a:
+                    seed_jacc = round(contact_jaccard(cif_pairs_5a, seed_pairs_5a), 3)
+                    why_obj["seed_contact_jaccard"] = seed_jacc
+
+            if rmsd_vs_seed is not None or seed_jacc is not None:
+                rmsd_ok = (rmsd_vs_seed is not None and rmsd_vs_seed <= 2.0 * r_macro_eff)
+                jacc_ok = (seed_jacc is not None and seed_jacc >= 0.35)
+                seed_retained = bool(rmsd_ok or jacc_ok)
+
+            if not seed_retained and t0_rec is not None:
+                has_t0_coords = bool(
+                    t0_rec.get("_anchor_ca_map")
+                    or (t0_rec.get("_anchor_ca") is not None and len(t0_rec["_anchor_ca"]) >= 3)
+                )
+                if has_t0_coords and has_best_coords:
+                    rmsd_vs_t0 = round(focal_rmsd_between(best_rec, t0_rec, is_conf=is_conf), 2)
+                    why_obj["rmsd_vs_t0"] = rmsd_vs_t0
+
         if (trunk_diff_jacc is not None and trunk_diff_jacc < 0.30) or (intra_rmsd is not None and intra_rmsd > 4.0) or has_clash:
             why_obj["code"] = "DIFFUSION_DRIFT"
         elif excl_violation > 0.25 or (compiled is not None and compiled.has_positive and prior_recall < 0.20) or not db_ok:
             why_obj["code"] = "PRIOR_VIOLATED"
+        elif not seed_retained:
+            r_macro_eff = (
+                float(r_macro)
+                if r_macro is not None
+                else float(np.clip(0.25 * compute_focal_rg(best_rec), 1.5, 4.0))
+            )
+            seed_vs_t0 = (
+                focal_rmsd_between(seed_rec, t0_rec, is_conf=is_conf)
+                if (seed_rec is not None and t0_rec is not None)
+                else 99.0
+            )
+            if (
+                rmsd_vs_t0 is not None
+                and seed_vs_t0 > r_macro_eff
+                and (rmsd_vs_t0 <= 1.5 * r_macro_eff or (rmsd_vs_seed is not None and rmsd_vs_t0 <= 3.5 and rmsd_vs_t0 < 0.5 * rmsd_vs_seed))
+            ):
+                why_obj["code"] = "RECAPTURED_BY_T0"
+            else:
+                why_obj["code"] = "DRIFTED_OFF_SEED"
         elif best_rec is not None and (iptm_f < 0.45 or pae_f > 10.0):
             why_obj["code"] = "WEAK_FORCED_CONTACT"
         else:
@@ -502,6 +571,10 @@ def _recommend_next_actions(
             actions.append(f"Retry {bid} with msa_max_seqs=64 to relax rigid co-evolutionary lock")
         elif code == "INCOMPATIBLE_CONJUNCTIVE_PRIORS":
             actions.append(f"Split {bid} attract clauses into isolated hypotheses: [H1, H2]")
+        elif code == "RECAPTURED_BY_T0":
+            actions.append(f"For {bid}, retry refine with --release-mode warmup_hold --hold-passes 6 and warmup --exclude of T0 trap")
+        elif code == "DRIFTED_OFF_SEED":
+            actions.append(f"For {bid}, re-seed with --release-mode warmup_hold --hold-passes 6 or inspect drifted basin")
         elif code == "DIFFUSION_DRIFT":
             actions.append(f"Re-seed {bid} with gentle +2.5 Gaussian and 3 fresh diffusion seeds")
         elif code == "WEAK_FORCED_CONTACT":
@@ -511,12 +584,12 @@ def _recommend_next_actions(
         rc = (regime_code or "").upper()
         if "SOLVED" in rc:
             actions.append("Regime SOLVED: verify biological interface or stop (do not over-steer)")
-        elif "REGIME_I" in rc or "STOCHASTIC" in rc:
-            actions.append("Regime I (Stochastic): run expand_t0(seeds=[45..52]) + adjudicate()")
+        elif "REGIME_II" in rc or "LOCKED" in rc or "ATTRACTION_TRAP" in rc:
+            actions.append("Regime II (Locked): exclude T0 trap + branch biological hypotheses or scan_basins")
         elif "ORPHAN" in rc or "LOW_MSA" in rc:
             actions.append("Low-MSA orphan: run scan_basins(surface_scan='pca_octants') + cross_model")
-        elif "REGIME_II" in rc or "LOCKED" in rc:
-            actions.append("Regime II (Locked): exclude T0 trap + branch biological hypotheses or scan_basins")
+        elif "REGIME_I" in rc or "STOCHASTIC" in rc:
+            actions.append("Regime I (Stochastic): run expand_t0(seeds=[45..52]) + adjudicate()")
         elif t0_entry and t0_entry.get("iptm_f", 0.0) >= 0.80 and t0_entry.get("pae_f", 99.0) <= 3.0 and t0_entry.get("clash", 0) == 0:
             actions.append("T0 is already high-confidence & clash-free; verify biological site or stop")
         elif unvisited_patches:
@@ -595,10 +668,14 @@ def build_diagnostic_packet(
 
     # Compute masked_surf_frac and unvisited exposed conserved patches
     exp_partner = compiler._exposed_partner_tokens(sasa_thr=0.20)
+    focal_idx = np.asarray(compiler.focal_tokens, dtype=np.int64) if compiler.focal_tokens else None
     masked_toks: Set[int] = set()
     if excl_mat is not None and exp_partner:
         for t in exp_partner:
-            if float(np.min(excl_mat[t])) < -0.5:
+            if focal_idx is not None and focal_idx.size > 0:
+                if float(np.max(excl_mat[t, focal_idx])) < -0.5:
+                    masked_toks.add(t)
+            elif float(np.min(excl_mat[t])) < -0.5:
                 masked_toks.add(t)
     masked_surf_frac = round(len(masked_toks) / float(len(exp_partner)), 2) if exp_partner else 0.0
 

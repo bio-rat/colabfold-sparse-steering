@@ -5,8 +5,10 @@ geometry vetting module for AlphaFold3-tier biomolecular structure predictions.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
@@ -829,13 +831,14 @@ def compute_summary_pae_proxy(
 def _min_dist_and_counts(
     a_xyz: np.ndarray,
     b_xyz: np.ndarray,
-) -> Tuple[float, int, int, int]:
-    """Chunked cross-interface (min_dist, n_lt_2a, n_lt_15a, n_le_45a)."""
+) -> Tuple[float, int, int, int, int]:
+    """Chunked cross-interface (min_dist, n_lt_2a, n_lt_15a, n_lt_12a, n_le_45a)."""
     if a_xyz.shape[0] == 0 or b_xyz.shape[0] == 0:
-        return 99.0, 0, 0, 0
+        return 99.0, 0, 0, 0, 0
     min_d2 = float("inf")
     n_2a = 0
     n_15a = 0
+    n_12a = 0
     n_45a = 0
     for s0 in range(0, a_xyz.shape[0], 512):
         ac = a_xyz[s0 : s0 + 512]
@@ -845,8 +848,9 @@ def _min_dist_and_counts(
             min_d2 = cur_min
         n_2a += int(np.sum(d2 < 4.0))
         n_15a += int(np.sum(d2 < 2.25))
+        n_12a += int(np.sum(d2 < 1.44))
         n_45a += int(np.sum(d2 <= 20.25))
-    return (math.sqrt(min_d2) if math.isfinite(min_d2) else 99.0), n_2a, n_15a, n_45a
+    return (math.sqrt(min_d2) if math.isfinite(min_d2) else 99.0), n_2a, n_15a, n_12a, n_45a
 
 
 def _compute_pocket_enclosure(
@@ -892,38 +896,42 @@ def check_pose_geometry(
     flags: List[str] = []
 
     # 1. Cross-interface backbone, heavy-atom clash, severe overlap & min_inter_dist
+    n_bb_clash_20a = 0
     n_bb_clash_21a = 0
+    n_bb_any_15a = 0
     n_heavy_clash_2a = 0
     n_severe_overlap_15a = 0
+    n_gross_overlap_12a = 0
     n_contacts_45a = 0
     min_inter_dist = 99.0
 
     if fset and pset:
-        f_xyz = np.array([a["xyz"] for a in atom_list if a["chain"] in fset], dtype=np.float64)
-        p_xyz = np.array([a["xyz"] for a in atom_list if a["chain"] in pset], dtype=np.float64)
-        min_inter_dist, n_heavy_clash_2a, n_severe_overlap_15a, n_contacts_45a = _min_dist_and_counts(
+        f_atoms = [a for a in atom_list if a["chain"] in fset]
+        p_atoms = [a for a in atom_list if a["chain"] in pset]
+        f_xyz = np.array([a["xyz"] for a in f_atoms], dtype=np.float64) if f_atoms else np.empty((0, 3), dtype=np.float64)
+        p_xyz = np.array([a["xyz"] for a in p_atoms], dtype=np.float64) if p_atoms else np.empty((0, 3), dtype=np.float64)
+        min_inter_dist, n_heavy_clash_2a, n_severe_overlap_15a, n_gross_overlap_12a, n_contacts_45a = _min_dist_and_counts(
             f_xyz, p_xyz
         )
-        f_bb = np.array(
-            [a["xyz"] for a in atom_list if a["chain"] in fset and a.get("name") in _BACKBONE_ATOMS],
-            dtype=np.float64,
-        )
-        p_bb = np.array(
-            [a["xyz"] for a in atom_list if a["chain"] in pset and a.get("name") in _BACKBONE_ATOMS],
-            dtype=np.float64,
-        )
+        f_is_bb = np.array([a.get("name") in _BACKBONE_ATOMS for a in f_atoms], dtype=bool)
+        p_is_bb = np.array([a.get("name") in _BACKBONE_ATOMS for a in p_atoms], dtype=bool)
+        f_bb = f_xyz[f_is_bb] if f_atoms else np.empty((0, 3), dtype=np.float64)
+        p_bb = p_xyz[p_is_bb] if p_atoms else np.empty((0, 3), dtype=np.float64)
         if f_bb.shape[0] > 0 and p_bb.shape[0] > 0:
             for s0 in range(0, f_bb.shape[0], 512):
                 fc = f_bb[s0 : s0 + 512]
                 d2_bb = np.sum((fc[:, None, :] - p_bb[None, :, :]) ** 2, axis=-1)
+                n_bb_clash_20a += int(np.sum(d2_bb < 2.0 * 2.0))
                 n_bb_clash_21a += int(np.sum(d2_bb < 2.1 * 2.1))
-
-    if n_bb_clash_21a > 0:
-        flags.append("POLYMER_BB_CLASH")
-    if n_severe_overlap_15a > 0:
-        flags.append("SEVERE_OVERLAP")
-    if n_heavy_clash_2a > 0:
-        flags.append("HEAVY_CLASH")
+        if n_severe_overlap_15a > 0 and f_xyz.shape[0] > 0 and p_xyz.shape[0] > 0:
+            for s0 in range(0, f_xyz.shape[0], 512):
+                fc = f_xyz[s0 : s0 + 512]
+                fb = f_is_bb[s0 : s0 + 512]
+                d2_all = np.sum((fc[:, None, :] - p_xyz[None, :, :]) ** 2, axis=-1)
+                hit15 = d2_all < 2.25
+                if np.any(hit15):
+                    bb_mask = fb[:, None] | p_is_bb[None, :]
+                    n_bb_any_15a += int(np.sum(hit15 & bb_mask))
 
     # 2. Polymer peptide bond continuity: C(i) -> N(i+1) >= 1.65 A
     prot_chains = {p["id"] for p in onto.get("polymers", []) if p.get("kind", "protein") == "protein"}
@@ -994,7 +1002,7 @@ def check_pose_geometry(
                     lig_bonds_valid = False
 
             if rec_xyz.shape[0] > 0:
-                d_lr_min, _, _, _ = _min_dist_and_counts(l_xyz, rec_xyz)
+                d_lr_min, _, _, _, _ = _min_dist_and_counts(l_xyz, rec_xyz)
                 lig_min_ds.append(d_lr_min)
                 # Count unique receptor heavy atoms within 4.5 A of this ligand
                 rec_hit = np.zeros(rec_xyz.shape[0], dtype=bool)
@@ -1038,9 +1046,26 @@ def check_pose_geometry(
             if excl_violation > 0.10:
                 flags.append("EXCL_VIOLATION")
 
+    # Tiered clash severity:
+    # - Gross clash: backbone/CA < 2.0 A, any heavy-heavy < 1.2 A, backbone involvement < 1.5 A,
+    #   >= 3 severe < 1.5 A contacts, chain breaks, or exploded/clashing ligand -> pb_lite_valid=False
+    # - Minor diffusion pinch: 1-2 non-backbone contacts in 1.20-1.50 A with zero gross clashes
+    #   -> pb_lite_valid=True, pb_lite_minor_pinch=True, flag="MINOR_POLAR_PINCH_RESAMPLE"
+    has_gross_overlap = (
+        n_bb_clash_20a > 0
+        or n_gross_overlap_12a > 0
+        or n_bb_any_15a > 0
+        or n_severe_overlap_15a >= 3
+    )
+    if n_bb_clash_20a > 0:
+        flags.append("POLYMER_BB_CLASH")
+    if n_gross_overlap_12a > 0 or n_bb_any_15a > 0 or n_severe_overlap_15a >= 3:
+        flags.append("SEVERE_OVERLAP")
+    if n_heavy_clash_2a > 0:
+        flags.append("HEAVY_CLASH")
+
     geometry_valid = (
-        n_bb_clash_21a == 0
-        and n_severe_overlap_15a == 0
+        not has_gross_overlap
         and n_chain_breaks == 0
         and (not has_steered_lig or (lig_bonds_valid and lig_min_inter_dist >= 1.75))
     )
@@ -1048,12 +1073,22 @@ def check_pose_geometry(
         geometry_valid
         and (not has_steered_lig or (ligand_c45 > 0))
     )
+    pb_lite_minor_pinch = bool(
+        pb_lite_valid
+        and 1 <= n_severe_overlap_15a <= 2
+        and n_gross_overlap_12a == 0
+        and n_bb_any_15a == 0
+    )
+    if pb_lite_minor_pinch:
+        flags.append("MINOR_POLAR_PINCH_RESAMPLE")
 
     return {
         "min_inter_dist": round(float(min_inter_dist), 4),
+        "n_bb_clash_20a": int(n_bb_clash_20a),
         "n_bb_clash_21a": int(n_bb_clash_21a),
         "n_heavy_clash_2a": int(n_heavy_clash_2a),
         "n_severe_overlap_15a": int(n_severe_overlap_15a),
+        "n_gross_overlap_12a": int(n_gross_overlap_12a),
         "n_contacts_45a": int(n_contacts_45a),
         "n_chain_breaks": int(n_chain_breaks),
         "max_peptide_bond": round(float(max_peptide_bond), 4),
@@ -1067,6 +1102,7 @@ def check_pose_geometry(
         "n_obs_5a_pairs": int(n_obs_5a_pairs),
         "geometry_valid": bool(geometry_valid),
         "pb_lite_valid": bool(pb_lite_valid),
+        "pb_lite_minor_pinch": bool(pb_lite_minor_pinch),
         "flags": flags,
     }
 
@@ -1184,3 +1220,123 @@ def score_interface_physics(
     out["pae_source_path"] = pae_info.get("source_path", "")
     out.update(geom)
     return out
+
+
+# ---------------------------------------------------------------------------
+# 3. Persistent Per-CIF Physics Cache (`<session>/physics_cache.json`)
+# ---------------------------------------------------------------------------
+def physics_cache_signatures(
+    onto: Dict[str, Any],
+    pinned_exclude_pairs: Optional[Iterable[Tuple[int, int]]] = None,
+) -> Tuple[str, str]:
+    """Compute compact deterministic signatures for ontology roles & pinned exclusions."""
+    onto_blob = json.dumps(
+        {
+            "focal": list(onto.get("focal_chains") or []),
+            "partner": list(onto.get("partner_chains") or []),
+            "ligs": [str(l.get("id", "")) for l in (onto.get("steered_ligs") or [])],
+            "has_nucleic": bool(onto.get("has_nucleic", False)),
+        },
+        sort_keys=True,
+    )
+    onto_sig = hashlib.sha1(onto_blob.encode("utf-8")).hexdigest()[:12]
+    if pinned_exclude_pairs:
+        norm = sorted({(min(int(a), int(b)), max(int(a), int(b))) for a, b in pinned_exclude_pairs})
+        pin_blob = ",".join(f"{a}:{b}" for a, b in norm)
+        pinned_sig = hashlib.sha1(pin_blob.encode("utf-8")).hexdigest()[:12]
+    else:
+        pinned_sig = "none"
+    return onto_sig, pinned_sig
+
+
+def _physics_cache_relpath(cif_path: Path, cache_root: Optional[Path]) -> str:
+    p = Path(cif_path).resolve()
+    if cache_root is not None:
+        try:
+            return str(p.relative_to(Path(cache_root).resolve()))
+        except ValueError:
+            pass
+    return str(p)
+
+
+def load_physics_cache(cache_path: Union[str, Path]) -> Dict[str, Any]:
+    """Load persisted `<session>/physics_cache.json` safely (returns empty dict on missing/corrupt)."""
+    p = Path(cache_path)
+    if not p.exists():
+        return {"version": 1, "entries": {}}
+    try:
+        data = json.loads(p.read_text())
+        if isinstance(data, dict) and isinstance(data.get("entries"), dict):
+            return data
+    except Exception:
+        pass
+    return {"version": 1, "entries": {}}
+
+
+def save_physics_cache(cache_path: Union[str, Path], cache: Dict[str, Any]) -> None:
+    """Atomically write `<session>/physics_cache.json`."""
+    p = Path(cache_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = p.with_name(p.name + ".tmp")
+    payload = {"version": 1, "entries": cache.get("entries", {})}
+    tmp_p.write_text(json.dumps(payload, separators=(",", ":")))
+    os.replace(tmp_p, p)
+
+
+def score_interface_physics_cached(
+    cif_path: Union[str, Path],
+    onto: Dict[str, Any],
+    chain_comp: Optional[Dict[str, int]] = None,
+    tok_chains: Optional[Sequence[str]] = None,
+    tok_res: Optional[Sequence[int]] = None,
+    pinned_exclude_pairs: Optional[Set[Tuple[int, int]]] = None,
+    cache: Optional[Dict[str, Any]] = None,
+    cache_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Compute or retrieve `score_interface_physics` keyed by `(relpath, mtime_ns, size)`."""
+    p = Path(cif_path)
+    if cache is None or not p.exists():
+        return score_interface_physics(
+            p,
+            onto,
+            chain_comp=chain_comp,
+            tok_chains=tok_chains,
+            tok_res=tok_res,
+            pinned_exclude_pairs=pinned_exclude_pairs,
+        )
+
+    entries = cache.setdefault("entries", {})
+    rel = _physics_cache_relpath(p, cache_root)
+    st = p.stat()
+    mtime_ns = int(st.st_mtime_ns)
+    size = int(st.st_size)
+    onto_sig, pinned_sig = physics_cache_signatures(onto, pinned_exclude_pairs)
+
+    rec_entry = entries.get(rel)
+    if (
+        isinstance(rec_entry, dict)
+        and rec_entry.get("mtime_ns") == mtime_ns
+        and rec_entry.get("size") == size
+        and rec_entry.get("onto_sig") == onto_sig
+        and rec_entry.get("pinned_sig") == pinned_sig
+        and isinstance(rec_entry.get("physics"), dict)
+    ):
+        return dict(rec_entry["physics"])
+
+    phys = score_interface_physics(
+        p,
+        onto,
+        chain_comp=chain_comp,
+        tok_chains=tok_chains,
+        tok_res=tok_res,
+        pinned_exclude_pairs=pinned_exclude_pairs,
+    )
+    entries[rel] = {
+        "mtime_ns": mtime_ns,
+        "size": size,
+        "onto_sig": onto_sig,
+        "pinned_sig": pinned_sig,
+        "physics": dict(phys),
+    }
+    cache["_dirty"] = True
+    return phys

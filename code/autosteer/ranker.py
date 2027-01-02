@@ -90,6 +90,8 @@ def score_model_record(
     tok_chains: Optional[Sequence[str]] = None,
     tok_res: Optional[Sequence[int]] = None,
     pinned_exclude_pairs: Optional[Sequence[Tuple[int, int]]] = None,
+    physics_cache: Optional[Dict[str, Any]] = None,
+    physics_cache_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Parse mmCIF + summary confidences and compute universal focal + clash + physics metrics."""
     cif_p = Path(cif_path)
@@ -159,6 +161,7 @@ def score_model_record(
     plddt_focal = float(np.mean(focal_plddt_vals)) if focal_plddt_vals else mean_plddt
 
     w_sum = ip_wsum = pae_wsum = 0.0
+    uw_sum = uw_ip_wsum = uw_pae_wsum = 0.0
     if cp_ip and cp_pae and not is_conf:
         for fc in focal_chains:
             if fc not in c2i:
@@ -182,14 +185,23 @@ def score_model_record(
             nh = ch_nheavy.get(fc, 0)
             pld_f = (ch_plddt_sum.get(fc, 0.0) / nh) if nh > 0 else 0.0
             cf = max(0.0, min(1.0, (pld_f - 30.0) / 30.0))
-            wf = math.log1p(nh) * (cf * cf)
+            base_w = math.log1p(nh)
+            wf = base_w * (cf * cf)
             w_sum += wf
             ip_wsum += wf * max(ips)
             pae_wsum += wf * min(paes)
+            uw_sum += base_w
+            uw_ip_wsum += base_w * max(ips)
+            uw_pae_wsum += base_w * min(paes)
 
     if w_sum > 0.0:
         iptm_focal = ip_wsum / w_sum
         pae_min_focal = pae_wsum / w_sum
+        focal_conf = iptm_focal
+        pae_term = min(pae_min_focal, 10.0)
+    elif uw_sum > 0.0:
+        iptm_focal = uw_ip_wsum / uw_sum
+        pae_min_focal = uw_pae_wsum / uw_sum
         focal_conf = iptm_focal
         pae_term = min(pae_min_focal, 10.0)
     else:
@@ -281,24 +293,37 @@ def score_model_record(
     # Enrich with deterministic interface physics metrics when sibling module is available
     phys_enriched = False
     try:
-        from .physics_metrics import score_interface_physics  # type: ignore
+        from .physics_metrics import (  # type: ignore
+            physics_cache_signatures,
+            score_interface_physics_cached,
+        )
 
-        phys = score_interface_physics(
+        pin_set = set(pinned_exclude_pairs) if pinned_exclude_pairs else None
+        phys = score_interface_physics_cached(
             cif_p,
             onto,
             chain_comp=cmap,
             tok_chains=tok_chains,
             tok_res=tok_res,
-            pinned_exclude_pairs=pinned_exclude_pairs,
+            pinned_exclude_pairs=pin_set,
+            cache=physics_cache,
+            cache_root=physics_cache_root,
         )
         if isinstance(phys, dict):
             for k in (
                 "ipsae", "ipsae_min", "ilis", "lis", "pdockq", "pdockq2",
-                "pb_lite_valid", "geometry_valid", "excl_violation",
+                "pb_lite_valid", "pb_lite_minor_pinch", "geometry_valid", "excl_violation",
                 "pocket_enclosure", "pae_source", "flags",
             ):
                 if k in phys:
                     rec[k] = phys[k]
+            _, pin_sig = physics_cache_signatures(onto, pin_set)
+            rec["_pinned_sig"] = pin_sig
+            # Minor single-sidechain/polar diffusion pinch (1-2 non-backbone contacts in 1.20-1.50 A):
+            # keep eligible for clash-free pool & apply gentle -0.03 penalty in adjudicate instead of hard burial
+            if phys.get("pb_lite_minor_pinch") and phys.get("pb_lite_valid") and not poly_clash:
+                rec["n_clash_eff"] = 0
+                rec["s_focal"] = round(conf_score - 100.0 * has_clash, 5)
             phys_enriched = True
     except Exception:
         phys_enriched = False
@@ -311,6 +336,7 @@ def score_model_record(
         rec["pdockq"] = _fallback_pdockq(c45, plddt_focal) if not is_conf else 0.0
         rec["pdockq2"] = rec["pdockq"]
         rec["pb_lite_valid"] = bool((not poly_clash) and n_clash_eff == 0)
+        rec["pb_lite_minor_pinch"] = False
         rec["geometry_valid"] = bool(not poly_clash)
         rec["excl_violation"] = _compute_excl_violation_pairs(
             cif_p, tok_chains, tok_res, cmap, pinned_exclude_pairs
@@ -685,6 +711,8 @@ class UniversalRanker:
         cross_model_support: Optional[Dict[str, Any]] = None,
         is_conf: bool = False,
         dist_matrix: Optional[np.ndarray] = None,
+        physics_cache: Optional[Dict[str, Any]] = None,
+        physics_cache_root: Optional[Path] = None,
     ) -> Dict[str, Any]:
         """Adjudicate competing basins with trunk consensus + interface physics + biophysical vetting."""
         recs = cls.filter_valid_records(records)
@@ -703,17 +731,27 @@ class UniversalRanker:
 
         # Enrich real CIF records with physics_metrics / pinned_exclude_pairs when available
         phys_fn = None
+        cur_pin_sig = "none"
+        pin_set = set(pinned_exclude_pairs) if pinned_exclude_pairs else None
         try:
-            from .physics_metrics import score_interface_physics  # type: ignore
+            from .physics_metrics import (  # type: ignore
+                physics_cache_signatures,
+                score_interface_physics_cached,
+            )
 
-            phys_fn = score_interface_physics
+            phys_fn = score_interface_physics_cached
+            _, cur_pin_sig = physics_cache_signatures(onto, pin_set)
         except Exception:
             phys_fn = None
 
         for r in recs:
             cif_p = Path(str(r.get("cif", "")))
             if cif_p.exists():
-                if phys_fn is not None and (r.get("ipsae") is None or pinned_exclude_pairs):
+                needs_phys = (
+                    r.get("ipsae") is None
+                    or (pinned_exclude_pairs is not None and r.get("_pinned_sig") != cur_pin_sig)
+                )
+                if phys_fn is not None and needs_phys:
                     try:
                         phys = phys_fn(
                             cif_p,
@@ -721,16 +759,21 @@ class UniversalRanker:
                             chain_comp=chain_comp,
                             tok_chains=tok_chains,
                             tok_res=tok_res,
-                            pinned_exclude_pairs=pinned_exclude_pairs,
+                            pinned_exclude_pairs=pin_set,
+                            cache=physics_cache,
+                            cache_root=physics_cache_root,
                         )
                         if isinstance(phys, dict):
                             for k in (
                                 "ipsae", "ipsae_min", "ilis", "lis", "pdockq", "pdockq2",
-                                "pb_lite_valid", "geometry_valid", "excl_violation",
+                                "pb_lite_valid", "pb_lite_minor_pinch", "geometry_valid", "excl_violation",
                                 "pocket_enclosure", "pae_source", "flags",
                             ):
                                 if k in phys:
                                     r[k] = phys[k]
+                            r["_pinned_sig"] = cur_pin_sig
+                            if phys.get("pb_lite_minor_pinch") and phys.get("pb_lite_valid") and not bool(r.get("poly_clash", False)):
+                                r["n_clash_eff"] = 0
                     except Exception:
                         pass
                 elif pinned_exclude_pairs and r.get("excl_violation") is None:
@@ -826,6 +869,8 @@ class UniversalRanker:
                     score -= 0.35 * excl_v
                 if pb_ok is False:
                     score -= 0.25
+                elif bool(r.get("pb_lite_minor_pinch", False)):
+                    score -= 0.03
 
                 # Cross-model consensus bonus
                 xmb, xmn = cls._extract_cross_model_bonus(r, cross_model_support)
@@ -978,6 +1023,7 @@ class UniversalRanker:
                 "ilis": entry.get("ilis"),
                 "pdockq": entry.get("pdockq"),
                 "pb_lite_valid": pb_ok,
+                "pb_lite_minor_pinch": bool(entry.get("pb_lite_minor_pinch", False)),
                 "excl_violation": round(excl_v, 3),
                 "cross_model_bonus": entry["cross_model_bonus"],
                 "n_trunks": n_tr,

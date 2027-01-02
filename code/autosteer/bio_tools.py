@@ -34,6 +34,7 @@ from .geometry import (
     detect_ig_v_domain,
     extract_exact2d_pairs,
     focal_rmsd_between,
+    focal_rmsd_between_symmetric,
     infer_rigid_components,
     map_atoms_to_tokens,
     parse_cif_atoms,
@@ -111,7 +112,7 @@ def detect_ig_cdrs_and_framework(seq: str) -> Dict[str, Any]:
     search_prefix = seq_u[: max(0, cdr3_start - 35)]
     c1_idx = -1
     w1_idx = -1
-    for mw in re.finditer(r"W[YFIHVLM][RQK]", search_prefix):
+    for mw in re.finditer(r"W[YFIHVLM][RQKL]", search_prefix):
         lo = max(0, mw.start() - 22)
         hi = max(0, mw.start() - 8)
         sub = search_prefix[lo:hi]
@@ -1058,7 +1059,7 @@ def classify_regime(
     upper_dists: List[float] = []
     for i in range(n):
         for j in range(i + 1, n):
-            d = focal_rmsd_between(recs[i], recs[j], is_conf=is_conf)
+            d = focal_rmsd_between_symmetric(recs[i], recs[j], onto=onto, is_conf=is_conf)
             dist_mat[i, j] = dist_mat[j, i] = d
             upper_dists.append(d)
 
@@ -1175,74 +1176,201 @@ def _default_http_get(url: str, timeout: float = 8.0) -> str:
         return resp.read().decode("utf-8", errors="replace")
 
 
+_UNIPROT_ACC_RE = re.compile(
+    r"(?<![A-Za-z0-9])([OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9](?:[A-Z][A-Z0-9]{2}[0-9]){1,2})(?![A-Za-z0-9])"
+)
+
+
+def _extract_acc_from_msa_header(header: str) -> Optional[str]:
+    """Extract a UniProtKB accession from an A3M/FASTA MSA header line (skipping UniParc UPI IDs)."""
+    h = (header or "").lstrip(">").strip()
+    if not h:
+        return None
+    # 1. UniRef100_<ACC> / UniRef90_<ACC> / UniRef50_<ACC>
+    m_ur = re.search(r"UniRef(?:100|90|50)_([A-Za-z0-9]+)", h, re.IGNORECASE)
+    if m_ur:
+        cand = m_ur.group(1).upper()
+        if not cand.startswith("UPI") and _UNIPROT_ACC_RE.fullmatch(cand):
+            return cand
+        return None
+    # 2. Swiss-Prot / TrEMBL pipe format: sp|<ACC>|... or tr|<ACC>|...
+    m_pipe = re.search(r"(?:^|\s)(?:sp|tr)\|([A-Za-z0-9]+)\|", h, re.IGNORECASE)
+    if m_pipe:
+        cand = m_pipe.group(1).upper()
+        if _UNIPROT_ACC_RE.fullmatch(cand):
+            return cand
+    # 3. Leading token is a bare UniProtKB accession (e.g. >P12345/1-200)
+    lead = re.split(r"[\s/|,;]+", h, maxsplit=1)[0].upper()
+    if lead and not lead.startswith("UPI") and _UNIPROT_ACC_RE.fullmatch(lead):
+        return lead
+    return None
+
+
+def _extract_uniprot_accessions_from_msa(
+    job_path: Optional[Path],
+    onto: Dict[str, Any],
+    top_k: int = 2,
+    scan_limit: int = 30,
+) -> Dict[str, List[str]]:
+    """Extract top UniProtKB accessions per protein chain from precomputed `unpairedMsa` headers."""
+    if job_path is None or not Path(job_path).exists():
+        return {}
+    try:
+        data = json.loads(Path(job_path).read_text())
+    except Exception:
+        return {}
+
+    chain_accs: Dict[str, List[str]] = {}
+    chain_idx = 0
+    for entry in data.get("sequences", []):
+        if "protein" in entry:
+            p = entry["protein"]
+            ids = p["id"] if isinstance(p["id"], list) else [p["id"]]
+            query_seq = str(p.get("sequence", "") or "").upper()
+            q_len = len(query_seq)
+            msa = str(p.get("unpairedMsa", "") or "")
+            candidates: List[Tuple[float, int, str]] = []
+            seen_acc: Set[str] = set()
+            if msa:
+                hdr_idx = -1
+                cur_acc: Optional[str] = None
+                cur_seq_parts: List[str] = []
+
+                def _flush() -> None:
+                    nonlocal cur_acc, cur_seq_parts
+                    if cur_acc is None or cur_acc in seen_acc:
+                        cur_acc = None
+                        cur_seq_parts = []
+                        return
+                    aligned = "".join(c for c in "".join(cur_seq_parts) if not c.islower()).upper()
+                    ident = 0.0
+                    if q_len > 0 and len(aligned) == q_len:
+                        matches = sum(1 for a, b in zip(query_seq, aligned) if a == b and b != "-")
+                        ident = matches / float(q_len)
+                    seen_acc.add(cur_acc)
+                    candidates.append((ident, hdr_idx, cur_acc))
+                    cur_acc = None
+                    cur_seq_parts = []
+
+                for ln in msa.splitlines():
+                    if ln.startswith(">"):
+                        _flush()
+                        hdr_idx += 1
+                        if hdr_idx == 0:
+                            # First MSA entry is the query sequence itself
+                            continue
+                        if len(candidates) >= scan_limit:
+                            break
+                        cur_acc = _extract_acc_from_msa_header(ln)
+                    elif cur_acc is not None:
+                        cur_seq_parts.append(ln.strip())
+                _flush()
+
+            # Prefer highest sequence identity among top MSA hits, breaking ties by MSA order
+            candidates.sort(key=lambda t: (-t[0], t[1]))
+            top_accs = [acc for _, _, acc in candidates[: max(1, int(top_k))]]
+            for _ in ids:
+                sid = seq_asym_id(chain_idx)
+                chain_accs[sid] = list(top_accs)
+                chain_idx += 1
+        elif "rna" in entry or "dna" in entry:
+            kind = "rna" if "rna" in entry else "dna"
+            ids = entry[kind]["id"]
+            ids = ids if isinstance(ids, list) else [ids]
+            chain_idx += len(ids)
+        elif "ligand" in entry:
+            ids = entry["ligand"]["id"]
+            ids = ids if isinstance(ids, list) else [ids]
+            chain_idx += len(ids)
+    return chain_accs
+
+
 def _fetch_online_sequence_annotations(
     onto: Dict[str, Any],
     blind_eval: bool = False,
     exclude_ids: Sequence[str] = (),
     cutoff_date: Optional[str] = None,
     http_get: Optional[Callable[[str], str]] = None,
+    job_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Optional lightweight UniProt/RCSB lookup with 8s timeout and offline fallback."""
-    getter = http_get or _default_http_get
-    excl_upper = {str(x).strip().upper() for x in (exclude_ids or ()) if str(x).strip()}
-    out: Dict[str, Any] = {"enabled": True, "blind_eval": bool(blind_eval), "chains": {}, "warnings": []}
+    """Fetch blind-scrubbed UniProtKB `/uniprotkb/<ACC>.json` annotations via MSA headers.
 
-    seen_seqs: Dict[str, Any] = {}
+    Uses precomputed `unpairedMsa` (`UniRef100_<ACC>` / UniProt headers) instead of
+    UniProt REST v2's deprecated `query=sequence:...` search (which returns HTTP 400),
+    routing through `lit_search.py`'s blind-scrubbed UniProt parser with graceful offline fallback.
+    """
+    from .lit_search import (
+        _fetch_uniprot_entries,
+        _normalize_exclude_ids,
+        map_uniprot_features_to_chains,
+    )
+
+    getter = http_get or _default_http_get
+    norm_excl = _normalize_exclude_ids(exclude_ids) if blind_eval else []
+    out: Dict[str, Any] = {
+        "enabled": True,
+        "blind_eval": bool(blind_eval),
+        "chains": {},
+        "mapped_features": [],
+        "warnings": [],
+    }
+    msa_accs = _extract_uniprot_accessions_from_msa(job_path, onto, top_k=2)
+
+    seen_seqs: Dict[str, List[Dict[str, Any]]] = {}
+    all_entries: List[Dict[str, Any]] = []
+    seen_entry_accs: Set[str] = set()
+    chain_seqs: Dict[str, str] = {}
+
     for p in onto.get("polymers", []):
         if p.get("kind") != "protein" or len(p.get("seq", "")) < 20:
             continue
         cid = p["id"]
         seq = p["seq"]
+        chain_seqs[cid] = seq
         if seq in seen_seqs:
             out["chains"][cid] = seen_seqs[seq]
             continue
-        # Query UniProtKB by exact sequence peptide fragment (first 30 aa after Met)
-        frag = seq[1:31] if seq.startswith("M") and len(seq) > 35 else seq[:30]
-        q = urllib.parse.quote(f"sequence:{frag}")
-        url = f"https://rest.uniprot.org/uniprotkb/search?query={q}&format=json&size=2"
+
+        accs = msa_accs.get(cid) or []
+        if not accs:
+            out["warnings"].append(
+                f"No UniProtKB accession found in unpairedMsa headers for chain {cid}; skipping online UniProt lookup"
+            )
+            seen_seqs[seq] = []
+            out["chains"][cid] = []
+            continue
+
+        entries, _ = _fetch_uniprot_entries(
+            query="",
+            uniprot_ids=accs,
+            blind_eval=bool(blind_eval),
+            exclude_ids=norm_excl,
+            getter=getter,
+            warnings=out["warnings"],
+        )
         hits: List[Dict[str, Any]] = []
-        try:
-            raw = getter(url)
-            payload = json.loads(raw)
-            for item in payload.get("results", []) or []:
-                acc = str(item.get("primaryAccession", ""))
-                if blind_eval and acc.upper() in excl_upper:
-                    continue
-                pname = (
-                    item.get("proteinDescription", {})
-                    .get("recommendedName", {})
-                    .get("fullName", {})
-                    .get("value", "")
-                )
-                feats = []
-                for ft in item.get("features", []) or []:
-                    ft_type = str(ft.get("type", ""))
-                    if ft_type in {
-                        "Active site", "Binding site", "Transmembrane",
-                        "Topological domain", "Signal", "Propeptide", "Mutagenesis",
-                    }:
-                        loc = ft.get("location", {})
-                        s = loc.get("start", {}).get("value")
-                        e = loc.get("end", {}).get("value")
-                        desc = str(ft.get("description", ""))
-                        if blind_eval and any(eid in desc.upper() for eid in excl_upper):
-                            continue
-                        feats.append({"type": ft_type, "start": s, "end": e, "description": desc})
-                pdb_ids = []
-                if not blind_eval:
-                    for xref in item.get("uniProtKBCrossReferences", []) or []:
-                        if xref.get("database") == "PDB":
-                            pdb_ids.append(str(xref.get("id", "")))
-                hits.append({
-                    "accession": acc,
-                    "protein_name": pname,
-                    "features": feats[:15],
-                    "pdb_xrefs": pdb_ids[:10],
-                })
-        except Exception as exc:
-            out["warnings"].append(f"Online UniProt lookup failed for chain {cid}: {exc}")
+        for ent in entries:
+            hits.append({
+                "accession": ent.get("accession", ""),
+                "protein_name": ent.get("protein_name", ""),
+                "genes": ent.get("genes", []),
+                "organism": ent.get("organism", ""),
+                "features": list(ent.get("features") or [])[:15],
+                "pdb_xrefs": list(ent.get("pdb_xrefs") or [])[:10],
+            })
+            acc_id = str(ent.get("accession", ""))
+            if acc_id and acc_id not in seen_entry_accs:
+                seen_entry_accs.add(acc_id)
+                all_entries.append(ent)
+
         seen_seqs[seq] = hits
         out["chains"][cid] = hits
+
+    if all_entries and chain_seqs:
+        out["mapped_features"] = map_uniprot_features_to_chains(
+            uniprot_entries=all_entries,
+            sequences=chain_seqs,
+        )
     return out
 
 
@@ -1443,9 +1571,22 @@ def probe_biology(
         if p.get("kind") == "protein":
             ig = detect_ig_cdrs_and_framework(seq)
             tm = detect_tm_and_named_loops(seq)
-            sig = tm["signal_peptide"] if tm["signal_peptide"] else detect_signal_peptide_span(seq)
-            sig_end = sig[-1] if sig else 0
+            sig_raw = list(tm["signal_peptide"] if tm["signal_peptide"] else detect_signal_peptide_span(seq))
             pld = chain_plddt.get(cid)
+            sig = list(sig_raw)
+            sig_mean_plddt: Optional[float] = None
+            sig_suppressed = False
+            if sig_raw and has_t0 and pld is not None and len(pld) > 0:
+                sig_vals = [float(pld[r - 1]) for r in sig_raw if 1 <= r <= len(pld)]
+                if sig_vals:
+                    sig_mean_plddt = round(float(np.mean(sig_vals)), 2)
+                    # Gate signal_peptide auto-exclusion on T0 mean N-terminal pLDDT < 70.0
+                    # so well-folded internal N-terminal helices are never falsely pinned
+                    if sig_mean_plddt >= 70.0:
+                        sig = []
+                        tm["signal_peptide"] = []
+                        sig_suppressed = True
+            sig_end = sig[-1] if sig else 0
             pro = detect_propeptide(seq, t0_plddt=pld, signal_end=sig_end)
             motifs = scan_sequence_motifs(seq)
             has_low_tails = bool(
@@ -1457,6 +1598,9 @@ def probe_biology(
                 "ig": ig,
                 "tm": tm,
                 "signal_peptide": sig,
+                "signal_peptide_raw": sig_raw,
+                "signal_peptide_mean_plddt": sig_mean_plddt,
+                "signal_peptide_suppressed": sig_suppressed,
                 "propeptide": pro,
                 "motifs": motifs,
                 "has_low_plddt_tails": has_low_tails,
@@ -1547,6 +1691,7 @@ def probe_biology(
             exclude_ids=exclude_ids,
             cutoff_date=cutoff_date,
             http_get=http_get,
+            job_path=job_p,
         )
 
     return {

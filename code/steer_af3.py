@@ -922,6 +922,24 @@ def _run_subcommand(argv: List[str]) -> None:
     p_ref.add_argument("--samples", type=int, default=5, help="Diffusion samples per seed (default: 5)")
     p_ref.add_argument("--peak", type=float, default=3.0, help="Gaussian seed peak (clamped <= 3.5, default: 3.0)")
     p_ref.add_argument("--recycles", type=int, default=32, help="Max adaptive thermostat recycles (default: 32)")
+    p_ref.add_argument(
+        "--release-mode",
+        default="auto",
+        choices=("auto", "adaptive", "warmup_hold"),
+        help="Release schedule (auto|adaptive|warmup_hold, default: auto)",
+    )
+    p_ref.add_argument(
+        "--hold-passes",
+        type=int,
+        default=6,
+        help="Warmup hold passes before >=12 clean tail recycles (default: 6)",
+    )
+    p_ref.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        help="Optional warmup-only exclusion selector expression (auto-zeroed in >=12 clean tail; repeatable)",
+    )
 
     # 5. rank
     p_rank = sub.add_parser("rank", help="Run universal ranker and write clusters.json + steer_summary.json")
@@ -973,6 +991,12 @@ def _run_subcommand(argv: List[str]) -> None:
     p_sk.add_argument("--dials", default="0.0,0.5", help="Comma-separated dial values (default: 0.0,0.5)")
     p_sk.add_argument("--peaks", default="2.2,3.0", help="Comma-separated peak values (default: 2.2,3.0)")
     p_sk.add_argument("--samples", type=int, default=1, help="Samples per micro-probe (default: 1)")
+    p_sk.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        help="Optional warmup-only exclusion selector expression (repeatable)",
+    )
 
     # 11. steer-hypotheses
     p_sh = sub.add_parser("steer-hypotheses", help="Execute multi-hypothesis SteerSpec round")
@@ -1206,12 +1230,15 @@ def _run_subcommand(argv: List[str]) -> None:
     elif args.cmd == "refine":
         basins = [b.strip() for b in args.basins.split(",") if b.strip()]
         seeds = parse_seeds(args.seeds)
-        diag = sess.self_refine(
+        diag = sess.refine(
             basins=basins,
             seeds=seeds,
             samples=args.samples,
             peak=args.peak,
             recycles=args.recycles,
+            release_mode=args.release_mode,
+            hold_passes=args.hold_passes,
+            exclude=args.exclude or None,
         )
         print(json.dumps(diag, indent=2))
     elif args.cmd == "rank":
@@ -1251,6 +1278,7 @@ def _run_subcommand(argv: List[str]) -> None:
             dials=[float(x) for x in _parse_csv_list(args.dials)],
             peaks=[float(x) for x in _parse_csv_list(args.peaks)],
             samples=args.samples,
+            exclude=args.exclude or None,
         )
         print(json.dumps(res, indent=2))
     elif args.cmd == "steer-hypotheses":
